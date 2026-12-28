@@ -54,7 +54,10 @@ pub struct Config {
     /// without it they answer 404.
     pub metrics_token: Option<String>,
     /// `STARMAIL_METRICS_BIND`: where the worker serves its metrics, the
-    /// cell target list and the cell metrics proxy (needs the token).
+    /// cell target list and the cell metrics proxy (needs the token). An
+    /// address, or `host:port` resolved at start: the worker's name on the
+    /// Compose network binds that network's address only, so cells on the
+    /// tenant networks it joins later cannot reach the listener.
     pub metrics_bind: Option<SocketAddr>,
     /// `STARMAIL_ALERTMANAGER_TOKEN`: bearer token Alertmanager presents to
     /// `POST /v1/alerts/alertmanager`; without it the receiver answers 404.
@@ -477,10 +480,7 @@ impl Config {
         let metrics_token = optional_token("STARMAIL_METRICS_TOKEN")?;
         let metrics_bind = match optional("STARMAIL_METRICS_BIND", "").trim() {
             "" => None,
-            raw => Some(
-                raw.parse::<SocketAddr>()
-                    .map_err(|_| ConfigError::Invalid("STARMAIL_METRICS_BIND"))?,
-            ),
+            raw => Some(resolve_bind(raw).ok_or(ConfigError::Invalid("STARMAIL_METRICS_BIND"))?),
         };
         if metrics_bind.is_some() && metrics_token.is_none() {
             return Err(ConfigError::Missing("STARMAIL_METRICS_TOKEN"));
@@ -699,6 +699,25 @@ fn parse_backup_s3(dev: bool) -> Result<Option<crate::s3::S3Config>, ConfigError
     }))
 }
 
+/// `ip:port`, or `host:port` resolved now (IPv4 preferred).
+fn resolve_bind(raw: &str) -> Option<SocketAddr> {
+    if let Ok(address) = raw.parse::<SocketAddr>() {
+        return Some(address);
+    }
+    let (host, port) = raw.rsplit_once(':')?;
+    if host.is_empty() || port.parse::<u16>().is_err() {
+        return None;
+    }
+    let addresses: Vec<SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(raw)
+        .ok()?
+        .collect();
+    addresses
+        .iter()
+        .find(|address| address.is_ipv4())
+        .or_else(|| addresses.first())
+        .copied()
+}
+
 fn required(name: &'static str) -> Result<String, ConfigError> {
     env::var(name).map_err(|_| ConfigError::Missing(name))
 }
@@ -749,6 +768,19 @@ pub enum ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrics_binds_accept_addresses_and_names() {
+        assert_eq!(
+            resolve_bind("0.0.0.0:9187"),
+            Some("0.0.0.0:9187".parse().unwrap())
+        );
+        assert_eq!(resolve_bind("localhost:9187").map(|a| a.port()), Some(9187));
+        assert!(resolve_bind("localhost:9187").unwrap().ip().is_loopback());
+        assert_eq!(resolve_bind("localhost"), None);
+        assert_eq!(resolve_bind(":9187"), None);
+        assert_eq!(resolve_bind("localhost:x"), None);
+    }
 
     #[test]
     fn mail_hostnames_and_records() {

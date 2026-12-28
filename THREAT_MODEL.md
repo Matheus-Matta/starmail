@@ -19,7 +19,7 @@ authentication path or a stored secret changes.
 | Backup data keys | `backups.sealed_key` | decrypt a tenant's backups |
 | SCIM tokens, webhook secrets | derived from the root, never stored | identity provisioning; event integrity |
 | Audit log | `audit_events` (append-only) | accountability, legal holds |
-| Docker daemon | host socket, mounted in the worker | root-equivalent on the host |
+| Docker daemon | host socket, mounted only in `docker-proxy` | root-equivalent on the host |
 
 ## Actors
 
@@ -41,7 +41,7 @@ authentication path or a stored secret changes.
  Internet ──25/465/993/995──▶ mail edge ──PROXY v2 (+TLS)──▶ cell (tenant network)
  Internet ──HTTPS──▶ Bulwark console ──bearer──▶ control-plane API ──▶ PostgreSQL
  IdP ──SCIM token──▶ API          Prometheus/Alertmanager ──tokens──▶ API / worker
- worker ──Docker socket──▶ Docker daemon ──▶ cells, tenant networks, volumes
+ worker ──docker-control──▶ docker-proxy ──socket──▶ Docker daemon ──▶ cells, networks, volumes
  worker ──cell admin credential──▶ cell management API (tenant network)
  worker ──HTTPS──▶ webhook receivers, S3, IMAP migration sources (internet)
  cell ──SMTP──▶ internet (outbound mail)
@@ -136,11 +136,19 @@ place and the test that holds it.
 
 ### B5 — worker ↔ Docker
 
-- **E — Docker socket.** The worker can do anything the daemon can: this is
-  the most privileged component. Mitigations: the worker has no public
-  listener (only the token-protected metrics port), touches only resources
-  labelled with a tenant id it verifies (`verify_owned`), and the API never
-  talks to Docker.
+- **E — Docker socket.** Only `starmail-docker-proxy` mounts it. The
+  worker reaches the daemon through the proxy (`DOCKER_HOST`), over an
+  internal network that nothing else joins. The proxy allows only the
+  worker's own calls, on resources named like StarMail's. It checks creation
+  bodies against key allowlists: configured image, no privilege, capabilities
+  and security options fixed, the tenant's own volumes and network, limits
+  required, no volume driver options. Only execs it created can be used, and
+  it carries one request per connection. A compromised worker can still
+  stop, read or delete StarMail cells, but cannot obtain a privileged
+  container, a host mount or any other container. *Tests:* `docker_proxy`
+  unit tests (routes, bodies, smuggling, chunked framing, exec ids); live
+  `e2e_proxy`, which runs ten attack attempts from the worker container, and
+  every cell lifecycle path through the proxy.
 - **E — container escape from a cell.** Cells run with all capabilities
   dropped except NET_BIND_SERVICE, no-new-privileges, a read-only root
   filesystem, noexec tmpfs, and memory, CPU and PID limits.
@@ -155,8 +163,10 @@ place and the test that holds it.
   PostgreSQL or the API, which are on the Compose network and published on
   loopback only. The worker and the edge sit on every tenant network and
   listen on all interfaces, so a compromised cell reaches the edge's public
-  ports (no more than any internet client can) and the worker's metrics port
-  (bearer token, `STARMAIL_METRICS_BIND`, `0.0.0.0:9187` in Compose).
+  ports (no more than any internet client can). The worker's metrics
+  listener binds its Compose-network address by name
+  (`control-plane-worker:9187`), so it is not reachable from tenant
+  networks (live `e2e_proxy`).
 - **I — the cell administrator credential.** It is passed to the cell as an
   environment variable, readable to anyone with Docker access (already
   root-equivalent). It is rotated with `rotate-credentials`.
@@ -177,8 +187,8 @@ Ranked by impact. Each is tracked until closed.
 
 | Id | Risk | Next step |
 |---|---|---|
-| R1 | The worker holds the Docker socket: a worker compromise is a host compromise. | Put a socket proxy in front of it, allowing only the container, network and volume calls it makes; run the worker on a dedicated host. |
-| R2 | The worker and the edge join every tenant network and listen on all interfaces, so a compromised cell reaches the worker's token-protected metrics port. | Bind the worker's metrics listener to its Compose-network address only. |
+| R1 | *Mitigated 2026-12-28.* The worker no longer holds the Docker socket; `starmail-docker-proxy` does. Remaining: a compromised worker can still stop, read or delete StarMail cells, and a flaw in the proxy (small, reachable only from the worker) would expose the socket. | Run the proxy and the daemon on dedicated hosts; a rootless or user-namespaced daemon for cells. |
+| R2 | *Closed 2026-12-28.* The worker's metrics listener is bound to its Compose-network address, out of reach of tenant networks. | — |
 | R3 | The derivation root cannot be rotated: a leaked root exposes all derived secrets, including future generations. | Root rotation with a grace period (verify with both roots). |
 | R4 | The API has no rate limiting; OIDC and SCIM brute force is impractical (asymmetric tokens, 256-bit tokens), but expensive endpoints can be flooded. | Per-actor and per-IP limits at the API or a reverse proxy. |
 | R5 | Cells reach the host's bridge gateway, and with it any host service listening on all interfaces. | Host firewall rules (DOCKER-USER chain) denying tenant networks to the host, except DNS. |
@@ -195,3 +205,5 @@ Ranked by impact. Each is tracked until closed.
 - A new stored secret must be sealed with its tenant and purpose, and added
   to the re-seal sources in `src/keys.rs`.
 - A new outbound connection must go through the public-address check.
+- A new Docker call by the worker must be allowed in `src/docker_proxy.rs`,
+  with its body fields reviewed, or the proxy refuses it.

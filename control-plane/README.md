@@ -804,8 +804,9 @@ administrator secret:
 The worker reaches each cell either through the published loopback port
 (`STARMAIL_DOCKER_CELL_ACCESS=published`, worker on the host) or by joining
 the tenant network and using the internal hostname (`network`, used by
-Compose; the worker container is identified by `HOSTNAME` or
-`STARMAIL_DOCKER_SELF_CONTAINER`).
+Compose; the worker container is identified by
+`STARMAIL_DOCKER_SELF_CONTAINER`, or `HOSTNAME` without it). A recreated
+worker container joins the tenant networks again before reaching a cell.
 
 Deletion removes the container, the network and both volumes after checking
 the ownership labels of each; a foreign resource aborts the operation.
@@ -816,14 +817,55 @@ a read-only root filesystem, bounded memory/CPU/PIDs, bounded logs,
 `NET_BIND_SERVICE`, and an `unless-stopped` restart policy. Only the recovery
 HTTP port is published, bound to `127.0.0.1` using a dynamic host port. No
 mail port of a cell is published: inbound SMTP arrives through the mail edge
-on the tenant network (see "Inbound mail"), and IMAP, POP3 and submission are
-not reachable from outside yet.
+on the tenant network (see "Inbound mail"), and mail clients through the
+edge's client listeners (see "Mail clients").
 
-For privilege separation, only `control-plane-worker` mounts the Docker
-socket; `control-plane-api` never receives it. On Linux, set `DOCKER_GID` to
-the host Docker group id if the default group `0` cannot access the socket.
-Production should use an authenticated Docker API/socket proxy and an image
-digest rather than a mutable semantic-version tag.
+### The Docker socket proxy
+
+No StarMail process that runs jobs holds the Docker socket. The worker
+reaches the daemon through `starmail-docker-proxy` (`DOCKER_HOST`, Compose
+service `docker-proxy`, same image), the only container that mounts the
+socket. The proxy forwards just the calls the worker makes, on StarMail's own
+resources, and refuses everything else with `403`:
+
+- routes: ping and version; inspecting and pulling the configured images
+  (`STARMAIL_DOCKER_PROXY_IMAGES`); create, inspect, start, stop, restart,
+  wait, logs, archive upload and download, exec and remove on
+  `<prefix>-cell-<tenant>` and its `-restore` helper; create, inspect, remove,
+  connect and disconnect on `<prefix>-net-<tenant>`; create, inspect and
+  remove on `<prefix>-config-<tenant>` and `<prefix>-data-<tenant>`; inspect
+  on the configured peers (`STARMAIL_DOCKER_PROXY_PEERS`: the worker and the
+  mail edge, which join tenant networks).
+- bodies, checked against an allowlist of keys, so a field Docker adds later
+  is refused until reviewed:
+  - containers: one of the configured images, `STALWART_*` environment only,
+    labels naming the tenant of the container's name, no privilege,
+    `CapDrop [ALL]` and only `NET_BIND_SERVICE` added,
+    `no-new-privileges`, memory and PID limits, binds of the tenant's own
+    volumes only, network `none` or the tenant's own, `json-file` logs;
+  - volumes: no driver options (they can bind host paths);
+  - networks: plain bridges with labels;
+  - attachments: a cell or a peer, no endpoint configuration;
+  - execs: no privilege, no user, no stdin. Only exec ids created through
+    the proxy can be started or read.
+- one request per connection (`Connection: close` upstream), with bodies
+  relayed exactly as framed, so an allowed request cannot smuggle another.
+
+Refusals are logged with the method and path, never the body: a cell's
+environment carries its administrator credential. The proxy listens only on
+`docker-control`, an internal Compose network that only the worker joins; the
+API, the cells and the tenant networks cannot reach it.
+
+A compromised worker can therefore still manage StarMail cells (stop them,
+read their volumes), but can no longer start a privileged container, mount a
+host path or touch any other container. See `THREAT_MODEL.md` (R1). On Linux,
+set `DOCKER_GID` to the host Docker group id if the default group `0` cannot
+access the socket. In production, pin the cell image by digest.
+
+The worker's metrics listener binds by name (`STARMAIL_METRICS_BIND:
+control-plane-worker:9187`), which resolves to its Compose-network address.
+The worker also joins every tenant network, but the listener is not on those
+addresses, so a cell cannot reach it (R2).
 
 Useful commands:
 

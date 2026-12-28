@@ -14,6 +14,7 @@ RUN apt-get update \
     && install -d -o starmail -g starmail -m 0700 /var/lib/starmail/backups
 COPY --from=builder /build/target/release/starmail-control-plane /usr/local/bin/starmail-control-plane
 COPY --from=builder /build/target/release/starmail-edge /usr/local/bin/starmail-edge
+COPY --from=builder /build/target/release/starmail-docker-proxy /usr/local/bin/starmail-docker-proxy
 USER starmail
 EXPOSE 8088 2525
 ENTRYPOINT ["/usr/local/bin/starmail-control-plane"]

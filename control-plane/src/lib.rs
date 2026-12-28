@@ -8,6 +8,7 @@ pub mod config;
 pub mod crypto;
 mod csv;
 pub mod dns;
+pub mod docker_proxy;
 pub mod edge;
 mod error;
 mod idempotency;

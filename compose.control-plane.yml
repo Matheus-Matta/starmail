@@ -98,8 +98,13 @@ services:
       STARMAIL_RUNTIME_MODE: worker
       STARMAIL_PROVISIONER: docker
       STARMAIL_WORKER_ID: compose-docker-worker-1
-      STARMAIL_DOCKER_IMAGE: starmail/stalwart-oss:1.3.2
+      STARMAIL_DOCKER_IMAGE: ${STARMAIL_CELL_IMAGE:-starmail/stalwart-oss:1.3.2}
       STARMAIL_DOCKER_RESOURCE_PREFIX: starmail
+      # No Docker socket here: the worker reaches the daemon only through
+      # docker-proxy, which allows just the calls it makes on StarMail's own
+      # resources (THREAT_MODEL.md, R1).
+      DOCKER_HOST: tcp://docker-proxy:2375
+      STARMAIL_DOCKER_SELF_CONTAINER: starmail-control-plane-control-plane-worker-1
       STARMAIL_DOCKER_HOST_IP: 127.0.0.1
       STARMAIL_DOCKER_PUBLISH_ADMIN: "true"
       STARMAIL_DOCKER_PULL_MISSING: "false"
@@ -108,7 +113,7 @@ services:
       STARMAIL_DOCKER_NANO_CPUS: 2000000000
       STARMAIL_DOCKER_PIDS_LIMIT: 512
       # The worker joins each tenant network to reach the cell management
-      # API by its internal hostname; HOSTNAME identifies this container.
+      # API by its internal hostname.
       STARMAIL_DOCKER_CELL_ACCESS: network
       STARMAIL_USAGE_INTERVAL_SECS: ${STARMAIL_USAGE_INTERVAL_SECS:-900}
       # Encrypted tenant backups. Their keys live only in the database, so
@@ -128,17 +133,48 @@ services:
       STARMAIL_BACKUP_S3_SECRET_ACCESS_KEY: ${STARMAIL_BACKUP_S3_SECRET_ACCESS_KEY:-}
       # Worker metrics, cell target discovery and the cell metrics proxy,
       # for Prometheus on the compose network (not published on the host).
-      STARMAIL_METRICS_BIND: 0.0.0.0:9187
+      # Bound to the worker's compose-network address by name, so the cells
+      # on the tenant networks the worker joins cannot reach it (R2).
+      STARMAIL_METRICS_BIND: control-plane-worker:9187
       # The mail edge joins each tenant network to reach the cell's SMTP port.
       STARMAIL_EDGE_CONTAINER: starmail-control-plane-mail-edge-1
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
       - starmail-control-plane-backups:/var/lib/starmail/backups
-    group_add:
-      - "${DOCKER_GID:-0}"
+    networks: [default, docker-control]
     depends_on:
       postgres:
         condition: service_healthy
+      docker-proxy:
+        condition: service_started
+    restart: unless-stopped
+
+  # The only holder of the Docker socket. It forwards the worker's calls on
+  # StarMail resources (cells, their volumes and networks) and refuses the
+  # rest: privileged containers, other images, host paths, other containers
+  # (control-plane/src/docker_proxy.rs). It is reachable only on the internal
+  # docker-control network, which nothing but the worker joins.
+  docker-proxy:
+    image: starmail/control-plane:dev
+    build:
+      context: ./control-plane
+    entrypoint: ["/usr/local/bin/starmail-docker-proxy"]
+    environment:
+      STARMAIL_DOCKER_PROXY_BIND: 0.0.0.0:2375
+      STARMAIL_DOCKER_PROXY_UPSTREAM: unix:///var/run/docker.sock
+      STARMAIL_DOCKER_RESOURCE_PREFIX: starmail
+      STARMAIL_DOCKER_PROXY_IMAGES: ${STARMAIL_CELL_IMAGE:-starmail/stalwart-oss:1.3.2}
+      # Containers that may be inspected and attached to tenant networks.
+      STARMAIL_DOCKER_PROXY_PEERS: starmail-control-plane-control-plane-worker-1,starmail-control-plane-mail-edge-1
+      RUST_LOG: starmail_control_plane=info,starmail_docker_proxy=info
+      RUST_LOG_FORMAT: json
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - "${DOCKER_GID:-0}"
+    networks: [docker-control]
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
 
   # The public SMTP endpoint (MX) for every tenant domain: routes each
@@ -260,6 +296,11 @@ services:
       context: ./stalwart
       dockerfile: Dockerfile
     command: ["--help"]
+
+networks:
+  # Worker to docker-proxy only; internal, no route out.
+  docker-control:
+    internal: true
 
 volumes:
   starmail-control-plane-db:

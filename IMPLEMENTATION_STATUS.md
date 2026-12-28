@@ -1569,3 +1569,65 @@ fixed. Residual risks R1 to R9 are listed in the threat model.
 Remaining (Phase 6): R1 (Docker socket proxy) and R2 (metrics listener on
 tenant networks) are the next hardening steps; then derivation-root
 rotation, HA and cell placement, upgrade canaries, SLOs and external review.
+
+## 2026-12-28 — Docker socket proxy and worker metrics off tenant networks (R1, R2)
+
+Delivered:
+
+- `starmail-docker-proxy` (`src/docker_proxy.rs`, Compose service
+  `docker-proxy`, same image), now the only holder of the Docker socket. The
+  worker reaches it through `DOCKER_HOST` on `docker-control`, an internal
+  network that nothing else joins.
+  - It allows only the worker's own calls, on resources named like
+    StarMail's: cells and their restore helpers, tenant networks and
+    volumes, the configured images, and inspection and attachment of
+    configured peers (worker, edge).
+  - Request bodies are checked against key allowlists:
+    - containers: configured image, `STALWART_*` environment, tenant
+      labels matching the name, no privilege, fixed capabilities and
+      security options, limits required, own volumes and network only,
+      `json-file` logs;
+    - volumes: no driver options;
+    - networks: plain bridges;
+    - attachments: cells or peers only;
+    - execs: no privilege, user or stdin, and only ids the proxy created.
+  - One request per connection, with bodies relayed exactly as framed
+    (Content-Length or chunked), so an allowed request cannot smuggle a
+    second one. Refusals log the path, never the body.
+- The worker no longer mounts the socket (Compose); its own container name
+  is explicit.
+- `STARMAIL_METRICS_BIND` accepts `host:port`, resolved at start. In Compose
+  `control-plane-worker:9187` binds the worker's Compose-network address, so
+  cells on the tenant networks the worker joins cannot reach it.
+- README ("The Docker socket proxy"), THREAT_MODEL (R1 mitigated, R2 closed),
+  `.env.example`.
+
+Validation:
+
+- Six proxy unit tests:
+  - routes and names, including encoded traversal and NUL;
+  - 22 malicious variations of a cell creation;
+  - volumes, networks, attachments and execs;
+  - forwarding that cannot be smuggled, and chunked bodies;
+  - exec ids. Plus metrics-bind resolution.
+- 119 unit tests, `tests/routes.rs`, and 16/16 integration tests.
+- Live `e2e_proxy`, 20/20:
+  - no socket in the worker;
+  - ten attack attempts from inside the worker container, all refused:
+    list containers, a privileged cell mounting `/`, another image, an
+    unmanaged name, stopping Postgres, exec in the API, a host-bound
+    volume, attaching Postgres to a tenant network, pulling an image, the
+    event stream;
+  - the API and tenant networks cannot reach the proxy;
+  - tenant networks cannot reach the worker's metrics, while the Compose
+    network still can;
+  - provisioning, suspend, resume and delete all work through the proxy.
+- Regressions through the proxy: backup E2E 30/30 (online backup through
+  exec, archive download, restore helper with upload, wait and logs), mail
+  edge E2E 28/28. The proxy refused exactly the ten attacks and no
+  legitimate call.
+
+Remaining (Phase 6): the derivation root rotation (R3), API rate limits (R4),
+host firewall for tenant networks (R5), per-tenant encryption at rest (R6),
+cell certificate pinning (R7), HA and cell placement, upgrade canaries, SLOs
+and external review.
