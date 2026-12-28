@@ -36,6 +36,7 @@ use crate::{
         TokenSlot,
     },
     cell_metrics::MetricsServer,
+    cell_tls::{self, CellIdentity},
     crypto::{self, CryptoError, SecretBox},
     dns::{DnsError, DomainVerifier, VerificationOutcome},
     metrics::WorkerMetrics,
@@ -717,7 +718,65 @@ impl Worker {
         if let Some(config) = sso {
             admin.apply_sso(config).await?;
         }
+        // The certificate the edge pins, recorded with the cell.
+        let identity = self.cell_identity(tenant_id).await?;
+        admin.apply_tls_certificate(&identity).await?;
+        set_fingerprint(&mut runtime, &identity)?;
         Ok(runtime)
+    }
+
+    /// Installs the cell's certificate if it is missing and records the pin.
+    async fn pin_cell(&self, tenant_id: Uuid, admin: &CellAdmin) -> Result<(), WorkerError> {
+        let identity = self.cell_identity(tenant_id).await?;
+        admin.apply_tls_certificate(&identity).await?;
+        sqlx::query(
+            "UPDATE cells SET metadata = jsonb_set(metadata, '{tlsFingerprint}', to_jsonb($2::text))
+             WHERE tenant_id = $1 AND metadata->>'tlsFingerprint' IS DISTINCT FROM $2",
+        )
+        .bind(tenant_id)
+        .bind(identity.fingerprint()?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The tenant cell's TLS identity, created on first use. Concurrent
+    /// creators converge on whichever row is inserted first.
+    async fn cell_identity(&self, tenant_id: Uuid) -> Result<CellIdentity, WorkerError> {
+        let load = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT sealed FROM tenant_secrets WHERE tenant_id = $1 AND purpose = $2",
+            )
+            .bind(tenant_id)
+            .bind(cell_tls::PURPOSE)
+            .fetch_optional(&self.pool)
+            .await
+        };
+        let sealed = match load().await? {
+            Some(sealed) => sealed,
+            None => {
+                let identity = CellIdentity::generate(tenant_id)?;
+                let sealed = self.secrets.seal(
+                    tenant_id,
+                    cell_tls::PURPOSE,
+                    identity.to_json().as_bytes(),
+                )?;
+                sqlx::query(
+                    "INSERT INTO tenant_secrets (tenant_id, purpose, sealed)
+                     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                )
+                .bind(tenant_id)
+                .bind(cell_tls::PURPOSE)
+                .bind(&sealed)
+                .execute(&self.pool)
+                .await?;
+                load().await?.ok_or(WorkerError::DependencyNotReady)?
+            }
+        };
+        let json = self
+            .secrets
+            .open_string(tenant_id, cell_tls::PURPOSE, &sealed)?;
+        Ok(CellIdentity::from_json(&json)?)
     }
 
     /// The tenant's effective mail policy, its generation, and whether the
@@ -1016,7 +1075,12 @@ impl Worker {
         let slug = self.tenant_slug(job.tenant_id).await?;
         let runtime = match &self.provisioner {
             Provisioner::Docker(docker) => {
-                Some(docker.ensure_tenant(job.tenant_id, &slug, &secret).await?)
+                let mut runtime = docker.ensure_tenant(job.tenant_id, &slug, &secret).await?;
+                // The recreated container keeps its registry, and with it
+                // the certificate: the pin stays with the cell.
+                let identity = self.cell_identity(job.tenant_id).await?;
+                set_fingerprint(&mut runtime, &identity)?;
+                Some(runtime)
             }
             _ => None,
         };
@@ -2142,6 +2206,12 @@ impl Worker {
         if let Err(error) = admin.apply_metrics(&username, &password).await {
             warn!(tenant_id = %job.tenant_id, %error, "cell metrics configuration failed");
         }
+        // Cells created before certificate pinning get their identity here.
+        if let CellAdmin::Stalwart(_) = &admin
+            && let Err(error) = self.pin_cell(job.tenant_id, &admin).await
+        {
+            warn!(tenant_id = %job.tenant_id, %error, "cell certificate configuration failed");
+        }
         // A recreated mail edge container has lost its tenant networks.
         if let Provisioner::Docker(docker) = &self.provisioner
             && let Err(error) = docker.attach_edge(job.tenant_id).await
@@ -2640,6 +2710,15 @@ async fn store_dkim_records(
     Ok(())
 }
 
+/// Records the certificate the edge pins in the cell's metadata.
+fn set_fingerprint(runtime: &mut CellRuntime, identity: &CellIdentity) -> Result<(), WorkerError> {
+    let fingerprint = identity.fingerprint()?;
+    if let Some(metadata) = runtime.metadata.as_object_mut() {
+        metadata.insert("tlsFingerprint".to_owned(), Value::from(fingerprint));
+    }
+    Ok(())
+}
+
 async fn upsert_cell(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
@@ -2818,6 +2897,8 @@ enum WorkerError {
     BackupDigestMismatch,
     #[error("mail migration: {0}")]
     Migration(String),
+    #[error("{0}")]
+    CellTls(#[from] crate::cell_tls::CellTlsError),
 }
 
 /// The longest an online backup may take on the cell.

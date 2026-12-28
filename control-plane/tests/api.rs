@@ -5860,6 +5860,25 @@ async fn mail_routes_and_dns_records() {
         ])
     );
 
+    // The pin of each cell's certificate goes with its route; a malformed
+    // value is not passed on.
+    let pin = "ab".repeat(32);
+    for (tenant, value) in [(&acme, pin.as_str()), (&beta, "not-a-fingerprint")] {
+        sqlx::query(
+            "UPDATE cells SET metadata = metadata || jsonb_build_object('tlsFingerprint', $2::text)
+             WHERE tenant_id = $1::uuid",
+        )
+        .bind(tenant)
+        .bind(value)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    }
+    let (_, _, body) = raw(&h.app, "GET", routes_uri, &[("authorization", &edge)], None).await;
+    let table = routes(&body);
+    assert_eq!(table[0]["tlsFingerprint"], pin.as_str(), "{table}");
+    assert!(table[1].get("tlsFingerprint").is_none(), "{table}");
+
     // A domain not yet in the cell is not routed; a suspended tenant's
     // domains are deferred, so senders retry.
     h.create_domain(&acme, "pending-routing.example").await;

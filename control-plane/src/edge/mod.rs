@@ -67,7 +67,7 @@ pub struct EdgeConfig {
     /// The ports of the cells' own TLS listeners.
     pub cell_ports: CellPorts,
     /// TLS towards the cells' client ports. `None` only in tests (plain).
-    pub cell_tls: Option<Arc<rustls::ClientConfig>>,
+    pub cell_tls: Option<client::CellTls>,
 }
 
 /// The client listeners the edge offers; each is optional.
@@ -179,7 +179,7 @@ impl EdgeConfig {
             )?,
             clients,
             cell_ports: CellPorts::default(),
-            cell_tls: Some(client::cell_tls()),
+            cell_tls: Some(client::CellTls::new()),
         })
     }
 }
@@ -211,8 +211,9 @@ pub mod client;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    /// The cell's SMTP address (`host:port`).
-    Deliver(String),
+    /// The cell's SMTP address (`host:port`), and the SHA-256 of its
+    /// certificate, pinned when the edge opens TLS to the cell.
+    Deliver(String, Option<String>),
     /// The tenant is suspended or its cell is not ready: try again later.
     Defer,
 }
@@ -247,6 +248,8 @@ struct RouteEntry {
     domain: String,
     action: String,
     upstream: Option<String>,
+    #[serde(rename = "tlsFingerprint")]
+    tls_fingerprint: Option<String>,
 }
 
 fn parse_routes(body: &[u8]) -> Result<HashMap<String, Route>, serde_json::Error> {
@@ -256,7 +259,12 @@ fn parse_routes(body: &[u8]) -> Result<HashMap<String, Route>, serde_json::Error
         .into_iter()
         .map(|entry| {
             let route = match (entry.action.as_str(), entry.upstream) {
-                ("deliver", Some(upstream)) => Route::Deliver(upstream),
+                ("deliver", Some(upstream)) => Route::Deliver(
+                    upstream,
+                    entry
+                        .tls_fingerprint
+                        .filter(|pin| crate::cell_tls::valid_fingerprint(pin)),
+                ),
                 _ => Route::Defer,
             };
             (entry.domain.to_ascii_lowercase(), route)
@@ -604,7 +612,7 @@ impl<'a> Session<'a> {
                     .await?;
                 return Ok(Next::Continue);
             }
-            Some(Route::Deliver(target)) => target.clone(),
+            Some(Route::Deliver(target, _)) => target.clone(),
         };
         match &self.upstream {
             // One transaction goes to one cell: senders deliver the other
@@ -1058,7 +1066,7 @@ mod tests {
                 {"domain":"c.example","action":"deliver"}]}"#,
         )
         .unwrap();
-        assert_eq!(table["a.example"], Route::Deliver("cell-a:25".into()));
+        assert_eq!(table["a.example"], Route::Deliver("cell-a:25".into(), None));
         assert_eq!(table["b.example"], Route::Defer);
         assert_eq!(table["c.example"], Route::Defer);
     }
@@ -1150,10 +1158,10 @@ mod tests {
 
         let routes = Arc::new(Routes::default());
         let mut table = HashMap::new();
-        table.insert("a.example".to_owned(), Route::Deliver(cell_address));
+        table.insert("a.example".to_owned(), Route::Deliver(cell_address, None));
         table.insert(
             "b.example".to_owned(),
-            Route::Deliver("127.0.0.1:9".to_owned()),
+            Route::Deliver("127.0.0.1:9".to_owned(), None),
         );
         table.insert("held.example".to_owned(), Route::Defer);
         routes.replace(table);

@@ -171,6 +171,16 @@ impl CellAdmin {
         }
     }
 
+    pub async fn apply_tls_certificate(
+        &self,
+        identity: &crate::cell_tls::CellIdentity,
+    ) -> Result<bool, CellAdminError> {
+        match self {
+            Self::Mock => Ok(false),
+            Self::Stalwart(admin) => admin.apply_tls_certificate(identity).await,
+        }
+    }
+
     /// Point the cell's store backup at [`ONLINE_BACKUP_DIR`] and queue a
     /// backup task, returning its id (see `StalwartAdmin::start_store_backup`).
     pub async fn start_store_backup(&self) -> Result<String, CellAdminError> {
@@ -576,6 +586,104 @@ impl StalwartAdmin {
             return Err(set_error(arguments, "notUpdated", "singleton"));
         }
         check_reload(responses.get(1))?;
+        Ok(true)
+    }
+
+    /// Make `identity` the cell's only TLS certificate (a `Certificate`
+    /// registry object, OSS). Stalwart serves its single certificate for
+    /// every name, SNI or not, so every TLS listener presents it and the
+    /// edge's pin matches; the singleton system settings are left alone.
+    /// True when it changed the cell; the certificates are reloaded at
+    /// once, no restart needed. Any other certificate is removed.
+    pub async fn apply_tls_certificate(
+        &self,
+        identity: &crate::cell_tls::CellIdentity,
+    ) -> Result<bool, CellAdminError> {
+        let wanted = identity.certificate.trim();
+        let responses = self
+            .call(json!([["x:Certificate/get", {"properties": ["certificate"]}, "c"]]))
+            .await?;
+        let certificates = method_arguments(&responses[0])?
+            .get("list")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let pem_of = |certificate: &Value| {
+            certificate
+                .get("certificate")
+                .and_then(|text| text.get("value"))
+                .and_then(Value::as_str)
+                .map(|pem| pem.trim().to_owned())
+        };
+        let id_of = |certificate: &Value| {
+            certificate
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        if let [only] = certificates.as_slice()
+            && pem_of(only).as_deref() == Some(wanted)
+        {
+            return Ok(false);
+        }
+        // Another certificate with the same PEM is reused, not duplicated.
+        let existing = certificates
+            .iter()
+            .find(|certificate| pem_of(certificate).as_deref() == Some(wanted))
+            .and_then(id_of);
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let responses = self
+                    .call(json!([["x:Certificate/set", {"create": {"cell": {
+                        "certificate": {"@type": "Text", "value": identity.certificate},
+                        "privateKey": {"@type": "Text", "secret": identity.private_key},
+                    }}}, "c"]]))
+                    .await?;
+                let arguments = method_arguments(&responses[0])?;
+                arguments
+                    .get("created")
+                    .and_then(|created| created.get("cell"))
+                    .and_then(|created| created.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| set_error(arguments, "notCreated", "cell"))?
+            }
+        };
+        // Any other certificate goes: with two, a name could select the
+        // wrong one and the edge would refuse the cell.
+        let stale: Vec<String> = certificates
+            .iter()
+            .filter_map(id_of)
+            .filter(|other| *other != id)
+            .collect();
+        let mut calls = Vec::new();
+        if !stale.is_empty() {
+            calls.push(json!(["x:Certificate/set", {"destroy": stale}, "d"]));
+        }
+        calls.push(
+            json!(["x:Action/set", {"create": {"tls": {"@type": "ReloadTlsCertificates"}}}, "r"]),
+        );
+        let responses = self.call(Value::Array(calls)).await?;
+        if !stale.is_empty() {
+            let destroyed = method_arguments(&responses[0])?;
+            if let Some(kept) = stale.iter().find(|other| {
+                !destroyed
+                    .get("destroyed")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(other.as_str())))
+            }) {
+                return Err(set_error(destroyed, "notDestroyed", kept));
+            }
+        }
+        let reload = method_arguments(responses.last().expect("reload response"))?;
+        if reload
+            .get("created")
+            .and_then(|created| created.get("tls"))
+            .is_none()
+        {
+            return Err(set_error(reload, "notCreated", "tls"));
+        }
         Ok(true)
     }
 
@@ -1617,10 +1725,39 @@ fn set_error(arguments: &Value, field: &str, id: &str) -> CellAdminError {
                 .get("type")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            match error.get("description").and_then(Value::as_str) {
+            let mut detail = match error.get("description").and_then(Value::as_str) {
                 Some(description) => format!("{kind}: {description}"),
                 None => kind.to_owned(),
+            };
+            // Which properties failed, never their values (a value may be
+            // secret material).
+            let failed: Vec<String> = error
+                .get("validationErrors")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .chain(
+                    error
+                        .get("properties")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten(),
+                )
+                .filter_map(|entry| {
+                    entry.as_str().map(str::to_owned).or_else(|| {
+                        let property = entry.get("property").and_then(Value::as_str)?;
+                        let kind = entry
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("invalid");
+                        Some(format!("{property} ({kind})"))
+                    })
+                })
+                .collect();
+            if !failed.is_empty() {
+                detail.push_str(&format!(" [{}]", failed.join(", ")));
             }
+            detail
         })
         .unwrap_or_else(|| "no result for object".to_owned());
     CellAdminError::Rejected(detail)

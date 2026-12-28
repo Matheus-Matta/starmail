@@ -1806,3 +1806,61 @@ Remaining: DNS restricted to configured resolvers, an alert when a cell host
 runs without the guard; per-tenant encryption at rest (R6), cell certificate
 pinning (R7), a shared rate-limit store, HA and cell placement, upgrade
 canaries, SLOs and external review.
+
+## 2026-12-28 — Cell certificate pinning (R7)
+
+Delivered:
+
+- Each cell has its own TLS identity: the worker generates an ECDSA P-256
+  key and a self-signed certificate (`rcgen`, `<tenant>.cell.starmail.internal`,
+  20 years) on first start. The pair is sealed in `tenant_secrets` (purpose
+  `cell_tls`, migration `0017`), so master-key rotation re-seals it and a
+  restored or rebuilt cell keeps the same identity.
+- The worker installs it through the cell's registry API as the cell's only
+  `Certificate` object (OSS) and reloads the certificates without a restart
+  (`ReloadTlsCertificates`). Stalwart serves a lone certificate for every
+  name. Other certificates are removed.
+- The SHA-256 of the certificate is stored as `cells.metadata.tlsFingerprint`
+  and published as `tlsFingerprint` on `/internal/v1/mail-routes` (only
+  well-formed values pass).
+- The edge's TLS client towards the cell accepts only the certificate with
+  that digest; handshake signatures are still verified. Without a pin, or
+  with another certificate, the login is withheld with a temporary failure
+  (IMAP `[UNAVAILABLE]`, SMTP `454`, POP3 `[SYS/TEMP]`), and a mismatch is
+  logged as a warning.
+- Provisioning, resume, restore and credential rotation install the
+  certificate before the cell is ready. The worker's usage run installs it
+  on existing cells and repairs a drifted certificate or pin.
+- Cell administration errors now name the properties that failed
+  validation (never their values).
+
+Validation:
+
+- Unit tests (133): identity generation and fingerprint format; a real TLS
+  handshake accepted with the right pin and refused with another (detected
+  as a pin mismatch); no login sent without a pin.
+- Integration suite 18/18; the mail-routes test checks that the pin passes through and
+  that a malformed one is dropped.
+- Live `e2e_pin`, 16/16:
+  - the pin is recorded and published to the edge;
+  - the key is sealed, with no plaintext key in the database;
+  - with the worker stopped, a wrong pin and a missing pin each withhold
+    the login (`[UNAVAILABLE]`, not a wrong password), with the warning or
+    the "not pinned yet" log;
+  - once restarted, the worker restores the same pin and logins work again;
+  - credential rotation keeps the pin;
+  - the key is removed with the tenant.
+- Live `e2e_clients` 28/28: IMAP, submission and POP3 through the pinned
+  hop, suspend and resume.
+- Regressions: mail edge E2E 28/28, backups E2E 30/30 (restore keeps the
+  cell's identity).
+- Found and fixed on the way: setting the cell's default certificate in its
+  system settings failed validation on a fresh cell (no default hostname
+  yet); the single-certificate approach needs no system settings.
+
+The edge-to-cell SMTP hop (inbound mail, no credentials) stays plain on the
+tenant's private network.
+
+Remaining: per-tenant encryption at rest (R6), DNS restricted to configured
+resolvers, a shared rate-limit store, HA and cell placement, upgrade
+canaries, SLOs and external review.

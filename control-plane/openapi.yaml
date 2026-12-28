@@ -93,6 +93,14 @@ paths:
                         domain: { type: string }
                         action: { type: string, enum: [deliver, defer] }
                         upstream: { type: string, description: 'host:port, with action deliver' }
+                        tlsFingerprint:
+                          type: string
+                          pattern: '^[0-9a-f]{64}$'
+                          description: >-
+                            SHA-256 of the cell's certificate (DER), with action
+                            deliver once the cell is pinned: the only certificate
+                            the edge accepts when it opens TLS to the cell for a
+                            mail client.
         '401': { description: Missing or wrong edge token }
         '404': { description: The mail edge is not enabled }
   /v1/alerts:

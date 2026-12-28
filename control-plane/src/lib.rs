@@ -4,6 +4,7 @@ pub mod auth;
 pub mod backup;
 pub mod cell_admin;
 pub mod cell_metrics;
+pub mod cell_tls;
 pub mod config;
 pub mod crypto;
 mod csv;

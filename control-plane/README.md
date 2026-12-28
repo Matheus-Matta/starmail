@@ -802,9 +802,8 @@ How a session goes:
   literals per connection, with the edge's timeouts. Credentials are never
   logged.
 
-TLS towards the cell does not verify the cell's self-signed certificate: the
-connection stays on the tenant's private network, and only the edge is
-attached there besides the cell. The worker sets
+TLS towards the cell is pinned to the cell's own certificate (see "Cell
+certificate pinning" below): a login goes to no other server. The worker sets
 `overrideProxyTrustedNetworks` on the cell's `smtp`, `submissions`, `imaps`
 and `pop3s` listeners, so those ports take only connections that carry the
 header (the cell restarts once when that changes). JMAP and the web
@@ -932,6 +931,40 @@ The worker's metrics listener binds by name (`STARMAIL_METRICS_BIND:
 control-plane-worker:9187`), which resolves to its Compose-network address.
 The worker also joins every tenant network, but the listener is not on those
 addresses, so a cell cannot reach it (R2).
+
+### Cell certificate pinning
+
+The edge decrypts mail-client logins and forwards them over TLS to the
+tenant's cell, so it must know that the server on the other end is that
+cell. Each cell has its own certificate, and the edge accepts no other:
+
+- On first start the worker generates the cell's identity: an ECDSA P-256
+  key and a self-signed certificate for `<tenant>.cell.starmail.internal`,
+  valid for 20 years. The pair is sealed in `tenant_secrets` (purpose
+  `cell_tls`, re-sealed by master-key rotation like every other secret), so
+  a cell rebuilt from a backup or a new runtime keeps the same identity.
+- The worker installs it through the cell's registry API as the cell's only
+  `Certificate` object (OSS) and reloads the certificates, with no restart.
+  Stalwart serves a lone certificate for every name, so `imaps`,
+  `submissions` and `pop3s` all present it. Any other certificate in the
+  cell is removed.
+- The SHA-256 of the certificate (DER) is recorded as the cell's
+  `metadata.tlsFingerprint`, and `/internal/v1/mail-routes` hands it to the
+  edge with the route. The edge's TLS client accepts only a certificate
+  with that digest (no CA, name or validity check: the pin is the identity;
+  handshake signatures are still verified).
+- No pin, or a different certificate: the login is not sent. The client
+  gets a temporary failure (IMAP `[UNAVAILABLE]`, SMTP `454`, POP3
+  `[SYS/TEMP]`), and a mismatch is logged as a warning (`cell certificate
+  does not match its pin`).
+- Provisioning, resume, restore and credential rotation install the
+  certificate before the cell is ready. The worker's usage run (every
+  `STARMAIL_USAGE_INTERVAL_SECS`) installs it on cells created before
+  pinning and puts back a certificate or pin that drifted.
+
+The edge-to-cell SMTP hop (port 25, inbound mail) stays plain on the
+tenant's private network: it carries no credentials, and the message is
+already public to the sender.
 
 ### Tenant network guard
 
