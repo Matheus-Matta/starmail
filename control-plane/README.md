@@ -111,7 +111,9 @@ For local tests with domains you do not control, start the stack with
 
 ## Current security boundary
 
-The bearer token is intentionally development-only. `STARMAIL_AUTH_MODE=oidc`
+`STARMAIL_AUTH_MODE` has no default: it must be `dev` or `oidc`, so a
+deployment cannot fall back to development tokens by omission. The bearer
+token is intentionally development-only. `STARMAIL_AUTH_MODE=oidc`
 enables OIDC discovery, asymmetric JWT signature verification, exact
 issuer/audience checks and database-backed RBAC. Configure
 `STARMAIL_OIDC_ISSUER` and `STARMAIL_OIDC_AUDIENCE`; HTTP issuers are rejected
@@ -847,3 +849,18 @@ They cover the Phase 1 isolation criterion (two tenants, one domain and two
 mailboxes each, cross-tenant ids, role limits, revoked bindings), lifecycle,
 optimistic concurrency, quotas under concurrent creation, append-only tables,
 tenant deletion and recovery of jobs abandoned by a crashed worker.
+
+`every_operation_is_isolated_between_tenants` is the cross-tenant matrix
+(Phase 6). It seeds two tenants with one resource of every kind, then probes
+every operation of `openapi.yaml`, over 1,100 requests:
+
+- another tenant's path, and another tenant's id under one's own path, must
+  answer exactly like an id that exists nowhere: same status, same body
+  with ids masked, a client error;
+- malformed ids must never cause a server error;
+- successful answers must contain none of the other tenant's identifiers;
+- the other tenant's rows must be unchanged.
+
+`tests/routes.rs` (no database) fails when a route is missing from
+`openapi.yaml` or the document lists a route that does not exist, so every
+route is in the matrix. See `THREAT_MODEL.md` at the repository root.

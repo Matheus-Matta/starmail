@@ -1,0 +1,197 @@
+# StarMail threat model
+
+Scope: the control plane (API and worker), the mail edge, the StarMail
+console in the Bulwark fork, and the boundary to the tenant cells (one
+Stalwart OSS instance per tenant). Stalwart's own code is out of scope
+except where StarMail configures or reaches it.
+
+Last reviewed: 2026-12-28. Review again when a trust boundary, an
+authentication path or a stored secret changes.
+
+## Assets
+
+| Asset | Where it lives | Why it matters |
+|---|---|---|
+| Mail and mailbox data | cell volumes, backups | the customer's data |
+| Mailbox credentials | cells (hashed by Stalwart); sealed in queued jobs | account takeover |
+| Cell administrator credential | `tenant_secrets` (sealed); cell environment | full control of one cell |
+| Master key and derivation root | environment; `platform_secrets` (sealed) | opens every sealed secret, derives integration secrets |
+| Backup data keys | `backups.sealed_key` | decrypt a tenant's backups |
+| SCIM tokens, webhook secrets | derived from the root, never stored | identity provisioning; event integrity |
+| Audit log | `audit_events` (append-only) | accountability, legal holds |
+| Docker daemon | host socket, mounted in the worker | root-equivalent on the host |
+
+## Actors
+
+- **Platform administrator**: operates StarMail; all tenants.
+- **Tenant roles**: admin, operator and auditor, bound per tenant. Break-glass
+  grants are time-bound and audited.
+- **Machine clients**: an identity provider (SCIM token), Prometheus
+  (metrics token), Alertmanager (alertmanager token) and the mail edge (edge
+  token).
+- **Mail users**: authenticate to their cell, through the edge or the cell's
+  web interface.
+- **Internet senders**: unauthenticated SMTP to the MX.
+- **Attackers**: anyone above acting beyond their rights, a compromised
+  tenant cell, or a network attacker.
+
+## Trust boundaries
+
+```
+ Internet ──25/465/993/995──▶ mail edge ──PROXY v2 (+TLS)──▶ cell (tenant network)
+ Internet ──HTTPS──▶ Bulwark console ──bearer──▶ control-plane API ──▶ PostgreSQL
+ IdP ──SCIM token──▶ API          Prometheus/Alertmanager ──tokens──▶ API / worker
+ worker ──Docker socket──▶ Docker daemon ──▶ cells, tenant networks, volumes
+ worker ──cell admin credential──▶ cell management API (tenant network)
+ worker ──HTTPS──▶ webhook receivers, S3, IMAP migration sources (internet)
+ cell ──SMTP──▶ internet (outbound mail)
+```
+
+B1 internet ↔ edge · B2 browser ↔ console ↔ API · B3 machine clients ↔ API ·
+B4 API/worker ↔ database · B5 worker ↔ Docker · B6 worker/edge ↔ cells ·
+B7 worker ↔ outside services · B8 tenant ↔ tenant.
+
+## Threats and controls
+
+Each line gives the STRIDE category (S, T, R, I, D, E), the control in
+place and the test that holds it.
+
+### B8 — one tenant reaching another (the core property)
+
+- **I/E — another tenant's resources through the API.** Every tenant-scoped
+  query filters on the tenant id from the path. RBAC is checked against role
+  bindings for that tenant (`rbac::require_tenant`). *Test:*
+  `every_operation_is_isolated_between_tenants` generates over 1,100 probes
+  from `openapi.yaml`, covering every operation. Each probe compares
+  another tenant's ids with ids that exist nowhere: same status, same body
+  (ids masked), never a success or a server error. Malformed ids never
+  cause a server error, the other tenant's rows are unchanged afterwards,
+  and successful answers contain none of its identifiers.
+  `tests/routes.rs` fails if a route is missing from the document, so no
+  route escapes the matrix.
+- **I — data-plane separation.** Each tenant has its own Stalwart process,
+  volumes and bridge network (`starmail-net-<tenant>`), with no shared store.
+  *Test:* `two_tenants_are_provisioned_and_fully_isolated`; live E2Es check
+  cross-tenant mail delivery and credentials.
+- **S — replaying one tenant's sealed secret into another.** The tenant id
+  and purpose are AEAD associated data (`crypto.rs`). *Test:*
+  `sealed_secrets_are_bound_to_tenant_and_purpose`.
+- **I — mail edge misrouting.** Routes are keyed by verified, active domains;
+  a transaction goes to one cell, and other tenants' recipients get `452`.
+  Client logins route by the login's domain, and the cell checks the
+  password. *Tests:* edge unit tests; `e2e_mail`, `e2e_clients`.
+
+### B1 — internet ↔ mail edge
+
+- **S — forged client addresses.** Cells trust PROXY headers only from the
+  tenant network's subnet; direct connections without a header are
+  refused (live E2E).
+- **D — connection and command floods.** Connection cap, line and message
+  limits, recipient cap, RFC 5321 timeouts, pre-auth command, failure and
+  literal limits. Per-IP rate limits are Stalwart's, applied to the real
+  client address.
+- **I — credential exposure.** Credentials are never logged (live check of
+  edge logs). TLS 1.2+ with the operator's certificate; commands sent
+  together with STARTTLS are refused.
+- **I — domain enumeration.** Unknown login domains get the same failure as a
+  wrong password, after a delay. Unknown recipient domains get `550` at RCPT,
+  as any MX answers.
+
+### B2 — browser ↔ console ↔ API
+
+- **S — stolen session.** The operator's bearer token is sealed in an
+  httpOnly, SameSite=Strict cookie scoped to the console's API routes; page
+  script never sees it. The console forwards only allow-listed routes, and
+  the API checks every request itself.
+- **S — weak or default authentication.** OIDC with asymmetric signatures and
+  exact issuer and audience checks. `STARMAIL_AUTH_MODE` has no default (set
+  in this review), development tokens must be at least 32 characters, and the
+  unsafe development switches (mock provisioner, `accept-all` domains,
+  private webhooks) are refused outside `dev`.
+- **T — lost updates and replays.** `If-Match` on mutations (`428`/`412`) and
+  idempotency keys bound to a hash of the request.
+- **R — repudiation.** The audit event is written in the same transaction as
+  the change; triggers make it append-only; exports are signed (Ed25519,
+  `verify-audit-export`).
+
+### B3 — machine clients
+
+- **S — token guessing or reuse.** SCIM tokens are 256-bit MACs compared in
+  constant time, and a token of one tenant is refused on another (matrix).
+  The metrics, Alertmanager and edge tokens are bearer secrets; without one
+  configured, those endpoints answer 404.
+- **E — SCIM beyond its tenant.** SCIM writes only mailboxes of verified
+  domains of its own tenant, within quota.
+
+### B4 — database
+
+- **I — database dump.** Every secret is sealed (XChaCha20-Poly1305) or
+  derived. A dump without the master key yields no credential. Mailbox
+  passwords live only in queued jobs and are wiped when the job finishes.
+- **T — tampering with audit.** Append-only triggers. A database superuser
+  can still bypass them: signed exports are the evidence.
+- **Key loss or rotation.** The master key rotates with retired keys kept
+  readable; the worker re-seals; a wrong key refuses to start. *Tests:*
+  `master_key_rotation_reseals_and_keeps_integrations`, live `e2e_rotation`.
+
+### B5 — worker ↔ Docker
+
+- **E — Docker socket.** The worker can do anything the daemon can: this is
+  the most privileged component. Mitigations: the worker has no public
+  listener (only the token-protected metrics port), touches only resources
+  labelled with a tenant id it verifies (`verify_owned`), and the API never
+  talks to Docker.
+- **E — container escape from a cell.** Cells run with all capabilities
+  dropped except NET_BIND_SERVICE, no-new-privileges, a read-only root
+  filesystem, noexec tmpfs, and memory, CPU and PID limits.
+
+### B6 — worker and edge ↔ cells
+
+- **S — impersonating a cell.** The edge does not verify the cell's
+  self-signed certificate. The hop stays on the tenant's private network,
+  where only the cell, the worker and the edge are attached.
+- **E — a compromised cell attacking the platform.** A cell can reach the
+  internet (it must send mail) and the host's bridge gateway. It cannot reach
+  PostgreSQL or the API, which are on the Compose network and published on
+  loopback only. The worker and the edge sit on every tenant network and
+  listen on all interfaces, so a compromised cell reaches the edge's public
+  ports (no more than any internet client can) and the worker's metrics port
+  (bearer token, `STARMAIL_METRICS_BIND`, `0.0.0.0:9187` in Compose).
+- **I — the cell administrator credential.** It is passed to the cell as an
+  environment variable, readable to anyone with Docker access (already
+  root-equivalent). It is rotated with `rotate-credentials`.
+
+### B7 — worker ↔ outside services
+
+- **SSRF via webhooks and mail migration.** HTTPS (TLS for IMAP) is
+  required. Every resolved address must be public, checked again at connect
+  time (no DNS rebinding), and redirects are never followed. Private targets
+  are allowed only in development.
+- **I — backups off site.** Files are encrypted before upload with
+  per-backup data keys sealed under the master key; the S3 store sees only
+  ciphertext and SHA-256 digests.
+
+## Residual risks
+
+Ranked by impact. Each is tracked until closed.
+
+| Id | Risk | Next step |
+|---|---|---|
+| R1 | The worker holds the Docker socket: a worker compromise is a host compromise. | Put a socket proxy in front of it, allowing only the container, network and volume calls it makes; run the worker on a dedicated host. |
+| R2 | The worker and the edge join every tenant network and listen on all interfaces, so a compromised cell reaches the worker's token-protected metrics port. | Bind the worker's metrics listener to its Compose-network address only. |
+| R3 | The derivation root cannot be rotated: a leaked root exposes all derived secrets, including future generations. | Root rotation with a grace period (verify with both roots). |
+| R4 | The API has no rate limiting; OIDC and SCIM brute force is impractical (asymmetric tokens, 256-bit tokens), but expensive endpoints can be flooded. | Per-actor and per-IP limits at the API or a reverse proxy. |
+| R5 | Cells reach the host's bridge gateway, and with it any host service listening on all interfaces. | Host firewall rules (DOCKER-USER chain) denying tenant networks to the host, except DNS. |
+| R6 | Mail data is not encrypted per tenant at rest in running cells; volume destruction is the erasure. | Per-tenant volume encryption (Phase 6). |
+| R7 | The cell's certificate is not verified on the edge-to-cell hop. | Pin each cell's certificate (fingerprint recorded when the cell is provisioned). |
+| R8 | A database superuser can rewrite the audit log. | Ship signed exports to WORM storage on a schedule. |
+| R9 | No external penetration test or independent licence review yet. | Phase 6 exit criterion. |
+
+## How to keep this current
+
+- A new route must appear in `openapi.yaml` (`tests/routes.rs`), which puts it
+  in the cross-tenant matrix automatically. A new path parameter needs a
+  seeded resource in `seed_tenant` and a request body in `body_for`.
+- A new stored secret must be sealed with its tenant and purpose, and added
+  to the re-seal sources in `src/keys.rs`.
+- A new outbound connection must go through the public-address check.

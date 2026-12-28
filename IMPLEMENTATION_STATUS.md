@@ -1524,3 +1524,48 @@ Remaining (Phase 6):
 - Root rotation; threat model; cross-tenant property tests; HA and cell
   placement; upgrade canaries; SLOs, with restore drills at realistic sizes;
   external review.
+
+## 2026-12-28 — Threat model and cross-tenant matrix (Phase 6)
+
+Delivered:
+
+- `THREAT_MODEL.md`: assets, actors and eight trust boundaries (internet to
+  edge, console to API, machine clients, database, Docker, cells, outside
+  services, tenant to tenant).
+  - For each threat: its STRIDE category, the control in place and the test
+    that holds it.
+  - Nine ranked residual risks with next steps. The top one: the worker
+    holds the Docker socket.
+- `every_operation_is_isolated_between_tenants`, generated from
+  `openapi.yaml`: 1,123 probes over all 86 operations.
+  - Another tenant's path, and another tenant's id under one's own path,
+    must answer exactly like an id that exists nowhere: same status, same
+    body with ids masked, and a client error.
+  - Ids are crossed one path parameter at a time (for example, one's own
+    webhook with another tenant's delivery).
+  - Nine malformed ids in every position (path traversal, NUL, quotes,
+    emoji, 300 characters) must never cause a server error.
+  - Successful answers must contain none of the other tenant's
+    identifiers, and the other tenant's rows must be unchanged.
+  - Global operations must each be classified: platform-only ones refuse
+    tenant administrators, lists show only one's own data, and filters on
+    another tenant answer like a filter on none.
+- `tests/routes.rs`: the routes registered in `src/api` and the operations
+  of `openapi.yaml` must match, so no route escapes the matrix. It found the
+  five SCIM discovery endpoints undocumented; they are now documented.
+- `STARMAIL_AUTH_MODE` has no default any more (it was `dev`): a deployment
+  must choose `dev` or `oidc` explicitly.
+
+Validation:
+
+- The matrix passes, three runs in a row. Mutation check: removing the
+  tenant filter from one webhook query makes it fail on both the comparison
+  and the unchanged-rows check.
+- fmt, clippy, unit tests, `tests/routes.rs` and 16/16 integration tests.
+
+Findings: no isolation bypass found. The configuration default above was
+fixed. Residual risks R1 to R9 are listed in the threat model.
+
+Remaining (Phase 6): R1 (Docker socket proxy) and R2 (metrics listener on
+tenant networks) are the next hardening steps; then derivation-root
+rotation, HA and cell placement, upgrade canaries, SLOs and external review.

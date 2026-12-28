@@ -337,7 +337,9 @@ pub struct DockerProvisionerConfig {
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         let database_url = required("DATABASE_URL")?;
-        let auth_mode = optional("STARMAIL_AUTH_MODE", "dev");
+        // No default: a deployment that forgets the mode must not fall back
+        // to static development tokens.
+        let auth_mode = required("STARMAIL_AUTH_MODE")?;
         let auth = match auth_mode.as_str() {
             "dev" => {
                 let admin_token = required("STARMAIL_DEV_ADMIN_TOKEN")?;

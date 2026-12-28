@@ -28,6 +28,9 @@ use starmail_control_plane::{
     worker::Worker,
 };
 use tower::ServiceExt;
+
+#[path = "support/spec.rs"]
+mod spec;
 use uuid::Uuid;
 
 const ADMIN: &str = "integration-platform-admin-token-0000000000000000";
@@ -66,7 +69,7 @@ impl Harness {
             r#"TRUNCATE idempotency_keys, audit_events, role_bindings, cells, jobs,
                mailboxes, domains, tenant_secrets, tenant_quotas, usage_samples,
                webhook_deliveries, webhook_endpoints, scim_tokens, alerts, mail_migrations,
-               platform_secrets, tenants
+               platform_secrets, legal_holds, backups, tenants
                RESTART IDENTITY CASCADE"#,
         )
         .execute(&pool)
@@ -6086,4 +6089,697 @@ async fn master_key_rotation_reseals_and_keeps_integrations() {
     let status = keys::status(&h.pool, &new_only).await.unwrap();
     assert_eq!(status.unknown, 1);
     assert!(!status.previous_keys_retirable);
+}
+
+// ---------------------------------------------------------------- isolation
+
+/// Every resource one tenant owns, by the path parameter that names it.
+struct Seeded {
+    tenant: String,
+    slug: String,
+    domain_name: String,
+    scim_token: String,
+    ids: std::collections::BTreeMap<&'static str, String>,
+}
+
+impl Seeded {
+    /// Strings that must never appear in another tenant's successful answers.
+    fn identifiers(&self) -> Vec<String> {
+        let mut values: Vec<String> = self.ids.values().cloned().collect();
+        values.push(self.slug.clone());
+        values.push(self.domain_name.clone());
+        values
+    }
+}
+
+async fn seed_tenant(h: &Harness, slug: &str, actor: &str, role: &str) -> Seeded {
+    let tenant = h.create_tenant(&format!("iso-tenant-{slug}"), slug).await;
+    let (status, binding) = h
+        .admin(
+            "POST",
+            "/v1/role-bindings",
+            Some(&format!("iso-bind-{slug}")),
+            Some(json!({"actorId": actor, "tenantId": tenant, "role": role})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{binding}");
+    h.wait_tenant(&tenant, "active").await;
+    let domain_name = format!("{slug}.example");
+    let domain = h.create_domain(&tenant, &domain_name).await;
+    h.wait_for(
+        "the domain to be active",
+        "SELECT EXISTS (SELECT 1 FROM domains WHERE id = $1::uuid AND status = 'active')",
+        &domain,
+    )
+    .await;
+    let (status, body) = h.create_mailbox(&tenant, &domain, "alice").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mailbox = body["data"]["id"].as_str().unwrap().to_owned();
+    h.wait_mailbox(&mailbox, "active").await;
+    let (status, hook) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{tenant}/webhooks"),
+            Some(&format!("iso-hook-{slug}")),
+            Some(json!({"url": "http://127.0.0.1:9/hook", "eventTypes": ["tenant.*"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{hook}");
+    let webhook = hook["data"]["id"].as_str().unwrap().to_owned();
+    let (status, body) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{tenant}/webhooks/{webhook}/test"),
+            Some(&format!("iso-hook-test-{slug}")),
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (_, deliveries) = h
+        .admin(
+            "GET",
+            &format!("/v1/tenants/{tenant}/webhooks/{webhook}/deliveries"),
+            None,
+            None,
+        )
+        .await;
+    let delivery = deliveries["data"][0]["id"].as_str().unwrap().to_owned();
+    let (status, scim) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{tenant}/scim-tokens"),
+            Some(&format!("iso-scim-{slug}")),
+            Some(json!({"description": "IdP", "expiresInDays": 30})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{scim}");
+    let (status, backup) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{tenant}/backups"),
+            Some(&format!("iso-backup-{slug}")),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{backup}");
+    let backup = backup["data"]["id"].as_str().unwrap().to_owned();
+    h.wait_for(
+        "the backup to complete",
+        "SELECT EXISTS (SELECT 1 FROM backups WHERE id = $1::uuid AND status = 'completed')",
+        &backup,
+    )
+    .await;
+    let (status, hold) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{tenant}/legal-holds"),
+            Some(&format!("iso-hold-{slug}")),
+            Some(json!({"reason": "Litigation"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{hold}");
+    let migration = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO mail_migrations (id, tenant_id, mailbox_id, status, source_host, source_port,
+             source_security, source_username, requested_by, finished_at, error)
+         VALUES ($1, $2::uuid, $3::uuid, 'failed', 'imap.legacy.example', 993, 'tls', 'legacy',
+                 'oidc|seed', now(), 'seeded')",
+    )
+    .bind(migration)
+    .bind(&tenant)
+    .bind(&mailbox)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let ids = std::collections::BTreeMap::from([
+        ("tenantId", tenant.clone()),
+        ("domainId", domain),
+        ("mailboxId", mailbox.clone()),
+        ("userId", mailbox),
+        ("webhookId", webhook),
+        ("deliveryId", delivery),
+        ("tokenId", scim["data"]["id"].as_str().unwrap().to_owned()),
+        ("backupId", backup),
+        ("holdId", hold["data"]["id"].as_str().unwrap().to_owned()),
+        ("migrationId", migration.to_string()),
+        (
+            "bindingId",
+            binding["data"]["id"].as_str().unwrap().to_owned(),
+        ),
+    ]);
+    Seeded {
+        tenant,
+        slug: slug.to_owned(),
+        domain_name,
+        scim_token: scim["token"].as_str().unwrap().to_owned(),
+        ids,
+    }
+}
+
+/// Path parameters that name fixed, public things, not tenant resources.
+fn constant_param(name: &str) -> Option<&'static str> {
+    match name {
+        "name" => Some("User"),
+        "schemaId" => Some("urn:ietf:params:scim:schemas:core:2.0:User"),
+        _ => None,
+    }
+}
+
+fn fill(path: &str, value: impl Fn(&str) -> String) -> String {
+    path.split('/')
+        .map(
+            |segment| match segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                Some(name) => constant_param(name).map_or_else(|| value(name), str::to_owned),
+                None => segment.to_owned(),
+            },
+        )
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// A valid body for each operation that takes one, so requests reach the
+/// authorization and lookup they are meant to test, not body validation.
+fn body_for(method: &str, shape: &str) -> Option<Value> {
+    let scim_user = json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "userName": "zed@iso.example", "active": true
+    });
+    Some(match (method, shape) {
+        ("POST", "/v1/tenants") => {
+            json!({"slug": "iso-evil", "displayName": "x", "plan": "business"})
+        }
+        ("POST", "/v1/role-bindings") => {
+            json!({"actorId": "oidc|acme-admin", "tenantId": Uuid::now_v7(), "role": "tenant_admin"})
+        }
+        ("PUT", "/v1/tenants/{}/quota") => json!({
+            "maxDomains": 2, "maxMailboxes": 3,
+            "maxStorageBytes": 10_i64 * 1073741824, "defaultMailboxQuotaBytes": 1073741824_i64
+        }),
+        ("PUT", "/v1/tenants/{}/branding") => json!({"primaryColor": "#112233"}),
+        ("PUT", "/v1/tenants/{}/mail-policy") => json!({"maxRecipients": 20}),
+        ("PUT", "/v1/tenants/{}/backup-policy") => json!({"retentionDays": 7}),
+        ("POST", "/v1/tenants/{}/backups/{}/restore") => json!({}),
+        ("POST", "/v1/tenants/{}/legal-holds") => json!({"reason": "Litigation"}),
+        ("POST", "/v1/tenants/{}/legal-holds/{}/release") => json!({"reason": "Closed"}),
+        ("PUT", "/v1/tenants/{}/sso") => json!({
+            "enabled": true, "issuerUrl": "https://login.iso.example/v2.0",
+            "clientId": "starmail-mail", "audiences": ["api://starmail"]
+        }),
+        ("POST", "/v1/tenants/{}/break-glass") => {
+            json!({"role": "tenant_auditor", "durationMinutes": 30, "reason": "Support ticket 4242"})
+        }
+        ("POST", "/v1/tenants/{}/webhooks") | ("PUT", "/v1/tenants/{}/webhooks/{}") => {
+            json!({"url": "http://127.0.0.1:9/hook", "eventTypes": ["tenant.*"]})
+        }
+        ("POST", "/v1/tenants/{}/scim-tokens") => json!({"description": "x", "expiresInDays": 30}),
+        ("POST", "/v1/tenants/{}/domains") => json!({"name": "iso-new.example"}),
+        ("POST", "/v1/tenants/{}/mailboxes") => json!({
+            "domainId": Uuid::now_v7(), "localPart": "zed", "password": "Brand-New-Passw0rd-2026"
+        }),
+        ("POST", "/v1/tenants/{}/mailboxes/{}/rotate-credentials") => {
+            json!({"password": "Brand-New-Passw0rd-2026"})
+        }
+        ("POST", "/v1/tenants/{}/mailbox-imports") => json!({"mailboxes": [
+            {"address": "zed@iso.example", "password": "Imported-Passw0rd-1234"}
+        ]}),
+        ("POST", "/v1/tenants/{}/migrations") => json!({
+            "mailboxId": Uuid::now_v7(),
+            "source": {"host": "imap.legacy.example", "port": 993, "security": "tls",
+                       "username": "legacy", "password": "legacy-secret"}
+        }),
+        ("POST", "/v1/tenants/{}/migrations/{}/retry") => json!({"password": "legacy-secret"}),
+        ("POST", "/scim/v2/tenants/{}/Users") | ("PUT", "/scim/v2/tenants/{}/Users/{}") => {
+            scim_user
+        }
+        ("PATCH", "/scim/v2/tenants/{}/Users/{}") => json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "replace", "path": "active", "value": false}]
+        }),
+        _ => return None,
+    })
+}
+
+/// One request as an attacker sends it: a valid body, a fresh idempotency
+/// key, and `If-Match: "1"` on mutations, so the answer depends only on
+/// authorization and lookup.
+async fn probe(
+    h: &Harness,
+    token: &str,
+    method: &str,
+    uri: &str,
+    shape: &str,
+) -> (StatusCode, String) {
+    let scim = uri.starts_with("/scim/");
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    if method != "GET" {
+        builder = builder.header("idempotency-key", Uuid::now_v7().to_string());
+        if !scim {
+            builder = builder.header("if-match", "\"1\"");
+        }
+    }
+    let body = match body_for(method, shape) {
+        Some(value) => {
+            let kind = if scim {
+                "application/scim+json"
+            } else {
+                "application/json"
+            };
+            builder = builder.header("content-type", kind);
+            Body::from(serde_json::to_vec(&value).unwrap())
+        }
+        None => Body::empty(),
+    };
+    let response = h
+        .app
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The body with every UUID (and simple UUID) replaced, so answers about
+/// different ids can be compared.
+fn without_ids(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    let is_hex = |b: u8| b.is_ascii_hexdigit();
+    while index < bytes.len() {
+        let dashed = bytes.len() - index >= 36
+            && bytes[index..index + 36].iter().enumerate().all(|(i, b)| {
+                if [8, 13, 18, 23].contains(&i) {
+                    *b == b'-'
+                } else {
+                    is_hex(*b)
+                }
+            });
+        let simple = !dashed
+            && bytes.len() - index >= 32
+            && bytes[index..index + 32].iter().all(|b| is_hex(*b))
+            && (index == 0 || !is_hex(bytes[index - 1]));
+        if dashed || simple {
+            out.push_str("<id>");
+            index += if dashed { 36 } else { 32 };
+        } else {
+            let ch = text[index..].chars().next().unwrap();
+            out.push(ch);
+            index += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// The rows a tenant owns, for checking that nothing changed.
+async fn tenant_state(h: &Harness, tenant: &str) -> Vec<String> {
+    let mut state = Vec::new();
+    for table in [
+        "tenants",
+        "domains",
+        "mailboxes",
+        "webhook_endpoints",
+        "scim_tokens",
+        "backups",
+        "legal_holds",
+        "mail_migrations",
+        "role_bindings",
+        "tenant_secrets",
+        "tenant_quotas",
+    ] {
+        let column = if table == "tenants" {
+            "id"
+        } else {
+            "tenant_id"
+        };
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT row_to_json(t)::text FROM {table} t WHERE {column} = $1::uuid ORDER BY 1"
+        )))
+        .bind(tenant)
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+        state.extend(rows.into_iter().map(|row| format!("{table}: {row}")));
+    }
+    for (name, sql) in [
+        (
+            "audit events",
+            "SELECT count(*) FROM audit_events WHERE tenant_id = $1::uuid",
+        ),
+        (
+            "jobs",
+            "SELECT count(*) FROM jobs WHERE tenant_id = $1::uuid",
+        ),
+        (
+            "deliveries",
+            "SELECT count(*) FROM webhook_deliveries d JOIN webhook_endpoints e ON e.id = d.endpoint_id WHERE e.tenant_id = $1::uuid",
+        ),
+    ] {
+        let count: i64 = sqlx::query_scalar(sql)
+            .bind(tenant)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+        state.push(format!("{name}: {count}"));
+    }
+    state
+}
+
+/// Phase 6: every operation of the API, generated from `openapi.yaml`, is
+/// probed across tenants. An answer about another tenant's resource must be
+/// exactly the answer about a resource that does not exist (same status,
+/// same body once ids are masked), never a success or a server error, and
+/// must leave the other tenant unchanged. Malformed ids never cause a
+/// server error.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn every_operation_is_isolated_between_tenants() {
+    use starmail_control_plane::backup::BackupStore;
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let root = std::env::temp_dir().join(format!("starmail-it-iso-{}", Uuid::now_v7().simple()));
+    let worker = {
+        let worker = h
+            .worker("iso-worker")
+            .with_private_webhooks(true)
+            .with_backup_store(Some(BackupStore::new(&root)));
+        tokio::spawn(async move {
+            let _ = worker.run().await;
+        })
+    };
+    let acme = seed_tenant(&h, "iso-acme", "oidc|acme-admin", "tenant_admin").await;
+    let beta = seed_tenant(&h, "iso-beta", "oidc|beta-auditor", "tenant_auditor").await;
+    // Nothing may still be changing either tenant when the matrix starts.
+    h.wait_idle(&acme.tenant).await;
+    h.wait_idle(&beta.tenant).await;
+    worker.abort();
+    let _ = worker.await;
+    let before = tenant_state(&h, &beta.tenant).await;
+    let forbidden_text = beta.identifiers();
+    let mut leaks = Vec::new();
+    let mut failures = Vec::new();
+    let mut probes = 0_usize;
+    let mut record = |what: String, ok: bool| {
+        if !ok {
+            failures.push(what);
+        }
+    };
+
+    let operations = spec::operations();
+    for operation in operations
+        .iter()
+        .filter(|op| op.params().contains(&"tenantId".to_owned()))
+    {
+        let shape = operation.shape();
+        let scim = operation.path.starts_with("/scim/");
+        let token = if scim {
+            acme.scim_token.as_str()
+        } else {
+            ACME_ADMIN
+        };
+        let method = operation.method.as_str();
+        let label = format!("{method} {}", operation.path);
+
+        // Sanity: reads of the actor's own resources succeed, so the
+        // matrix reaches real handlers with real ids.
+        if method == "GET" {
+            let uri = fill(&operation.path, |name| acme.ids[name].clone());
+            let (status, body) = probe(&h, token, method, &uri, &shape).await;
+            probes += 1;
+            record(
+                format!("{label}: own read answered {status}: {body}"),
+                status.is_success(),
+            );
+            if status.is_success() {
+                for value in &forbidden_text {
+                    if body.contains(value.as_str()) {
+                        leaks.push(format!("{label} (own read) contains {value}"));
+                    }
+                }
+            }
+        }
+
+        // Another tenant: its id versus an id that exists nowhere.
+        let foreign = fill(&operation.path, |name| {
+            if name == "tenantId" {
+                beta.tenant.clone()
+            } else {
+                beta.ids[name].clone()
+            }
+        });
+        let nowhere = fill(&operation.path, |_| Uuid::now_v7().to_string());
+        let (status_foreign, body_foreign) = probe(&h, token, method, &foreign, &shape).await;
+        let (status_nowhere, body_nowhere) = probe(&h, token, method, &nowhere, &shape).await;
+        probes += 2;
+        record(
+            format!(
+                "{label}: another tenant answered {status_foreign} {body_foreign} but nowhere {status_nowhere} {body_nowhere}"
+            ),
+            status_foreign == status_nowhere
+                && without_ids(&body_foreign) == without_ids(&body_nowhere),
+        );
+        record(
+            format!("{label}: another tenant answered {status_foreign}"),
+            status_foreign.is_client_error(),
+        );
+
+        // The actor's own tenant, one resource id at a time taken from the
+        // other tenant, versus that id from nowhere.
+        for param in operation
+            .params()
+            .iter()
+            .filter(|p| *p != "tenantId" && constant_param(p).is_none())
+        {
+            let crossed = fill(&operation.path, |name| {
+                if name == param {
+                    beta.ids[name].clone()
+                } else {
+                    acme.ids[name].clone()
+                }
+            });
+            let missing = fill(&operation.path, |name| {
+                if name == param {
+                    Uuid::now_v7().to_string()
+                } else {
+                    acme.ids[name].clone()
+                }
+            });
+            let (status_crossed, body_crossed) = probe(&h, token, method, &crossed, &shape).await;
+            let (status_missing, body_missing) = probe(&h, token, method, &missing, &shape).await;
+            probes += 2;
+            record(
+                format!(
+                    "{label} [{param} of the other tenant]: {status_crossed} {body_crossed} vs missing {status_missing} {body_missing}"
+                ),
+                status_crossed == status_missing
+                    && without_ids(&body_crossed) == without_ids(&body_missing),
+            );
+            record(
+                format!("{label} [{param} of the other tenant]: answered {status_crossed}"),
+                status_crossed.is_client_error(),
+            );
+        }
+
+        // Malformed ids in every position: refused, never a server error.
+        for param in operation
+            .params()
+            .iter()
+            .filter(|p| constant_param(p).is_none())
+        {
+            for bad in [
+                "x",
+                "0",
+                "00000000-0000-0000-0000-000000000000",
+                "%2e%2e",
+                "..%2f..%2fv1%2ftenants",
+                "%00",
+                "1'%20OR%20'1'%3D'1",
+                "%F0%9F%92%A5",
+                &"a".repeat(300),
+            ] {
+                let uri = fill(&operation.path, |name| {
+                    if name == param {
+                        bad.to_owned()
+                    } else {
+                        acme.ids[name].clone()
+                    }
+                });
+                let (status, body) = probe(&h, token, method, &uri, &shape).await;
+                probes += 1;
+                record(
+                    format!("{label} [{param} = {bad}]: answered {status} {body}"),
+                    status.is_client_error(),
+                );
+            }
+        }
+    }
+
+    // Operations outside a tenant's path: each one is classified here, so a
+    // new one must be.
+    let global: Vec<&spec::Operation> = operations
+        .iter()
+        .filter(|op| !op.params().contains(&"tenantId".to_owned()))
+        .collect();
+    let classified = [
+        ("GET", "/health/live"),
+        ("GET", "/health/ready"),
+        ("GET", "/metrics"),
+        ("GET", "/internal/v1/mail-routes"),
+        ("GET", "/v1/alerts"),
+        ("POST", "/v1/alerts/alertmanager"),
+        ("GET", "/v1/tenants"),
+        ("POST", "/v1/tenants"),
+        ("GET", "/v1/login-discovery"),
+        ("GET", "/v1/audit-export/keys"),
+        ("GET", "/v1/platform/keys"),
+        ("GET", "/v1/jobs"),
+        ("GET", "/v1/me"),
+        ("GET", "/v1/audit-events"),
+        ("GET", "/v1/role-bindings"),
+        ("POST", "/v1/role-bindings"),
+        ("DELETE", "/v1/role-bindings/{bindingId}"),
+    ];
+    for operation in &global {
+        assert!(
+            classified.contains(&(operation.method.as_str(), operation.path.as_str())),
+            "{} {} is not classified in the isolation matrix",
+            operation.method,
+            operation.path
+        );
+    }
+    // Platform-only and machine-only operations refuse a tenant administrator.
+    for (method, uri) in [
+        ("GET", "/metrics"),
+        ("GET", "/internal/v1/mail-routes"),
+        ("GET", "/v1/alerts"),
+        ("POST", "/v1/alerts/alertmanager"),
+        ("POST", "/v1/tenants"),
+        ("GET", "/v1/platform/keys"),
+    ] {
+        let (status, body) = probe(&h, ACME_ADMIN, method, uri, &spec::shape(uri)).await;
+        probes += 1;
+        record(
+            format!("{method} {uri}: a tenant administrator got {status} {body}"),
+            status.is_client_error(),
+        );
+    }
+    // Lists: the actor's own data only, and a filter on another tenant
+    // answers like a filter on no tenant.
+    let login = format!("/v1/login-discovery?domain={}", acme.domain_name);
+    for uri in [
+        "/health/live",
+        "/health/ready",
+        "/v1/tenants",
+        "/v1/audit-export/keys",
+        "/v1/jobs",
+        "/v1/me",
+        "/v1/audit-events",
+        "/v1/role-bindings",
+        login.as_str(),
+    ] {
+        let (status, body) = probe(&h, ACME_ADMIN, "GET", uri, &spec::shape(uri)).await;
+        probes += 1;
+        if status.is_success() {
+            for value in &forbidden_text {
+                if body.contains(value.as_str()) {
+                    leaks.push(format!("GET {uri} contains {value}"));
+                }
+            }
+        }
+    }
+    let (status, body) = probe(&h, ACME_ADMIN, "GET", "/v1/tenants", "/v1/tenants").await;
+    record(
+        format!("GET /v1/tenants lists the own tenant: {status} {body}"),
+        body.contains(&acme.tenant),
+    );
+    for path in ["/v1/jobs", "/v1/audit-events", "/v1/role-bindings"] {
+        let (status_foreign, body_foreign) = probe(
+            &h,
+            ACME_ADMIN,
+            "GET",
+            &format!("{path}?tenantId={}", beta.tenant),
+            path,
+        )
+        .await;
+        let (status_nowhere, body_nowhere) = probe(
+            &h,
+            ACME_ADMIN,
+            "GET",
+            &format!("{path}?tenantId={}", Uuid::now_v7()),
+            path,
+        )
+        .await;
+        probes += 2;
+        record(
+            format!(
+                "GET {path}?tenantId=<other>: {status_foreign} {body_foreign} vs nowhere {status_nowhere} {body_nowhere}"
+            ),
+            status_foreign == status_nowhere
+                && without_ids(&body_foreign) == without_ids(&body_nowhere),
+        );
+        record(
+            format!("GET {path}?tenantId=<other> answered {status_foreign}"),
+            !status_foreign.is_success(),
+        );
+    }
+    // Granting oneself a role in another tenant, or removing its bindings.
+    let bind = |tenant: String| json!({"actorId": "oidc|acme-admin", "tenantId": tenant, "role": "tenant_admin"});
+    let mut answers = Vec::new();
+    for tenant in [beta.tenant.clone(), Uuid::now_v7().to_string()] {
+        let (status, body) = h
+            .call(
+                Some(ACME_ADMIN),
+                "POST",
+                "/v1/role-bindings",
+                Some(&Uuid::now_v7().to_string()),
+                None,
+                Some(bind(tenant)),
+            )
+            .await;
+        answers.push((status, without_ids(&body.to_string())));
+    }
+    record(
+        format!("POST /v1/role-bindings into another tenant: {answers:?}"),
+        answers[0] == answers[1] && answers[0].0.is_client_error(),
+    );
+    let foreign = format!("/v1/role-bindings/{}", beta.ids["bindingId"]);
+    let nowhere = format!("/v1/role-bindings/{}", Uuid::now_v7());
+    let a = probe(&h, ACME_ADMIN, "DELETE", &foreign, "/v1/role-bindings/{}").await;
+    let b = probe(&h, ACME_ADMIN, "DELETE", &nowhere, "/v1/role-bindings/{}").await;
+    probes += 4;
+    record(
+        format!("DELETE another tenant's role binding: {a:?} vs {b:?}"),
+        a.0 == b.0 && without_ids(&a.1) == without_ids(&b.1) && a.0.is_client_error(),
+    );
+
+    let after = tenant_state(&h, &beta.tenant).await;
+    let changed: Vec<_> = after.iter().filter(|row| !before.contains(row)).collect();
+    let gone: Vec<_> = before.iter().filter(|row| !after.contains(row)).collect();
+    assert!(
+        changed.is_empty(),
+        "the other tenant changed: {gone:#?} became {changed:#?}"
+    );
+    assert!(
+        leaks.is_empty(),
+        "another tenant's identifiers leaked: {leaks:#?}"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} of {probes} probes failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert!(probes > 1000, "only {probes} probes");
+    eprintln!(
+        "isolation matrix: {probes} probes over {} operations",
+        operations.len()
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

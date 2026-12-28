@@ -893,6 +893,60 @@ paths:
         '200': { description: The revoked token }
         '409': { description: Already revoked }
         '412': { $ref: '#/components/responses/VersionMismatch' }
+  /scim/v2/tenants/{tenantId}/ServiceProviderConfig:
+    get:
+      summary: SCIM 2.0 service provider configuration (RFC 7643 section 5)
+      security:
+        - scimToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200': { description: Supported features (patch, filter; no bulk, sort, etag on lists) }
+        '401': { description: Missing or invalid token, or a token of another tenant }
+  /scim/v2/tenants/{tenantId}/ResourceTypes:
+    get:
+      summary: SCIM 2.0 resource types (User)
+      security:
+        - scimToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200': { description: A ListResponse of resource types }
+        '401': { description: Missing or invalid token, or a token of another tenant }
+  /scim/v2/tenants/{tenantId}/ResourceTypes/{name}:
+    get:
+      summary: One SCIM 2.0 resource type
+      security:
+        - scimToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: name, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: The resource type }
+        '401': { description: Missing or invalid token, or a token of another tenant }
+        '404': { description: Unknown resource type }
+  /scim/v2/tenants/{tenantId}/Schemas:
+    get:
+      summary: SCIM 2.0 schemas
+      security:
+        - scimToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200': { description: A ListResponse of schemas }
+        '401': { description: Missing or invalid token, or a token of another tenant }
+  /scim/v2/tenants/{tenantId}/Schemas/{schemaId}:
+    get:
+      summary: One SCIM 2.0 schema, by URN
+      security:
+        - scimToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: schemaId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: The schema }
+        '401': { description: Missing or invalid token, or a token of another tenant }
+        '404': { description: Unknown schema }
   /scim/v2/tenants/{tenantId}/Users:
     get:
       summary: SCIM 2.0 user search (RFC 7644 3.4.2)
