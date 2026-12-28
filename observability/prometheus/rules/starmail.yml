@@ -42,6 +42,18 @@ groups:
           summary: The control plane cannot read its database
           description: The database part of the metrics scrape has failed for 5 minutes.
 
+      - alert: StarMailAuditArchiveLagging
+        expr: starmail_audit_archive_oldest_pending_age_seconds > 3600
+        for: 15m
+        labels: {severity: critical, audience: platform}
+        annotations:
+          summary: The audit log is not reaching the write-once archive
+          description: >-
+            Audit events older than an hour have not been shipped to the
+            archive bucket, so they could still be rewritten unseen. Check
+            the worker's "audit archive" log lines and the bucket's Object
+            Lock setting and credentials.
+
       - alert: StarMailJobQueueLag
         expr: starmail_jobs_oldest_pending_age_seconds > 600
         for: 10m

@@ -195,6 +195,55 @@ async fn database_metrics(state: &AppState, out: &mut String) -> Result<(), sqlx
     )
     .sample(&[], failed_day as f64);
 
+    if state.audit_archive {
+        // Events not archived yet: everything after the last segment's
+        // cursor. Their age is how much of the log a superuser could still
+        // rewrite unseen.
+        let (pending, oldest, segments, last_shipped): (i64, f64, i64, f64) = sqlx::query_as(
+            r#"
+            WITH cursor AS (
+                SELECT last_txid, last_event_id FROM audit_archive_segments
+                ORDER BY seq DESC LIMIT 1
+            ), pending AS (
+                SELECT e.created_at FROM audit_events e
+                WHERE NOT EXISTS (SELECT 1 FROM cursor)
+                   OR (e.txid, e.id) > (SELECT last_txid, last_event_id FROM cursor)
+            )
+            SELECT
+                (SELECT count(*) FROM pending),
+                COALESCE((SELECT EXTRACT(EPOCH FROM now() - min(created_at)) FROM pending), 0)::float8,
+                (SELECT count(*) FROM audit_archive_segments),
+                COALESCE((SELECT EXTRACT(EPOCH FROM max(created_at)) FROM audit_archive_segments), 0)::float8
+            "#,
+        )
+        .fetch_one(pool)
+        .await?;
+        Family::gauge(
+            &mut body,
+            "starmail_audit_archive_pending_events",
+            "Audit events not yet shipped to the write-once archive.",
+        )
+        .sample(&[], pending as f64);
+        Family::gauge(
+            &mut body,
+            "starmail_audit_archive_oldest_pending_age_seconds",
+            "Age of the oldest audit event not yet archived.",
+        )
+        .sample(&[], oldest);
+        Family::gauge(
+            &mut body,
+            "starmail_audit_archive_segments",
+            "Segments shipped to the audit archive.",
+        )
+        .sample(&[], segments as f64);
+        Family::gauge(
+            &mut body,
+            "starmail_audit_archive_last_segment_timestamp_seconds",
+            "When the last audit archive segment was shipped (Unix time, 0 if none).",
+        )
+        .sample(&[], last_shipped);
+    }
+
     let alerts: Vec<(String, String, i64)> = sqlx::query_as(
         r#"
         SELECT audience, severity, count(*) FROM alerts

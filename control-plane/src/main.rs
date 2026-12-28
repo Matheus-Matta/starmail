@@ -7,6 +7,7 @@ use tracing::{info, warn};
 use starmail_control_plane::{
     api,
     api::AppState,
+    audit_archive::{self, AuditArchiver},
     audit_export,
     auth::Authenticator,
     backup::BackupStore,
@@ -39,6 +40,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if args.get(1).map(String::as_str) == Some("verify-audit-export") {
         std::process::exit(verify_audit_export(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("verify-audit-archive") {
+        std::process::exit(verify_audit_archive(&args[2..]));
+    }
     dotenvy::dotenv().ok();
     let config = Config::from_env()?;
     init_tracing(&config.log_format)?;
@@ -66,6 +70,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .with_metrics_token(config.metrics_token.clone())
                 .with_alertmanager_token(config.alertmanager_token.clone())
                 .with_insecure_migrations(config.migration_allow_insecure)
+                .with_audit_archive(config.audit_archive.is_some())
                 .with_mail(
                     config.mail.clone(),
                     config.edge_token.clone(),
@@ -75,6 +80,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             serve_api(&config, state).await?;
         }
         RuntimeMode::Worker => {
+            spawn_audit_archive(&config, &pool, &secrets)?;
             let worker = build_worker(&config, pool, secrets)?;
             tokio::select! {
                 result = worker.run() => result?,
@@ -83,6 +89,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         RuntimeMode::All => {
             let auth = Authenticator::from_config(&config.auth).await?;
+            spawn_audit_archive(&config, &pool, &secrets)?;
             let worker = build_worker(&config, pool.clone(), secrets.clone())?;
             let worker_handle = tokio::spawn(worker.run());
             let state = AppState::with_auth(pool, auth, secrets)
@@ -93,6 +100,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .with_metrics_token(config.metrics_token.clone())
                 .with_alertmanager_token(config.alertmanager_token.clone())
                 .with_insecure_migrations(config.migration_allow_insecure)
+                .with_audit_archive(config.audit_archive.is_some())
                 .with_mail(
                     config.mail.clone(),
                     config.edge_token.clone(),
@@ -105,6 +113,80 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// The worker ships the audit log to the archive bucket, when one is set.
+fn spawn_audit_archive(
+    config: &Config,
+    pool: &sqlx::PgPool,
+    secrets: &SecretBox,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(archive) = &config.audit_archive {
+        let archiver = AuditArchiver::new(pool.clone(), secrets.clone(), archive)?;
+        tokio::spawn(archiver.run());
+    }
+    Ok(())
+}
+
+/// `verify-audit-archive <directory> <public-key>...`: check downloaded
+/// archive segments offline (every `*.ndjson` in the directory, by name):
+/// signatures, numbering and the hash chain. Give every key the archive may
+/// be signed with (the `x` values of `GET /v1/audit-export/keys`).
+fn verify_audit_archive(args: &[String]) -> i32 {
+    let usage = "usage: starmail-control-plane verify-audit-archive <directory> <public-key>...";
+    let Some((dir, keys)) = args.split_first().filter(|(_, keys)| !keys.is_empty()) else {
+        eprintln!("{usage}");
+        return 2;
+    };
+    let mut parsed = Vec::new();
+    for key in keys {
+        match audit_export::parse_public_key(key) {
+            Some(key) => parsed.push(key),
+            None => {
+                eprintln!("the public key {key} must be 32 bytes as base64url or hex");
+                return 2;
+            }
+        }
+    }
+    let mut names: Vec<std::path::PathBuf> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "ndjson"))
+            .collect(),
+        Err(error) => {
+            eprintln!("cannot read {dir}: {error}");
+            return 2;
+        }
+    };
+    names.sort();
+    let mut segments = Vec::with_capacity(names.len());
+    for path in names {
+        match std::fs::read(&path) {
+            Ok(bytes) => segments.push((path.display().to_string(), bytes)),
+            Err(error) => {
+                eprintln!("cannot read {}: {error}", path.display());
+                return 2;
+            }
+        }
+    }
+    match audit_archive::verify_archive(&segments, &parsed) {
+        Ok(summary) => {
+            println!(
+                "valid: segments {}-{} ({} files), {} events, head sha256 {}",
+                summary.first_segment,
+                summary.last_segment,
+                summary.segments,
+                summary.events,
+                summary.head
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("INVALID: {error}");
+            1
+        }
+    }
 }
 
 /// `verify-audit-export <file> <public-key>`: check a signed audit export

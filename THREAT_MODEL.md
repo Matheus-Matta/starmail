@@ -135,7 +135,14 @@ place and the test that holds it.
   derived. A dump without the master key yields no credential. Mailbox
   passwords live only in queued jobs and are wiped when the job finishes.
 - **T — tampering with audit.** Append-only triggers. A database superuser
-  can still bypass them: signed exports are the evidence.
+  can still bypass them, so the worker ships the log to a bucket with S3
+  Object Lock: signed, chained segments, locked in Compliance mode, with
+  the lock checked before each segment is recorded. A rewrite after
+  shipping no longer matches the archive. *Tests:*
+  `audit_archive_ships_every_event_write_once` (late commits, unlocked
+  store refused, interrupted run adopted, foreign object refused);
+  `audit_archive` unit tests (chain, key rotation, tampering); live
+  `e2e_archive`.
 - **Key loss or rotation.** The master key rotates with retired keys kept
   readable; the worker re-seals; a wrong key refuses to start. *Tests:*
   `master_key_rotation_reseals_and_keeps_integrations`, live `e2e_rotation`.
@@ -220,7 +227,7 @@ Ranked by impact. Each is tracked until closed.
 | R5 | *Mitigated 2026-12-28.* Tenant networks come from one pool that `starmail-netguard` (nftables, host network namespace) keeps away from the host and private networks, except DNS and replies; the Docker proxy refuses tenant networks outside the pool. Remaining: DNS to private resolvers stays open, the guard must run on every cell host, and IPv6 is not guarded (tenant networks are IPv4 only). | Restrict DNS to the configured resolvers; alert when a cell host runs without the guard. |
 | R6 | Mail data is not encrypted per tenant at rest in running cells; volume destruction is the erasure. | Per-tenant volume encryption (Phase 6). |
 | R7 | *Closed 2026-12-28.* The edge pins each cell's certificate (SHA-256, recorded when the worker installs the cell's own key) and withholds logins from any other server. The SMTP hop carries no credentials and stays plain on the private network. | — |
-| R8 | A database superuser can rewrite the audit log. | Ship signed exports to WORM storage on a schedule. |
+| R8 | *Mitigated 2026-12-28.* The worker ships the audit log in signed, chained segments to a bucket with S3 Object Lock (Compliance mode), checking each lock. Remaining: events not shipped yet (at most one interval, 5 minutes by default) can still be rewritten by a superuser, and verification must read each segment's original version. | Ship on commit (logical replication) to close the window; scheduled verification against the archive. |
 | R9 | No external penetration test or independent licence review yet. | Phase 6 exit criterion. |
 
 ## How to keep this current

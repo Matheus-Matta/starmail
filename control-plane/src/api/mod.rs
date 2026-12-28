@@ -63,6 +63,8 @@ pub struct AppState {
     /// Development only: migration sources may be private, unencrypted or
     /// present certificates that do not verify.
     pub migrations_allow_insecure: bool,
+    /// The worker ships the audit log to an archive bucket: report its lag.
+    pub audit_archive: bool,
     /// The public mail host and suggested records (`STARMAIL_MAIL_*`).
     pub mail: Arc<crate::config::MailConfig>,
     /// `STARMAIL_EDGE_TOKEN`; the mail route endpoint answers 404 without it.
@@ -90,6 +92,7 @@ impl AppState {
             alertmanager_token: None,
             http_metrics: Arc::default(),
             migrations_allow_insecure: false,
+            audit_archive: false,
             mail: Arc::default(),
             edge_token: None,
             dns: crate::dns::DomainVerifier::AcceptAll,
@@ -110,6 +113,7 @@ impl AppState {
             alertmanager_token: None,
             http_metrics: Arc::default(),
             migrations_allow_insecure: false,
+            audit_archive: false,
             mail: Arc::default(),
             edge_token: None,
             dns: crate::dns::DomainVerifier::AcceptAll,
@@ -159,6 +163,11 @@ impl AppState {
 
     pub fn with_alertmanager_token(mut self, token: Option<String>) -> Self {
         self.alertmanager_token = token.map(Arc::from);
+        self
+    }
+
+    pub fn with_audit_archive(mut self, enabled: bool) -> Self {
+        self.audit_archive = enabled;
         self
     }
 

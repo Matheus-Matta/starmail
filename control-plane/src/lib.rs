@@ -1,4 +1,5 @@
 pub mod api;
+pub mod audit_archive;
 pub mod audit_export;
 pub mod auth;
 pub mod backup;

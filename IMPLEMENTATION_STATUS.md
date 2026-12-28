@@ -1864,3 +1864,66 @@ tenant's private network.
 Remaining: per-tenant encryption at rest (R6), DNS restricted to configured
 resolvers, a shared rate-limit store, HA and cell placement, upgrade
 canaries, SLOs and external review.
+
+## 2026-12-28 — Write-once audit archive (R8)
+
+Delivered:
+
+- The worker ships the whole audit log to a bucket with S3 Object Lock
+  (`STARMAIL_AUDIT_ARCHIVE_*`, Compose and `.env.example`), every interval
+  (default 5 minutes), in segments of up to 5,000 events.
+- Each segment is a signed audit export (same format and key) whose header
+  adds the archive format, the segment number and the SHA-256 of the
+  previous segment, so the segments form a chain.
+- Uploads are locked (`COMPLIANCE` by default, retention seven years) with
+  `Content-MD5`. The lock is read back before the segment is recorded, so a
+  store that ignores Object Lock ships nothing. A bucket without Object
+  Lock is reported at start.
+- Completeness: events are read in the order of their writing transaction
+  (`audit_events.txid`, migration `0018`), up to the oldest transaction
+  still running, so a late commit is never skipped.
+- Single shipper (advisory lock). A segment uploaded by an interrupted run
+  is adopted on the next run, so each key holds one version. A foreign
+  object at the next key stops the archive with an error.
+- `verify-audit-archive <dir> <key>...` checks downloaded segments offline:
+  signatures under any published key, numbering, chain; it prints the head
+  digest to compare with the database.
+- API metrics for the backlog (only when configured) and the alert
+  `StarMailAuditArchiveLagging` (promtool-tested).
+- The S3 client gained locked uploads, lock read-back and the bucket's lock
+  setting. The S3 configuration parser is shared by backups and the
+  archive.
+
+Validation:
+
+- Unit tests (137): the chain verifies, also across a signing-key rotation;
+  removed, reordered, re-signed and edited segments are detected; a plain
+  export is not a segment; lock headers round-trip.
+- Integration `audit_archive_ships_every_event_write_once`, against a fake
+  S3 that enforces write-once and `Content-MD5`:
+  - events from the API and direct writes are all archived, exactly once;
+  - an open transaction holds its event back until it commits, without
+    skipping it;
+  - a store that keeps no lock is refused and nothing is recorded;
+  - an interrupted run is adopted with no second upload;
+  - a foreign object is refused;
+  - the metrics report the backlog.
+- Full integration suite 19/19; alert rule tests pass.
+- Live `e2e_archive` against SeaweedFS with Object Lock, 18/18:
+  - the existing 1,692 events went out in a first segment, and new activity
+    within the interval;
+  - a worker restart left no gap;
+  - `verify-audit-archive` passes, with every database event archived once
+    and the head matching the database;
+  - every object is locked in `COMPLIANCE` mode, and deleting the locked
+    version is refused;
+  - a newer forged version fails verification while the locked original
+    stays readable by version id;
+  - a superuser's rewrite of an archived event is contradicted by the
+    archive;
+  - metrics are correct and the worker log shows no archive errors.
+
+Remaining: per-tenant encryption at rest (R6), shipping on commit to close
+the archive window, DNS restricted to configured resolvers, a shared
+rate-limit store, HA and cell placement, upgrade canaries, SLOs and
+incident response, external review.

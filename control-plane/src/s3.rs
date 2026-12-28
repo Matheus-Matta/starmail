@@ -52,6 +52,42 @@ impl S3Error {
     }
 }
 
+/// S3 Object Lock retention mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockMode {
+    /// No one, the root account included, can shorten or remove the lock.
+    Compliance,
+    /// Users with `s3:BypassGovernanceRetention` can.
+    Governance,
+}
+
+impl LockMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LockMode::Compliance => "COMPLIANCE",
+            LockMode::Governance => "GOVERNANCE",
+        }
+    }
+}
+
+/// The retain-until date as S3 takes it (ISO 8601, UTC, milliseconds).
+fn lock_date(at: DateTime<Utc>) -> String {
+    at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+/// A lock from the `x-amz-object-lock-*` response headers.
+fn parse_lock(mode: Option<&str>, until: Option<&str>) -> Option<(LockMode, DateTime<Utc>)> {
+    let mode = match mode? {
+        "COMPLIANCE" => LockMode::Compliance,
+        "GOVERNANCE" => LockMode::Governance,
+        _ => return None,
+    };
+    let until = DateTime::parse_from_rfc3339(until?)
+        .ok()?
+        .with_timezone(&Utc);
+    Some((mode, until))
+}
+
 /// Where and how to reach the bucket.
 #[derive(Clone)]
 pub struct S3Config {
@@ -297,6 +333,69 @@ impl S3Client {
     pub async fn put(&self, key: &str, body: Bytes) -> Result<(), S3Error> {
         self.send(Method::PUT, key, &[], body, &[]).await?;
         Ok(())
+    }
+
+    /// Upload a whole object under S3 Object Lock: it cannot be overwritten
+    /// or deleted (in `Compliance` mode, by anyone) until `retain_until`.
+    /// The bucket must have Object Lock enabled. `Content-MD5` is sent, as
+    /// S3 requires on locked uploads.
+    pub async fn put_locked(
+        &self,
+        key: &str,
+        body: Bytes,
+        mode: LockMode,
+        retain_until: DateTime<Utc>,
+    ) -> Result<(), S3Error> {
+        use base64::Engine as _;
+        let content_md5 = base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&body));
+        let headers = [
+            ("content-md5", content_md5),
+            ("x-amz-object-lock-mode", mode.as_str().to_owned()),
+            (
+                "x-amz-object-lock-retain-until-date",
+                lock_date(retain_until),
+            ),
+        ];
+        self.send(Method::PUT, key, &[], body, &headers).await?;
+        Ok(())
+    }
+
+    /// The lock an object carries, read back from the store: `None` when
+    /// the object has none (or the store ignores Object Lock).
+    pub async fn object_lock(
+        &self,
+        key: &str,
+    ) -> Result<Option<(LockMode, DateTime<Utc>)>, S3Error> {
+        let response = self.send(Method::HEAD, key, &[], Bytes::new(), &[]).await?;
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        Ok(parse_lock(
+            header("x-amz-object-lock-mode").as_deref(),
+            header("x-amz-object-lock-retain-until-date").as_deref(),
+        ))
+    }
+
+    /// Whether the bucket has Object Lock enabled.
+    pub async fn bucket_lock_enabled(&self) -> Result<bool, S3Error> {
+        let response = match self
+            .send(Method::GET, "", &[("object-lock", "")], Bytes::new(), &[])
+            .await
+        {
+            Ok(response) => response,
+            // No configuration at all.
+            Err(S3Error::NotFound) => return Ok(false),
+            Err(S3Error::Status { code, .. }) if code == "ObjectLockConfigurationNotFoundError" => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let text = response.text().await?;
+        Ok(xml_value(&text, "ObjectLockEnabled").as_deref() == Some("Enabled"))
     }
 
     pub async fn start_multipart(&self, key: &str) -> Result<MultipartUpload, S3Error> {
@@ -560,6 +659,30 @@ fn xml_escape(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn object_lock_headers_round_trip() {
+        let at = DateTime::parse_from_rfc3339("2033-12-28T10:11:12.345Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(lock_date(at), "2033-12-28T10:11:12.345Z");
+        assert_eq!(
+            parse_lock(Some("COMPLIANCE"), Some(&lock_date(at))),
+            Some((LockMode::Compliance, at))
+        );
+        assert_eq!(
+            parse_lock(Some("GOVERNANCE"), Some("2033-12-28T10:11:12Z")).map(|lock| lock.0),
+            Some(LockMode::Governance)
+        );
+        assert_eq!(parse_lock(None, Some("2033-12-28T10:11:12Z")), None);
+        assert_eq!(parse_lock(Some("COMPLIANCE"), None), None);
+        assert_eq!(
+            parse_lock(Some("LEGAL"), Some("2033-12-28T10:11:12Z")),
+            None
+        );
+        assert_eq!(parse_lock(Some("COMPLIANCE"), Some("tomorrow")), None);
+    }
+
     use super::*;
     use chrono::TimeZone;
 

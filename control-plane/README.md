@@ -304,6 +304,60 @@ complete one. The key is derived from the master key and published, without
 authentication, at `GET /v1/audit-export/keys` (JWK). Every export is itself
 audited as `audit.exported`.
 
+### Audit archive
+
+The append-only trigger stops the application from rewriting the audit log,
+but not a database superuser. With `STARMAIL_AUDIT_ARCHIVE_S3_BUCKET` set,
+the worker ships the whole audit log (every tenant and the platform) to a
+bucket with S3 Object Lock, where no one can change it:
+
+- Every `STARMAIL_AUDIT_ARCHIVE_INTERVAL_SECS` (default 300) the worker
+  writes the new events as segments `audit/000000000001.ndjson`, ... (up to
+  5,000 events each). A segment is a signed audit export (the format and
+  key above) whose header also carries `archive`
+  (`starmail.audit-archive.v1`), its `segment` number and `previous`, the
+  SHA-256 of the whole previous segment. Removing, reordering or editing a
+  segment breaks the chain.
+- Each object is uploaded locked (`x-amz-object-lock-mode`, default
+  `COMPLIANCE`: no one, the account root included, can delete or overwrite
+  that version before it expires) for `STARMAIL_AUDIT_ARCHIVE_RETENTION_DAYS`
+  (default 2557, seven years). The worker reads the lock back before it
+  records the segment, so a store that ignores Object Lock ships nothing,
+  and a bucket created without Object Lock is reported at start.
+- Events are taken in the order of the transaction that wrote them, up to
+  the oldest transaction still running (`audit_events.txid`, migration
+  `0018`). An event whose transaction commits late is never skipped.
+- One worker ships at a time (advisory lock). A segment uploaded by a run
+  that stopped before recording it is adopted on the next run, so each key
+  holds one version. Something else at the next key stops the archive
+  (`segment N is already in the bucket ...`).
+
+Create the bucket with Object Lock enabled (it cannot be added later on
+some stores). Give the credentials `PutObject`, `GetObject` and
+`GetBucketObjectLockConfiguration` on the prefix, and nothing else. A
+superuser can still rewrite events that have not been shipped yet, at most
+one interval old. `starmail_audit_archive_pending_events`,
+`starmail_audit_archive_oldest_pending_age_seconds`,
+`starmail_audit_archive_segments` and
+`starmail_audit_archive_last_segment_timestamp_seconds` (API `/metrics`, only
+when the archive is configured) track the backlog, and
+`StarMailAuditArchiveLagging` fires after an hour without shipping.
+
+To check the archive, download every segment's original version and run:
+
+```sh
+starmail-control-plane verify-audit-archive <directory> <key>...
+```
+
+It checks every signature (give every `x` from `GET /v1/audit-export/keys`,
+which keeps earlier keys after a root rotation), the numbering and the
+chain, and prints the head digest, which should match the last
+`audit_archive_segments.sha256`. Read objects by version
+(`list-object-versions`): each key should have exactly one. With write
+access to the bucket, someone can put a newer version on top of a segment.
+The locked original stays, but a plain download returns the newer version,
+which then fails verification.
+
 ### Mail policy
 
 Each plan sets defaults and ceilings for four limits that the cell enforces:

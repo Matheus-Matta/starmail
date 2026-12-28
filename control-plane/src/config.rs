@@ -49,6 +49,9 @@ pub struct Config {
     /// `STARMAIL_BACKUP_S3_*`: an S3 bucket for off-site backups. When set,
     /// new backups go there.
     pub backup_s3: Option<crate::s3::S3Config>,
+    /// `STARMAIL_AUDIT_ARCHIVE_*`: where the worker ships the audit log,
+    /// write-once (S3 Object Lock). `None`: not archived.
+    pub audit_archive: Option<AuditArchiveConfig>,
     /// `STARMAIL_BACKUP_MODE`: `online` (default) backs running cells up
     /// while they serve; `offline` always stops the cell for the copy.
     pub backup_online: bool,
@@ -484,6 +487,7 @@ impl Config {
         };
 
         let backup_s3 = parse_backup_s3(dev)?;
+        let audit_archive = parse_audit_archive(dev)?;
         let backup_online = match optional("STARMAIL_BACKUP_MODE", "online").trim() {
             "online" => true,
             "offline" => false,
@@ -552,6 +556,7 @@ impl Config {
             public_api_url,
             backup_dir,
             backup_s3,
+            audit_archive,
             backup_online,
             metrics_token,
             metrics_bind,
@@ -638,31 +643,104 @@ pub fn valid_token(token: &str) -> bool {
     token.len() >= 32 && token.len() <= 512 && token.bytes().all(|b| b.is_ascii_graphic())
 }
 
+/// The environment variables of one S3 bucket setting.
+struct S3Env {
+    bucket: &'static str,
+    region: &'static str,
+    endpoint: &'static str,
+    prefix: &'static str,
+    access_key_id: &'static str,
+    secret_access_key: &'static str,
+    session_token: &'static str,
+    path_style: &'static str,
+    part_mib: Option<&'static str>,
+}
+
+const BACKUP_S3: S3Env = S3Env {
+    bucket: "STARMAIL_BACKUP_S3_BUCKET",
+    region: "STARMAIL_BACKUP_S3_REGION",
+    endpoint: "STARMAIL_BACKUP_S3_ENDPOINT",
+    prefix: "STARMAIL_BACKUP_S3_PREFIX",
+    access_key_id: "STARMAIL_BACKUP_S3_ACCESS_KEY_ID",
+    secret_access_key: "STARMAIL_BACKUP_S3_SECRET_ACCESS_KEY",
+    session_token: "STARMAIL_BACKUP_S3_SESSION_TOKEN",
+    path_style: "STARMAIL_BACKUP_S3_PATH_STYLE",
+    part_mib: Some("STARMAIL_BACKUP_S3_PART_MIB"),
+};
+
+const AUDIT_ARCHIVE_S3: S3Env = S3Env {
+    bucket: "STARMAIL_AUDIT_ARCHIVE_S3_BUCKET",
+    region: "STARMAIL_AUDIT_ARCHIVE_S3_REGION",
+    endpoint: "STARMAIL_AUDIT_ARCHIVE_S3_ENDPOINT",
+    prefix: "STARMAIL_AUDIT_ARCHIVE_S3_PREFIX",
+    access_key_id: "STARMAIL_AUDIT_ARCHIVE_S3_ACCESS_KEY_ID",
+    secret_access_key: "STARMAIL_AUDIT_ARCHIVE_S3_SECRET_ACCESS_KEY",
+    session_token: "STARMAIL_AUDIT_ARCHIVE_S3_SESSION_TOKEN",
+    path_style: "STARMAIL_AUDIT_ARCHIVE_S3_PATH_STYLE",
+    part_mib: None,
+};
+
 /// The off-site backup bucket, from `STARMAIL_BACKUP_S3_*`; `None` unless
 /// `STARMAIL_BACKUP_S3_BUCKET` is set. Without `dev` the endpoint must use
 /// HTTPS.
 fn parse_backup_s3(dev: bool) -> Result<Option<crate::s3::S3Config>, ConfigError> {
+    parse_s3(&BACKUP_S3, dev)
+}
+
+/// The audit archive (`STARMAIL_AUDIT_ARCHIVE_*`): a bucket with S3 Object
+/// Lock that the worker ships the audit log to. `None` unless
+/// `STARMAIL_AUDIT_ARCHIVE_S3_BUCKET` is set.
+fn parse_audit_archive(dev: bool) -> Result<Option<AuditArchiveConfig>, ConfigError> {
+    let Some(s3) = parse_s3(&AUDIT_ARCHIVE_S3, dev)? else {
+        return Ok(None);
+    };
+    let lock_mode = match optional("STARMAIL_AUDIT_ARCHIVE_LOCK_MODE", "COMPLIANCE")
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "COMPLIANCE" => crate::s3::LockMode::Compliance,
+        "GOVERNANCE" => crate::s3::LockMode::Governance,
+        _ => return Err(ConfigError::Invalid("STARMAIL_AUDIT_ARCHIVE_LOCK_MODE")),
+    };
+    let retention_days: u32 = parse("STARMAIL_AUDIT_ARCHIVE_RETENTION_DAYS", "2557")?;
+    if !(1..=36_500).contains(&retention_days) {
+        return Err(ConfigError::Invalid(
+            "STARMAIL_AUDIT_ARCHIVE_RETENTION_DAYS",
+        ));
+    }
+    let interval_secs: u64 = parse("STARMAIL_AUDIT_ARCHIVE_INTERVAL_SECS", "300")?;
+    if !(10..=86_400).contains(&interval_secs) {
+        return Err(ConfigError::Invalid("STARMAIL_AUDIT_ARCHIVE_INTERVAL_SECS"));
+    }
+    Ok(Some(AuditArchiveConfig {
+        s3,
+        lock_mode,
+        retention_days,
+        interval_secs,
+    }))
+}
+
+fn parse_s3(env: &S3Env, dev: bool) -> Result<Option<crate::s3::S3Config>, ConfigError> {
     use crate::s3;
 
-    let bucket = optional("STARMAIL_BACKUP_S3_BUCKET", "").trim().to_owned();
+    let bucket = optional(env.bucket, "").trim().to_owned();
     if bucket.is_empty() {
         return Ok(None);
     }
     if !s3::valid_bucket(&bucket) {
-        return Err(ConfigError::Invalid("STARMAIL_BACKUP_S3_BUCKET"));
+        return Err(ConfigError::Invalid(env.bucket));
     }
-    let region = optional("STARMAIL_BACKUP_S3_REGION", "us-east-1")
-        .trim()
-        .to_owned();
+    let region = optional(env.region, "us-east-1").trim().to_owned();
     if region.is_empty()
         || region.len() > 64
         || !region
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return Err(ConfigError::Invalid("STARMAIL_BACKUP_S3_REGION"));
+        return Err(ConfigError::Invalid(env.region));
     }
-    let endpoint_raw = match optional("STARMAIL_BACKUP_S3_ENDPOINT", "").trim() {
+    let endpoint_raw = match optional(env.endpoint, "").trim() {
         "" => format!("https://s3.{region}.amazonaws.com"),
         raw => raw.to_owned(),
     };
@@ -676,38 +754,40 @@ fn parse_backup_s3(dev: bool) -> Result<Option<crate::s3::S3Config>, ConfigError
                 && url.query().is_none()
                 && url.fragment().is_none()
         })
-        .ok_or(ConfigError::Invalid("STARMAIL_BACKUP_S3_ENDPOINT"))?;
-    let prefix = s3::normalize_prefix(&optional("STARMAIL_BACKUP_S3_PREFIX", ""))
-        .ok_or(ConfigError::Invalid("STARMAIL_BACKUP_S3_PREFIX"))?;
-    let access_key_id = required("STARMAIL_BACKUP_S3_ACCESS_KEY_ID")?
-        .trim()
-        .to_owned();
-    let secret_access_key = required("STARMAIL_BACKUP_S3_SECRET_ACCESS_KEY")?
-        .trim()
-        .to_owned();
+        .ok_or(ConfigError::Invalid(env.endpoint))?;
+    let prefix =
+        s3::normalize_prefix(&optional(env.prefix, "")).ok_or(ConfigError::Invalid(env.prefix))?;
+    let access_key_id = required(env.access_key_id)?.trim().to_owned();
+    let secret_access_key = required(env.secret_access_key)?.trim().to_owned();
     let printable = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic());
     if !printable(&access_key_id) {
-        return Err(ConfigError::Invalid("STARMAIL_BACKUP_S3_ACCESS_KEY_ID"));
+        return Err(ConfigError::Invalid(env.access_key_id));
     }
     if !printable(&secret_access_key) {
-        return Err(ConfigError::Invalid("STARMAIL_BACKUP_S3_SECRET_ACCESS_KEY"));
+        return Err(ConfigError::Invalid(env.secret_access_key));
     }
-    let session_token = match optional("STARMAIL_BACKUP_S3_SESSION_TOKEN", "").trim() {
+    let session_token = match optional(env.session_token, "").trim() {
         "" => None,
         token if printable(token) => Some(token.to_owned()),
-        _ => return Err(ConfigError::Invalid("STARMAIL_BACKUP_S3_SESSION_TOKEN")),
+        _ => return Err(ConfigError::Invalid(env.session_token)),
     };
-    let part_mib: usize = parse("STARMAIL_BACKUP_S3_PART_MIB", "16")?;
-    let part_bytes = part_mib.saturating_mul(1024 * 1024);
-    if !(s3::MIN_PART_BYTES..=s3::MAX_PART_BYTES).contains(&part_bytes) {
-        return Err(ConfigError::Invalid("STARMAIL_BACKUP_S3_PART_MIB"));
-    }
+    let part_bytes = match env.part_mib {
+        Some(name) => {
+            let part_mib: usize = parse(name, "16")?;
+            let part_bytes = part_mib.saturating_mul(1024 * 1024);
+            if !(s3::MIN_PART_BYTES..=s3::MAX_PART_BYTES).contains(&part_bytes) {
+                return Err(ConfigError::Invalid(name));
+            }
+            part_bytes
+        }
+        None => 16 * 1024 * 1024,
+    };
     Ok(Some(s3::S3Config {
         endpoint,
         region,
         bucket,
         prefix,
-        path_style: parse_bool("STARMAIL_BACKUP_S3_PATH_STYLE", false)?,
+        path_style: parse_bool(env.path_style, false)?,
         access_key_id,
         secret_access_key,
         session_token,
@@ -796,6 +876,17 @@ fn parse_bool(name: &'static str, default: bool) -> Result<bool, ConfigError> {
         "false" | "0" => Ok(false),
         _ => Err(ConfigError::Invalid(name)),
     }
+}
+
+/// The audit archive's bucket and retention.
+#[derive(Clone, Debug)]
+pub struct AuditArchiveConfig {
+    pub s3: crate::s3::S3Config,
+    pub lock_mode: crate::s3::LockMode,
+    /// How long each segment stays locked.
+    pub retention_days: u32,
+    /// How often the worker ships new events.
+    pub interval_secs: u64,
 }
 
 #[derive(Debug, Error)]

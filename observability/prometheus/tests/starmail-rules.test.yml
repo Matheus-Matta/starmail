@@ -35,6 +35,31 @@ tests:
         alertname: StarMailWorkerDown
         exp_alerts: []
 
+  # Audit archive backlog.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_audit_archive_oldest_pending_age_seconds{job="starmail-control-plane", instance="control-plane-api:8088"}'
+        values: "300 600 3000 3700+60x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: StarMailAuditArchiveLagging
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: StarMailAuditArchiveLagging
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              audience: platform
+              job: starmail-control-plane
+              instance: control-plane-api:8088
+            exp_annotations:
+              summary: The audit log is not reaching the write-once archive
+              description: >-
+                Audit events older than an hour have not been shipped to the
+                archive bucket, so they could still be rewritten unseen. Check
+                the worker's "audit archive" log lines and the bucket's Object
+                Lock setting and credentials.
+
   # Job queue: lag, stall and failures.
   - interval: 1m
     input_series:

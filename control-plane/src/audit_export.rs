@@ -115,6 +115,15 @@ pub enum VerifyError {
     BadSignature,
 }
 
+/// The `keyId` an export says it was signed by (unchecked), to pick the
+/// key to verify it with.
+pub fn signer_key_id(bytes: &[u8]) -> Option<String> {
+    let body = bytes.strip_suffix(b"\n")?;
+    let line = &body[body.iter().rposition(|byte| *byte == b'\n')? + 1..];
+    let trailer: Value = serde_json::from_slice(line).ok()?;
+    trailer.get("keyId")?.as_str().map(str::to_owned)
+}
+
 /// Check an export against a public key.
 pub fn verify(bytes: &[u8], key: &VerifyingKey) -> Result<Verified, VerifyError> {
     let malformed = VerifyError::Malformed;

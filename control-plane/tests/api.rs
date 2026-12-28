@@ -69,7 +69,8 @@ impl Harness {
             r#"TRUNCATE idempotency_keys, audit_events, role_bindings, cells, jobs,
                mailboxes, domains, tenant_secrets, tenant_quotas, usage_samples,
                webhook_deliveries, webhook_endpoints, scim_tokens, alerts, mail_migrations,
-               platform_secrets, audit_signing_keys, legal_holds, backups, tenants
+               platform_secrets, audit_signing_keys, legal_holds, backups, audit_archive_segments,
+               tenants
                RESTART IDENTITY CASCADE"#,
         )
         .execute(&pool)
@@ -5272,6 +5273,12 @@ struct FakeS3 {
     fail_next: u32,
     /// Requests received, as `METHOD key query`.
     log: Vec<String>,
+    /// S3 Object Lock: the bucket has it enabled, and honours it.
+    lock_enabled: bool,
+    /// Accept lock headers but keep no lock (a store without Object Lock).
+    ignore_locks: bool,
+    /// Locked objects: mode and retain-until date.
+    locks: std::collections::HashMap<String, (String, String)>,
 }
 
 const FAKE_S3_BUCKET: &str = "starmail-it";
@@ -5336,6 +5343,60 @@ async fn fake_s3(
     if fake.fail_next > 0 {
         fake.fail_next -= 1;
         return xml_error(StatusCode::SERVICE_UNAVAILABLE, "SlowDown");
+    }
+    if method == "GET" && key.is_empty() && param("object-lock").is_some() {
+        return if fake.lock_enabled {
+            "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>"
+                .into_response()
+        } else {
+            xml_error(
+                StatusCode::NOT_FOUND,
+                "ObjectLockConfigurationNotFoundError",
+            )
+        };
+    }
+    // Write once: a locked object can be neither replaced nor deleted.
+    let locked = fake.locks.contains_key(&key);
+    if locked && matches!(method.as_str(), "PUT" | "DELETE") {
+        return xml_error(StatusCode::FORBIDDEN, "AccessDenied");
+    }
+    if method == "HEAD" {
+        return match (fake.objects.contains_key(&key), fake.locks.get(&key)) {
+            (false, _) => StatusCode::NOT_FOUND.into_response(),
+            (true, Some((mode, until))) => (
+                [
+                    ("x-amz-object-lock-mode", mode.clone()),
+                    ("x-amz-object-lock-retain-until-date", until.clone()),
+                ],
+                "",
+            )
+                .into_response(),
+            (true, None) => StatusCode::OK.into_response(),
+        };
+    }
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    if method == "PUT"
+        && let (Some(mode), Some(until)) = (
+            header("x-amz-object-lock-mode"),
+            header("x-amz-object-lock-retain-until-date"),
+        )
+    {
+        use base64::Engine as _;
+        let md5 = base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&body));
+        if header("content-md5").as_deref() != Some(md5.as_str()) {
+            return xml_error(StatusCode::BAD_REQUEST, "BadDigest");
+        }
+        if !fake.lock_enabled && !fake.ignore_locks {
+            return xml_error(StatusCode::BAD_REQUEST, "InvalidRequest");
+        }
+        if !fake.ignore_locks {
+            fake.locks.insert(key.clone(), (mode, until));
+        }
     }
     match (method.as_str(), param("uploads"), param("uploadId")) {
         ("POST", Some(_), _) => {
@@ -7343,4 +7404,242 @@ async fn requests_are_rate_limited_per_token_address_and_failure() {
         text.contains("status=\"429\""),
         "429s are counted by route too"
     );
+}
+
+async fn audit_event(executor: impl sqlx::PgExecutor<'_>, action: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO audit_events (id, actor_id, action, resource_type, resource_id)
+         VALUES ($1, 'it', $2, 'test', 'r')",
+    )
+    .bind(id)
+    .bind(action)
+    .execute(executor)
+    .await
+    .unwrap();
+    id
+}
+
+/// Event ids of every segment in the fake bucket, in order, after checking
+/// the archive's signatures and chain.
+fn archived_events(fake: &Arc<std::sync::Mutex<FakeS3>>, secrets: &SecretBox) -> Vec<String> {
+    let fake = fake.lock().unwrap();
+    let mut segments: Vec<(String, Vec<u8>)> = fake
+        .objects
+        .iter()
+        .filter(|(key, _)| key.starts_with("it/audit/"))
+        .map(|(key, bytes)| (key.clone(), bytes.clone()))
+        .collect();
+    segments.sort();
+    starmail_control_plane::audit_archive::verify_archive(
+        &segments,
+        &secrets.audit_verifying_keys(),
+    )
+    .unwrap();
+    segments
+        .iter()
+        .flat_map(|(_, bytes)| {
+            String::from_utf8(bytes.clone())
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|line| line["type"] == "event")
+                .map(|line| line["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The audit archive (R8): every event reaches the locked bucket once, in
+/// signed and chained segments; an event whose transaction commits late is
+/// not skipped; a bucket that does not lock what it stores is refused.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn audit_archive_ships_every_event_write_once() {
+    use starmail_control_plane::{
+        audit_archive::{ArchiveError, AuditArchiver},
+        config::AuditArchiveConfig,
+        s3::LockMode,
+    };
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let (fake, endpoint) = start_fake_s3().await;
+    fake.lock().unwrap().lock_enabled = true;
+    let s3 = fake_s3_client(&endpoint, FAKE_S3_ACCESS_KEY);
+    let config = AuditArchiveConfig {
+        s3: s3.config().clone(),
+        lock_mode: LockMode::Compliance,
+        retention_days: 30,
+        interval_secs: 60,
+    };
+    let archiver = AuditArchiver::new(h.pool.clone(), h.secrets.clone(), &config).unwrap();
+    assert!(s3.bucket_lock_enabled().await.unwrap());
+
+    // Events from the API and written directly.
+    h.create_tenant("archive-tenant", "archive").await;
+    let first = audit_event(&h.pool, "test.first").await;
+    let shipped = archiver.ship().await.unwrap();
+    assert_eq!(shipped.segments, 1);
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(shipped.events as i64, total);
+    let archived = archived_events(&fake, &h.secrets);
+    assert!(archived.contains(&first.to_string()));
+    assert_eq!(archiver.ship().await.unwrap().segments, 0, "nothing new");
+    {
+        let fake = fake.lock().unwrap();
+        let (mode, until) = &fake.locks["it/audit/000000000001.ndjson"];
+        assert_eq!(mode, "COMPLIANCE");
+        let until = chrono::DateTime::parse_from_rfc3339(until).unwrap();
+        assert!(until > chrono::Utc::now() + chrono::Duration::days(29));
+    }
+    // Written once: the object cannot be replaced or removed.
+    assert!(
+        s3.put(
+            "it/audit/000000000001.ndjson",
+            bytes::Bytes::from_static(b"x")
+        )
+        .await
+        .is_err()
+    );
+    assert!(s3.delete("it/audit/000000000001.ndjson").await.is_err());
+
+    // A transaction still open holds back every event written after it
+    // began, so its own event is not skipped when it commits.
+    let mut open = h.pool.begin().await.unwrap();
+    let late = audit_event(&mut *open, "test.late").await;
+    let after = audit_event(&h.pool, "test.after").await;
+    assert_eq!(archiver.ship().await.unwrap().segments, 0, "held back");
+    open.commit().await.unwrap();
+    let shipped = archiver.ship().await.unwrap();
+    assert_eq!((shipped.segments, shipped.events), (1, 2));
+    let archived = archived_events(&fake, &h.secrets);
+    assert_eq!(
+        &archived[archived.len() - 2..],
+        &[late.to_string(), after.to_string()]
+    );
+
+    // A store that accepts lock headers but keeps no lock: nothing is
+    // recorded, and the events go out once a lock holds.
+    fake.lock().unwrap().ignore_locks = true;
+    let unlocked = audit_event(&h.pool, "test.unlocked").await;
+    assert!(matches!(
+        archiver.ship().await,
+        Err(ArchiveError::NotLocked)
+    ));
+    let segments: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_archive_segments")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(segments, 2);
+    fake.lock().unwrap().ignore_locks = false;
+    assert_eq!(archiver.ship().await.unwrap().segments, 1);
+    let archived = archived_events(&fake, &h.secrets);
+    assert_eq!(archived.last(), Some(&unlocked.to_string()));
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(archived.len() as i64, total, "every event exactly once");
+
+    // The head recorded in the database is the archive's.
+    let head: String =
+        sqlx::query_scalar("SELECT sha256 FROM audit_archive_segments ORDER BY seq DESC LIMIT 1")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    let object = fake.lock().unwrap().objects["it/audit/000000000003.ndjson"].clone();
+    assert_eq!(
+        head,
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&object))
+    );
+
+    // Metrics report the backlog when the archive is configured.
+    let app = api::router(
+        AppState::with_auth(
+            h.pool.clone(),
+            Authenticator::Dev {
+                admin_token: Arc::from(ADMIN),
+                actor_tokens: Arc::from(Vec::new()),
+            },
+            h.secrets.clone(),
+        )
+        .with_metrics_token(Some(METRICS_TOKEN.to_owned()))
+        .with_audit_archive(true),
+    );
+    audit_event(&h.pool, "test.pending").await;
+    let bearer = format!("Bearer {METRICS_TOKEN}");
+    let (status, _, text) = raw(&app, "GET", "/metrics", &[("authorization", &bearer)], None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        text.contains("starmail_audit_archive_pending_events 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("starmail_audit_archive_segments 3\n"),
+        "{text}"
+    );
+    let (_, _, text) = raw(
+        &h.app,
+        "GET",
+        "/metrics",
+        &[("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert!(
+        !text.contains("starmail_audit_archive"),
+        "not configured, not reported"
+    );
+
+    // A run that uploaded segment 3 but stopped before recording it: the
+    // next run adopts the locked object instead of writing the key again.
+    sqlx::query("DELETE FROM audit_archive_segments WHERE seq = 3")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let puts = |fake: &Arc<std::sync::Mutex<FakeS3>>| {
+        fake.lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter(|line| line.starts_with("PUT "))
+            .count()
+    };
+    let before = puts(&fake);
+    let shipped = archiver.ship().await.unwrap();
+    assert_eq!(
+        shipped.segments, 2,
+        "segment 3 adopted, then the pending event"
+    );
+    assert_eq!(puts(&fake), before + 1, "only the new segment is uploaded");
+    let adopted: String =
+        sqlx::query_scalar("SELECT sha256 FROM audit_archive_segments WHERE seq = 3")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(adopted, head);
+    archived_events(&fake, &h.secrets);
+
+    // Something else locked at the next key is not taken for a segment.
+    s3.put_locked(
+        "it/audit/000000000005.ndjson",
+        bytes::Bytes::from_static(b"{}\n"),
+        LockMode::Compliance,
+        chrono::Utc::now() + chrono::Duration::days(1),
+    )
+    .await
+    .unwrap();
+    audit_event(&h.pool, "test.blocked").await;
+    assert!(matches!(
+        archiver.ship().await,
+        Err(ArchiveError::Foreign(5))
+    ));
+
+    // A bucket without Object Lock is reported as such.
+    fake.lock().unwrap().lock_enabled = false;
+    assert!(!s3.bucket_lock_enabled().await.unwrap());
 }
