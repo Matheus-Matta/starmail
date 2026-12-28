@@ -94,7 +94,7 @@ binary's command line. No Stalwart code is copied into the control plane.
 
 ## Inbound mail edge and DKIM
 
-The mail edge (`control-plane/src/edge.rs`) is original StarMail code,
+The mail edge (`control-plane/src/edge/mod.rs`) is original StarMail code,
 written from RFC 5321 (SMTP), RFC 3207 (STARTTLS) and the public PROXY
 protocol v2 specification; it shares no code with Stalwart's SMTP server.
 DKIM keys, their signing and the zone the cell suggests for a domain
@@ -103,3 +103,14 @@ LicenseRef-SEL` files, without the `enterprise` feature). StarMail reads
 them through the registry API and sets the SMTP listener's
 `overrideProxyTrustedNetworks`, using that code under the AGPL as a running
 service. Nothing is copied.
+
+## Mail clients through the edge
+
+The client side of the edge (`control-plane/src/edge/client.rs`) is original
+StarMail code, written from RFC 9051 and RFC 3501 (IMAP), RFC 4954 (SMTP
+AUTH), RFC 1939 and RFC 5034 (POP3), RFC 4616 (PLAIN), RFC 7628
+(OAUTHBEARER), RFC 8314 (implicit TLS) and RFC 6186 (SRV). It shares no code
+with Stalwart's servers. The cells check the credentials with Stalwart's OSS
+IMAP, submission and POP3 listeners, configured through the registry API
+(`overrideProxyTrustedNetworks`), without the `enterprise` feature.
+

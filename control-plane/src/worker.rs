@@ -682,10 +682,10 @@ impl Worker {
             .ok_or(WorkerError::DependencyNotReady)?;
         let admin = StalwartAdmin::new(&endpoint, CELL_ADMIN_USER, secret)?;
         let mut restart = admin.configure_oauth(false).await?;
-        // The mail edge hands SMTP connections over with a PROXY protocol
-        // header; the cell reads that setting at start too.
+        // The mail edge hands SMTP and client connections over with a PROXY
+        // protocol header; the cell reads that setting at start too.
         if let Some(networks) = docker.attach_edge(tenant_id).await? {
-            restart |= admin.apply_smtp_proxy(&networks).await?;
+            restart |= admin.apply_edge_proxy(&networks).await?;
         }
         if restart {
             docker.restart_tenant(tenant_id).await?;

@@ -626,9 +626,10 @@ transaction to the cell that owns its recipient domain:
 The worker attaches the edge container (`STARMAIL_EDGE_CONTAINER`) to each
 tenant network when the cell starts, and again at every usage collection,
 because a recreated edge container loses its networks. It also sets the
-cell's SMTP listener to trust PROXY headers from that network. That setting
-is read at start, so the cell restarts once. Port 25 then takes only
-connections that carry the header; submission and HTTP are unchanged. The
+cell's SMTP and client listeners to trust PROXY headers from that network.
+That setting is read at start, so the cell restarts once. Ports 25, 465, 993
+and 995 then take only connections that carry the header; HTTP is
+unchanged. The
 cell's name (`STALWART_HOSTNAME`) becomes the mail host, which appears in its
 SMTP greeting, its `Received` headers and its HELO when sending.
 
@@ -659,6 +660,59 @@ Desktop does not. Port 25 may need to be unblocked by the hosting provider,
 and the host's address needs a PTR record matching the mail host. Outbound
 mail leaves from each cell through the host's address; SPF `mx` covers it
 when the mail host resolves to that address.
+
+### Mail clients: IMAP, submission and POP3 through the edge
+
+The same edge can serve mail apps on the mail host, so one name and one
+certificate work for every tenant. Each protocol is turned on by its bind
+and uses implicit TLS on `STARMAIL_EDGE_TLS_CERT` and `STARMAIL_EDGE_TLS_KEY`,
+which become required:
+
+| Service | Edge bind | Public port | Cell port |
+|---|---|---|---|
+| IMAP | `STARMAIL_EDGE_IMAPS_BIND` | 993 | `imaps` 993 |
+| Submission | `STARMAIL_EDGE_SUBMISSIONS_BIND` | 465 | `submissions` 465 |
+| POP3 | `STARMAIL_EDGE_POP3S_BIND` | 995 | `pop3s` 995 |
+
+How a session goes:
+
+- The edge terminates TLS and speaks the protocol itself until the login:
+  IMAP `LOGIN` and `AUTHENTICATE` (PLAIN, XOAUTH2, OAUTHBEARER, with
+  literals and SASL-IR); SMTP `AUTH` (PLAIN, LOGIN, XOAUTH2, OAUTHBEARER);
+  POP3 `USER`/`PASS` and `AUTH`. Submission refuses mail before AUTH.
+- The domain of the login name picks the tenant. The edge connects to that
+  cell's port on the tenant network, sends a PROXY v2 header with the
+  client's address, opens TLS and replays the login as SASL (`LOGIN` and
+  `USER`/`PASS` as PLAIN). The cell checks the password or token. Its answer
+  goes back to the client, and on success the edge just relays bytes both
+  ways. Bearer tokens therefore work as they do on the cell.
+- Unknown domains get an authentication failure after a one-second delay,
+  so the edge does not reveal which domains exist. A suspended tenant or an
+  unreachable cell gets a temporary failure (IMAP `[UNAVAILABLE]`, SMTP
+  `454`, POP3 `[SYS/TEMP]`), so apps do not ask the user for a new password.
+- Before login: at most three failures, 50 commands, 8 KiB lines and 16 KiB
+  literals per connection, with the edge's timeouts. Credentials are never
+  logged.
+
+TLS towards the cell does not verify the cell's self-signed certificate: the
+connection stays on the tenant's private network, and only the edge is
+attached there besides the cell. The worker sets
+`overrideProxyTrustedNetworks` on the cell's `smtp`, `submissions`, `imaps`
+and `pop3s` listeners, so those ports take only connections that carry the
+header (the cell restarts once when that changes). JMAP and the web
+interface keep their own HTTPS path.
+
+With `STARMAIL_MAIL_CLIENT_ACCESS=true` on the API, the DNS records of a
+domain include SRV records (RFC 6186, RFC 8314) that let apps find the
+servers: `_submissions._tcp`, `_imaps._tcp` and `_pop3s._tcp`, each
+`0 1 <port> <mail host>`.
+
+In development, Compose publishes the edge's client binds (9993, 9465, 9995
+in the container) on 127.0.0.1:19993, 19465 and 19995. Set the three binds
+and a certificate to turn them on. In production, publish 993, 465 and 995.
+A certificate for the mail host is enough, because every tenant uses that
+name. Per-tenant names (`imap.<domain>`) would need a certificate per
+domain and are not offered.
 
 ### Worker guarantees
 

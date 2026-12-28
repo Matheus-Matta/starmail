@@ -108,6 +108,39 @@ impl DomainVerifier {
     }
 }
 
+impl DomainVerifier {
+    /// The SRV records of `name` as `priority weight port target`.
+    pub async fn srv(&self, name: &str) -> Result<Option<Observed<String>>, DnsError> {
+        let Self::Dns(resolver) = self else {
+            return Ok(None);
+        };
+        match resolver
+            .srv_lookup(format!("{}.", name.trim_end_matches('.')))
+            .await
+        {
+            Ok(lookup) => Ok(Some(Some(
+                lookup
+                    .iter()
+                    .map(|srv| {
+                        format!(
+                            "{} {} {} {}",
+                            srv.priority(),
+                            srv.weight(),
+                            srv.port(),
+                            srv.target()
+                                .to_ascii()
+                                .trim_end_matches('.')
+                                .to_ascii_lowercase()
+                        )
+                    })
+                    .collect(),
+            ))),
+            Err(error) if error.is_nx_domain() || error.is_no_records_found() => Ok(Some(None)),
+            Err(error) => Err(DnsError::Lookup(error.to_string())),
+        }
+    }
+}
+
 pub fn expected_value(token: &str) -> String {
     format!("starmail-verification={token}")
 }

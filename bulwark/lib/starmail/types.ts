@@ -123,8 +123,16 @@ export const COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
 
 /** A DNS record a domain publishes (control-plane/src/mail_dns.rs). */
 export interface DnsRecord {
-  purpose: 'verification' | 'mx' | 'spf' | 'dkim' | 'dmarc';
-  type: 'TXT' | 'MX';
+  purpose:
+    | 'verification'
+    | 'mx'
+    | 'spf'
+    | 'dkim'
+    | 'dmarc'
+    | 'submissions'
+    | 'imaps'
+    | 'pop3s';
+  type: 'TXT' | 'MX' | 'SRV';
   name: string;
   value: string;
   priority?: number;

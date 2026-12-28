@@ -19,6 +19,10 @@ pub enum Purpose {
     Spf,
     Dkim,
     Dmarc,
+    /// RFC 6186 / 8314 service records: mail clients find their servers.
+    Imaps,
+    Submissions,
+    Pop3s,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -107,6 +111,22 @@ pub fn suggested_records(
         mail.dmarc.clone(),
         None,
     ));
+    if let (true, Some(hostname)) = (mail.client_access, &mail.hostname) {
+        for (purpose, service, port) in [
+            (Purpose::Submissions, "_submissions", 465),
+            (Purpose::Imaps, "_imaps", 993),
+            (Purpose::Pop3s, "_pop3s", 995),
+        ] {
+            // Priority 0, weight 1 (RFC 2782 order: priority weight port target).
+            records.push(record(
+                purpose,
+                "SRV",
+                format!("{service}._tcp.{domain}"),
+                format!("0 1 {port} {hostname}"),
+                Some(0),
+            ));
+        }
+    }
     records
 }
 
@@ -114,10 +134,10 @@ pub fn suggested_records(
 /// other; a domain has a handful of records.
 pub async fn check(verifier: &DomainVerifier, records: &mut [SuggestedRecord]) {
     for record in records.iter_mut() {
-        let observed = if record.record_type == "MX" {
-            verifier.mx(&record.name).await
-        } else {
-            verifier.txt(&record.name).await
+        let observed = match record.record_type {
+            "MX" => verifier.mx(&record.name).await,
+            "SRV" => verifier.srv(&record.name).await,
+            _ => verifier.txt(&record.name).await,
         };
         record.status = Some(match observed {
             Ok(None) => RecordStatus::Unchecked,
@@ -152,6 +172,7 @@ fn same_kind(purpose: Purpose, value: &str) -> bool {
         Purpose::Spf => has_tag(value, "v=spf1"),
         Purpose::Dkim => has_tag(value, "v=DKIM1") || tag(value, "p").is_some(),
         Purpose::Dmarc => has_tag(value, "v=DMARC1"),
+        Purpose::Imaps | Purpose::Submissions | Purpose::Pop3s => true,
     }
 }
 
@@ -164,7 +185,19 @@ fn matches(record: &SuggestedRecord, value: &str) -> bool {
         Purpose::Spf => normalize(value) == normalize(&record.value),
         Purpose::Dkim => tag(value, "p").is_some() && tag(value, "p") == tag(&record.value, "p"),
         Purpose::Dmarc => true,
+        // Port and target matter; priority and weight are the tenant's.
+        Purpose::Imaps | Purpose::Submissions | Purpose::Pop3s => {
+            srv_endpoint(value) == srv_endpoint(&record.value) && srv_endpoint(value).is_some()
+        }
     }
+}
+
+/// The port and target of an SRV value `priority weight port target`.
+fn srv_endpoint(value: &str) -> Option<(u16, String)> {
+    let mut fields = value.split_whitespace().skip(2);
+    let port = fields.next()?.parse().ok()?;
+    let target = fields.next()?.trim_end_matches('.').to_ascii_lowercase();
+    Some((port, target))
 }
 
 fn has_tag(value: &str, version: &str) -> bool {
@@ -233,6 +266,39 @@ mod tests {
         assert_eq!(records[1].value, "mx.starmail.example");
         assert_eq!(records[1].priority, Some(10));
         assert_eq!(records[4].name, "_dmarc.example.com");
+
+        let clients = MailConfig {
+            client_access: true,
+            ..mail(Some("mx.starmail.example"))
+        };
+        let with_clients = suggested_records("example.com", "tok", &clients, &[]);
+        let srv: Vec<(&str, &str)> = with_clients
+            .iter()
+            .filter(|record| record.record_type == "SRV")
+            .map(|record| (record.name.as_str(), record.value.as_str()))
+            .collect();
+        assert_eq!(
+            srv,
+            [
+                (
+                    "_submissions._tcp.example.com",
+                    "0 1 465 mx.starmail.example"
+                ),
+                ("_imaps._tcp.example.com", "0 1 993 mx.starmail.example"),
+                ("_pop3s._tcp.example.com", "0 1 995 mx.starmail.example"),
+            ]
+        );
+        let imaps = &with_clients[with_clients.len() - 2];
+        let found = |v: &str| vec![v.to_owned()];
+        assert_eq!(
+            assess(imaps, &found("10 5 993 MX.starmail.example.")),
+            RecordStatus::Ok
+        );
+        assert_eq!(
+            assess(imaps, &found("0 1 143 mx.starmail.example")),
+            RecordStatus::Mismatch
+        );
+        assert_eq!(assess(imaps, &[]), RecordStatus::Missing);
 
         let without_host = suggested_records("example.com", "tok", &mail(None), &[]);
         let purposes: Vec<Purpose> = without_host.iter().map(|record| record.purpose).collect();

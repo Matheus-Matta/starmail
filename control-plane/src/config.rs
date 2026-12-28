@@ -77,6 +77,10 @@ pub struct MailConfig {
     pub spf: String,
     /// `STARMAIL_MAIL_DMARC`: the DMARC record suggested for tenant domains.
     pub dmarc: String,
+    /// `STARMAIL_MAIL_CLIENT_ACCESS`: the mail edge serves mail clients
+    /// (IMAP 993, submission 465, POP3 995) on the mail host, so SRV records
+    /// for them are suggested.
+    pub client_access: bool,
 }
 
 impl Default for MailConfig {
@@ -85,6 +89,7 @@ impl Default for MailConfig {
             hostname: None,
             spf: DEFAULT_SPF.to_owned(),
             dmarc: DEFAULT_DMARC.to_owned(),
+            client_access: false,
         }
     }
 }
@@ -108,10 +113,15 @@ impl MailConfig {
         if !valid_txt(&dmarc, "v=DMARC1") {
             return Err(ConfigError::Invalid("STARMAIL_MAIL_DMARC"));
         }
+        let client_access = parse_bool("STARMAIL_MAIL_CLIENT_ACCESS", false)?;
+        if client_access && hostname.is_none() {
+            return Err(ConfigError::Missing("STARMAIL_MAIL_HOSTNAME"));
+        }
         Ok(Self {
             hostname,
             spf,
             dmarc,
+            client_access,
         })
     }
 }

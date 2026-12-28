@@ -61,6 +61,39 @@ pub struct EdgeConfig {
     /// Advertised in EHLO (`SIZE`); a larger message is refused. Cells
     /// enforce their tenant's own, usually smaller, limit.
     pub max_message_bytes: u64,
+    /// Where mail clients connect (IMAP, submission, POP3; implicit TLS
+    /// with the certificate above).
+    pub clients: ClientListeners,
+    /// The ports of the cells' own TLS listeners.
+    pub cell_ports: CellPorts,
+    /// TLS towards the cells' client ports. `None` only in tests (plain).
+    pub cell_tls: Option<Arc<rustls::ClientConfig>>,
+}
+
+/// The client listeners the edge offers; each is optional.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientListeners {
+    pub imaps: Option<SocketAddr>,
+    pub submissions: Option<SocketAddr>,
+    pub pop3s: Option<SocketAddr>,
+}
+
+/// The ports a cell serves clients on, on its tenant network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellPorts {
+    pub imaps: u16,
+    pub submissions: u16,
+    pub pop3s: u16,
+}
+
+impl Default for CellPorts {
+    fn default() -> Self {
+        Self {
+            imaps: 993,
+            submissions: 465,
+            pop3s: 995,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +140,23 @@ impl EdgeConfig {
             (None, None) => None,
             _ => return Err(EdgeConfigError::Invalid("STARMAIL_EDGE_TLS_CERT")),
         };
+        let listener = |name: &'static str| {
+            var(name)
+                .map(|raw| {
+                    raw.parse::<SocketAddr>()
+                        .map_err(|_| EdgeConfigError::Invalid(name))
+                })
+                .transpose()
+        };
+        let clients = ClientListeners {
+            imaps: listener("STARMAIL_EDGE_IMAPS_BIND")?,
+            submissions: listener("STARMAIL_EDGE_SUBMISSIONS_BIND")?,
+            pop3s: listener("STARMAIL_EDGE_POP3S_BIND")?,
+        };
+        // Clients send passwords: their ports are TLS-only.
+        if clients != ClientListeners::default() && tls.is_none() {
+            return Err(EdgeConfigError::Missing("STARMAIL_EDGE_TLS_CERT"));
+        }
         let number = |name: &'static str, default: u64, range: std::ops::RangeInclusive<u64>| {
             var(name)
                 .map_or(Ok(default), |raw| raw.parse::<u64>())
@@ -127,6 +177,9 @@ impl EdgeConfig {
                 104_857_600,
                 1_048_576..=1_073_741_824,
             )?,
+            clients,
+            cell_ports: CellPorts::default(),
+            cell_tls: Some(client::cell_tls()),
         })
     }
 }
@@ -152,6 +205,8 @@ fn load_tls(cert: &str, key: &str) -> Result<Arc<rustls::ServerConfig>, EdgeConf
     Ok(Arc::new(config))
 }
 
+pub mod client;
+
 // ---------------------------------------------------------------- routes
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +229,7 @@ impl Routes {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(table));
     }
 
-    fn snapshot(&self) -> Option<Arc<HashMap<String, Route>>> {
+    pub(crate) fn snapshot(&self) -> Option<Arc<HashMap<String, Route>>> {
         self.0
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -280,7 +335,7 @@ pub async fn serve(
     }
 }
 
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 struct Upstream {
@@ -304,7 +359,7 @@ struct Session<'a> {
     errors: u32,
 }
 
-enum Line {
+pub(crate) enum Line {
     Eof,
     TooLong,
     Text(String),
@@ -762,7 +817,10 @@ async fn connect(target: &str, peer: SocketAddr, helo: &str) -> io::Result<Upstr
 }
 
 /// One line without its line ending, at most `max` bytes.
-async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R, max: usize) -> io::Result<Line> {
+pub(crate) async fn read_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> io::Result<Line> {
     let mut buffer = Vec::new();
     (&mut *reader)
         .take(max as u64 + 2)
@@ -786,7 +844,10 @@ async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R, max: usize) -> io::R
 }
 
 /// A complete (possibly multi-line) SMTP reply, lines joined with CRLF.
-async fn read_reply<R: AsyncBufRead + Unpin>(reader: &mut R, wait: Duration) -> io::Result<String> {
+pub(crate) async fn read_reply<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    wait: Duration,
+) -> io::Result<String> {
     timeout(wait, async {
         let mut lines = Vec::new();
         loop {
@@ -810,7 +871,7 @@ async fn read_reply<R: AsyncBufRead + Unpin>(reader: &mut R, wait: Duration) -> 
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "reply"))?
 }
 
-fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
+pub(crate) fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
     text.get(..prefix.len())
         .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
 }
@@ -844,7 +905,7 @@ fn recipient_domain(path: &str) -> Option<String> {
 
 /// A PROXY protocol v2 header for a TCP connection from `source` to
 /// `destination` (IPv4-mapped addresses are sent as IPv4).
-fn proxy_v2_header(source: SocketAddr, destination: SocketAddr) -> Vec<u8> {
+pub(crate) fn proxy_v2_header(source: SocketAddr, destination: SocketAddr) -> Vec<u8> {
     const SIGNATURE: [u8; 12] = *b"\r\n\r\n\0\r\nQUIT\n";
     let canonical = |ip: IpAddr| match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
@@ -1105,6 +1166,9 @@ mod tests {
             max_connections: 4,
             refresh: Duration::from_secs(60),
             max_message_bytes: 1_048_576,
+            clients: ClientListeners::default(),
+            cell_ports: CellPorts::default(),
+            cell_tls: None,
         });
         let edge = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let edge_address = edge.local_addr().unwrap();
@@ -1208,6 +1272,9 @@ mod tests {
             max_connections: 1,
             refresh: Duration::from_secs(60),
             max_message_bytes: 1_048_576,
+            clients: ClientListeners::default(),
+            cell_ports: CellPorts::default(),
+            cell_tls: None,
         });
         let edge = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let edge_address = edge.local_addr().unwrap();

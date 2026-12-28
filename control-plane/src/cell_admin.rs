@@ -92,6 +92,10 @@ pub struct CellAccount {
     pub disabled: bool,
 }
 
+/// The cell listeners the mail edge connects to (Stalwart's default names):
+/// SMTP on 25, submission on 465, IMAP on 993 and POP3 on 995.
+pub const EDGE_LISTENERS: [&str; 4] = ["smtp", "submissions", "imaps", "pop3s"];
+
 /// Where a cell writes its online backup: in its data volume (the root
 /// filesystem is read-only), outside the store's own directory.
 pub const ONLINE_BACKUP_DIR: &str = "/var/lib/stalwart/.starmail-backup";
@@ -121,13 +125,14 @@ pub enum AccountState {
 }
 
 impl CellAdmin {
-    /// Trust PROXY protocol headers on the cell's SMTP port from these
-    /// networks (the mail edge's). True when it changed the cell, which
-    /// reads listener settings only at start: the caller restarts it.
-    pub async fn apply_smtp_proxy(&self, networks: &[String]) -> Result<bool, CellAdminError> {
+    /// Trust PROXY protocol headers from these networks (the mail edge's)
+    /// on the cell ports the edge connects to: SMTP, submission, IMAP and
+    /// POP3. True when it changed the cell, which reads listener settings
+    /// only at start: the caller restarts it.
+    pub async fn apply_edge_proxy(&self, networks: &[String]) -> Result<bool, CellAdminError> {
         match self {
             Self::Mock => Ok(false),
-            Self::Stalwart(admin) => admin.apply_smtp_proxy(networks).await,
+            Self::Stalwart(admin) => admin.apply_edge_proxy(networks).await,
         }
     }
 
@@ -439,51 +444,63 @@ impl StalwartAdmin {
         Ok(true)
     }
 
-    /// See [`CellAdmin::apply_smtp_proxy`]. Only the listener named `smtp`
-    /// (port 25) changes: submission and the HTTP port take direct
-    /// connections, which a trusted network would otherwise have to prefix
-    /// with a PROXY header.
-    pub async fn apply_smtp_proxy(&self, networks: &[String]) -> Result<bool, CellAdminError> {
+    /// See [`CellAdmin::apply_edge_proxy`]. Only the listeners the edge
+    /// connects to change ([`EDGE_LISTENERS`]); the HTTP port and the rest
+    /// take direct connections, which a trusted network would otherwise
+    /// have to prefix with a PROXY header.
+    pub async fn apply_edge_proxy(&self, networks: &[String]) -> Result<bool, CellAdminError> {
         let current = self
             .call(json!([["x:NetworkListener/get", {"properties": ["name", "overrideProxyTrustedNetworks"]}, "g"]]))
             .await?;
-        let listener = method_arguments(&current[0])?
+        let listeners = method_arguments(&current[0])?
             .get("list")
             .and_then(Value::as_array)
-            .and_then(|list| {
-                list.iter()
-                    .find(|listener| listener.get("name").and_then(Value::as_str) == Some("smtp"))
-            })
             .cloned()
-            .ok_or_else(|| CellAdminError::Protocol("the cell has no smtp listener".into()))?;
-        let id = listener
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| CellAdminError::Protocol("smtp listener without id".into()))?;
+            .unwrap_or_default();
         let wanted: serde_json::Map<String, Value> = networks
             .iter()
             .map(|network| (network.clone(), Value::Bool(true)))
             .collect();
-        let existing = listener
-            .get("overrideProxyTrustedNetworks")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        if existing == wanted {
+        let mut updates = serde_json::Map::new();
+        for name in EDGE_LISTENERS {
+            let listener = listeners
+                .iter()
+                .find(|listener| listener.get("name").and_then(Value::as_str) == Some(name))
+                .ok_or_else(|| {
+                    CellAdminError::Protocol(format!("the cell has no {name} listener"))
+                })?;
+            let id = listener
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CellAdminError::Protocol(format!("{name} listener without id")))?;
+            let existing = listener
+                .get("overrideProxyTrustedNetworks")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if existing != wanted {
+                updates.insert(
+                    id.to_owned(),
+                    json!({"overrideProxyTrustedNetworks": wanted}),
+                );
+            }
+        }
+        if updates.is_empty() {
             return Ok(false);
         }
+        let ids: Vec<String> = updates.keys().cloned().collect();
         let responses = self
-            .call(json!([
-                ["x:NetworkListener/set", {"update": {id: {"overrideProxyTrustedNetworks": wanted}}}, "s"],
-            ]))
+            .call(json!([["x:NetworkListener/set", {"update": updates}, "s"]]))
             .await?;
         let arguments = method_arguments(&responses[0])?;
-        if arguments
-            .get("updated")
-            .and_then(|updated| updated.get(id))
-            .is_none()
-        {
-            return Err(set_error(arguments, "notUpdated", id));
+        for id in &ids {
+            if arguments
+                .get("updated")
+                .and_then(|updated| updated.get(id))
+                .is_none()
+            {
+                return Err(set_error(arguments, "notUpdated", id));
+            }
         }
         Ok(true)
     }

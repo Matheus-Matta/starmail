@@ -1380,3 +1380,72 @@ Remaining:
   per-tenant encryption; a Docker-in-CI end-to-end job; OpenTelemetry traces.
 - Phase 6 (including a measured restore-time drill).
 
+
+## 2026-12-28 — Mail clients through the edge (IMAP, submission, POP3)
+
+Mail apps now reach tenant mailboxes from outside through the mail host, with
+one certificate for every tenant.
+
+Delivered:
+
+- The edge (`src/edge/client.rs`) serves IMAP (993), submission (465) and
+  POP3 (995) with implicit TLS, each turned on by its bind
+  (`STARMAIL_EDGE_IMAPS_BIND`, `STARMAIL_EDGE_SUBMISSIONS_BIND`,
+  `STARMAIL_EDGE_POP3S_BIND`); a certificate is then required.
+  - It speaks each protocol up to the login: IMAP `LOGIN` and `AUTHENTICATE`
+    (PLAIN, XOAUTH2, OAUTHBEARER, literals, SASL-IR); SMTP `AUTH` (PLAIN,
+    LOGIN, XOAUTH2, OAUTHBEARER); POP3 `USER`/`PASS` and `AUTH`.
+  - The login's domain picks the cell. The edge sends PROXY v2, opens TLS to
+    the cell's own listener and replays the login as SASL. The cell decides,
+    and on success the edge relays bytes.
+  - Unknown domain: authentication failure after one second. Suspended or
+    unreachable tenant: temporary failure (`[UNAVAILABLE]`, `454`,
+    `[SYS/TEMP]`). Limits on failures, commands, line and literal sizes, and
+    timeouts. Credentials are never logged.
+- Worker: the cell's `smtp`, `submissions`, `imaps` and `pop3s` listeners all
+  trust PROXY headers from the tenant network, set in one registry update
+  (the cell restarts once when it changes).
+- API: with `STARMAIL_MAIL_CLIENT_ACCESS=true` the domain's DNS records
+  include SRV records for `_submissions`, `_imaps` and `_pop3s` (RFC 6186),
+  checked live with `check=true`.
+- Bulwark: labels for the new records (en and pt-BR). Compose publishes the
+  client binds on 127.0.0.1:19993, 19465 and 19995 in development. OpenAPI,
+  README ("Mail clients"), `.env.example` and LICENSE_BOUNDARY are updated.
+
+Validation:
+
+- Control plane: fmt and clippy clean; unit tests including client sessions
+  against fake cells (IMAP literals and retagging, refusal counting, SASL,
+  submission and POP3); 14/14 integration tests.
+- Live E2E, 28/28, against a real cell through the edge, with the edge's
+  certificate verified for the mail host:
+  - SRV records;
+  - IMAP `LOGIN` and `AUTHENTICATE PLAIN`, and reading mail that arrived
+    through the SMTP edge;
+  - wrong password and unknown domain refused; the connection closes after
+    repeated failures;
+  - submission refuses mail before AUTH, then sends after `AUTH PLAIN`, and
+    the message reaches the mailbox; `AUTH LOGIN`; wrong password `535`;
+  - POP3 `USER`/`PASS` and `STAT`;
+  - the cell's IMAP port refuses connections without a PROXY header;
+  - a suspended tenant gets temporary failures on all three protocols, and
+    access returns after resume;
+  - no credentials in the edge's logs.
+- Regression: the inbound SMTP E2E against the same stack; Bulwark tsc,
+  eslint and 79 tests.
+
+Known limits:
+
+- One name and certificate (the mail host) for all tenants. Per-tenant names
+  and ACME certificates are not offered.
+- Only implicit TLS: no STARTTLS on 143, 587 or 110.
+- TLS from the edge to a cell does not verify the cell's self-signed
+  certificate. The hop stays on the tenant's private network.
+- As with SMTP, cells see the address the edge sees: the Docker gateway
+  under Docker Desktop, the real client with Linux iptables publishing.
+
+Remaining:
+
+- Per-tenant encryption at rest; a Docker-in-CI end-to-end job;
+  OpenTelemetry traces.
+- Phase 6 (including a measured restore-time drill).

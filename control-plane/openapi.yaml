@@ -1039,7 +1039,9 @@ paths:
       description: >-
         Ownership verification, MX and SPF (towards the mail edge,
         `STARMAIL_MAIL_HOSTNAME`; omitted when it is not configured), the DKIM
-        keys the tenant's cell signs with, and DMARC. With `check=true` each
+        keys the tenant's cell signs with, DMARC, and with
+        `STARMAIL_MAIL_CLIENT_ACCESS` the SRV records mail clients use to find
+        IMAP, submission and POP3 on the mail host. With `check=true` each
         record carries what DNS answers now; `unchecked` in development
         (`STARMAIL_DOMAIN_VERIFICATION=accept-all`). DKIM keys appear once the
         cell has created them (`meta.dkimObservedAt`).
@@ -1454,11 +1456,11 @@ components:
       type: object
       required: [purpose, type, name, value]
       properties:
-        purpose: { type: string, enum: [verification, mx, spf, dkim, dmarc] }
-        type: { type: string, enum: [TXT, MX] }
+        purpose: { type: string, enum: [verification, mx, spf, dkim, dmarc, submissions, imaps, pop3s] }
+        type: { type: string, enum: [TXT, MX, SRV] }
         name: { type: string, description: Fully qualified, without the trailing dot }
         value: { type: string }
-        priority: { type: integer, description: MX only }
+        priority: { type: integer, description: MX and SRV }
         status:
           type: string
           enum: [ok, missing, mismatch, error, unchecked]

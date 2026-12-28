@@ -39,6 +39,9 @@ x-control-plane-environment: &control-plane-environment
   STARMAIL_MAIL_HOSTNAME: ${STARMAIL_MAIL_HOSTNAME:-mx.starmail.test}
   # Bearer token the mail edge reads its routes with (development value).
   STARMAIL_EDGE_TOKEN: ${STARMAIL_EDGE_TOKEN:-dev-edge-token-change-me-0000000000000000000000}
+  # The edge also serves mail clients (IMAP, submission, POP3): the API then
+  # suggests SRV records for them.
+  STARMAIL_MAIL_CLIENT_ACCESS: ${STARMAIL_MAIL_CLIENT_ACCESS:-false}
   STARMAIL_WORKER_POLL_MS: 500
   STARMAIL_JOB_MAX_ATTEMPTS: 5
   RUST_LOG: starmail_control_plane=debug,tower_http=info
@@ -155,10 +158,19 @@ services:
       # read-only. Without them the edge offers plain SMTP only.
       STARMAIL_EDGE_TLS_CERT: ${STARMAIL_EDGE_TLS_CERT:-}
       STARMAIL_EDGE_TLS_KEY: ${STARMAIL_EDGE_TLS_KEY:-}
+      # Mail clients, implicit TLS on the certificate above (see
+      # control-plane/README.md, "Mail clients"). Empty: not served.
+      STARMAIL_EDGE_IMAPS_BIND: ${STARMAIL_EDGE_IMAPS_BIND:-}
+      STARMAIL_EDGE_SUBMISSIONS_BIND: ${STARMAIL_EDGE_SUBMISSIONS_BIND:-}
+      STARMAIL_EDGE_POP3S_BIND: ${STARMAIL_EDGE_POP3S_BIND:-}
       RUST_LOG: starmail_control_plane=info
       RUST_LOG_FORMAT: json
     ports:
       - "${STARMAIL_EDGE_PUBLISH:-127.0.0.1:12525}:2525"
+      # Mail clients, when their binds above are set (9993, 9465, 9995).
+      - "${STARMAIL_EDGE_IMAPS_PUBLISH:-127.0.0.1:19993}:9993"
+      - "${STARMAIL_EDGE_SUBMISSIONS_PUBLISH:-127.0.0.1:19465}:9465"
+      - "${STARMAIL_EDGE_POP3S_PUBLISH:-127.0.0.1:19995}:9995"
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]

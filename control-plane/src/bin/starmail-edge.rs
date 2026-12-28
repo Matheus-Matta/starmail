@@ -1,9 +1,13 @@
-//! `starmail-edge`: the public SMTP endpoint that routes inbound mail to
-//! tenant cells. See `starmail_control_plane::edge`.
+//! `starmail-edge`: the public endpoint that routes inbound mail (SMTP) and
+//! mail clients (IMAP, submission, POP3) to tenant cells. See
+//! `starmail_control_plane::edge`.
 
 use std::sync::Arc;
 
-use starmail_control_plane::edge::{self, EdgeConfig, Routes};
+use starmail_control_plane::edge::{
+    self, EdgeConfig, Routes,
+    client::{self, Protocol},
+};
 use tokio::net::TcpListener;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -28,9 +32,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         starttls = config.tls.is_some(),
         "mail edge listening"
     );
+    let mut tasks = tokio::task::JoinSet::new();
+    for (bind, protocol) in [
+        (config.clients.imaps, Protocol::Imap),
+        (config.clients.submissions, Protocol::Submission),
+        (config.clients.pop3s, Protocol::Pop3),
+    ] {
+        let Some(bind) = bind else { continue };
+        let listener = TcpListener::bind(bind).await?;
+        info!(%bind, ?protocol, "mail edge: client listener");
+        tasks.spawn(client::serve(
+            listener,
+            protocol,
+            config.tls.clone(),
+            config.clone(),
+            routes.clone(),
+        ));
+    }
+    tasks.spawn(edge::serve(listener, config.clone(), routes.clone()));
     tokio::spawn(edge::refresh_routes(config.clone(), routes.clone()));
     tokio::select! {
-        result = edge::serve(listener, config, routes) => result?,
+        Some(result) = tasks.join_next() => result??,
         _ = tokio::signal::ctrl_c() => info!("mail edge stopping"),
     }
     Ok(())
