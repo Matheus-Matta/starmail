@@ -26,18 +26,35 @@ endpoints and exports OTLP (the development pipeline only logs a summary).
 | --- | --- | --- |
 | `starmail-control-plane` | API `/metrics` | requests by route template, job and webhook queues, alerts, per-tenant capacity, cell readiness, backups, legal holds |
 | `starmail-worker` | worker `:9187/metrics` | job executions and durations by kind |
+| `starmail-edge` | mail edge `:9188/metrics` | inbound recipients and messages, client logins and route refreshes: the mail SLIs |
 | `starmail-cells` | worker `:9187/metrics/cells/{tenant}` | each cell's own Stalwart OSS metrics, labelled `tenant` and `tenant_id`, found through the worker's service discovery |
 
 Cells are never reachable from Prometheus: the worker fetches their metrics
 over the tenant networks with a per-cell credential that never leaves it.
 
+## Service level objectives
+
+`prometheus/rules/starmail-slo.yml` records an error ratio per objective
+(`api-availability`, `api-latency`, `mail-login`, `mail-inbound`,
+`provisioning`) over 5 minutes to 30 days, the remaining 30-day error
+budget, and alerts on the burn rate: `StarMailSLOFastBurn` and
+`StarMailSLOSlowBurn` page, `StarMailSLOBudgetBurn` opens a ticket. It also
+holds `StarMailEdgeRoutesStale`, `StarMailEdgePinMismatch` and
+`StarMailRestoreSlow`. Objectives, measurements and the budget policy are in
+`../SLO.md`, and every alert's runbook is in `../INCIDENT_RESPONSE.md`. Tests:
+
+```sh
+docker run --rm -v "$PWD/observability/prometheus:/p" --entrypoint promtool \
+  prom/prometheus:v3.5.0 test rules /p/tests/starmail-rules.test.yml /p/tests/starmail-slo.test.yml
+```
+
 ## Alerts
 
-`prometheus/rules/starmail.yml` has 21 rules, each with a `severity`
+`prometheus/rules/starmail.yml` has 22 rules, each with a `severity`
 (critical, warning, info) and an `audience`:
 
 - `platform`: the control plane, worker or database are down, the job queue
-  lags or stalls, jobs run out of attempts or run for more than an hour, the
+  lags or stalls, the audit archive lags, jobs run out of attempts or run for more than an hour, the
   webhook backlog, the API error rate and latency, cell metrics unavailable,
   cell memory close to its limit, a tenant that failed to provision, usage
   not collected.

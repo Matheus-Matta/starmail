@@ -1,0 +1,126 @@
+# Unit tests of the StarMail SLO rules:
+#   docker run --rm -v "$PWD/observability/prometheus:/p" --entrypoint promtool \
+#     prom/prometheus:v3.5.0 test rules /p/tests/starmail-slo.test.yml
+rule_files:
+  - ../rules/starmail-slo.yml
+
+evaluation_interval: 1m
+
+tests:
+  # One login in ten fails on the platform side: both page alerts fire;
+  # the ticket waits for its hour. Inbound mail fails too, but on two events
+  # an hour, which is not enough to page. The API answers without errors.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_edge_client_logins_total{protocol="imap", result="accepted"}'
+        values: "0+9x90"
+      - series: 'starmail_edge_client_logins_total{protocol="imap", result="unavailable"}'
+        values: "0+1x90"
+      - series: 'starmail_edge_client_logins_total{protocol="imap", result="suspended"}'
+        values: "0+50x90"
+      - series: 'starmail_edge_recipients_total{outcome="accepted"}'
+        values: "0 0 0 1x87"
+      - series: 'starmail_edge_recipients_total{outcome="cell_unavailable"}'
+        values: "0 0 0 1x87"
+      - series: 'starmail_http_requests_total{method="GET", route="/v1/tenants", status="200"}'
+        values: "0+100x90"
+    promql_expr_test:
+      - expr: slo:sli_error:ratio_rate1h{slo="mail-login"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'slo:sli_error:ratio_rate1h{slo="mail-login"}'
+            value: 0.1
+      - expr: slo:objective:ratio{slo="api-availability"}
+        eval_time: 1m
+        exp_samples:
+          - labels: 'slo:objective:ratio{slo="api-availability"}'
+            value: 0.999
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: StarMailSLOFastBurn
+        exp_alerts:
+          - exp_labels: {severity: critical, audience: platform, slo: mail-login}
+            exp_annotations:
+              summary: "SLO mail-login: error budget burning 14 times too fast"
+              description: >-
+                10% of mail-login events failed in the last hour; at this rate the
+                30-day error budget is gone in about two days.
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#slo-burn-rate
+      - eval_time: 30m
+        alertname: StarMailSLOSlowBurn
+        exp_alerts:
+          - exp_labels: {severity: critical, audience: platform, slo: mail-login}
+            exp_annotations:
+              summary: "SLO mail-login: error budget burning 6 times too fast"
+              description: >-
+                10% of mail-login events failed in the last six hours; at this rate
+                the 30-day error budget is gone in five days.
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#slo-burn-rate
+      - eval_time: 30m
+        alertname: StarMailSLOBudgetBurn
+        exp_alerts: []
+
+  # Suspended tenants are not platform failures.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_edge_client_logins_total{protocol="pop3", result="accepted"}'
+        values: "0+10x30"
+      - series: 'starmail_edge_client_logins_total{protocol="pop3", result="suspended"}'
+        values: "0+10x30"
+    promql_expr_test:
+      - expr: slo:sli_error:ratio_rate1h{slo="mail-login"}
+        eval_time: 20m
+        exp_samples: []
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: StarMailSLOFastBurn
+        exp_alerts: []
+
+  # Edge routes, pin mismatch, slow restore.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_edge_routes_loaded'
+        values: "1x20"
+      - series: 'starmail_edge_routes_age_seconds'
+        values: "10+60x20"
+      - series: 'starmail_edge_client_logins_total{protocol="imap", result="pin_mismatch"}'
+        values: "0 0 0 1x17"
+      - series: 'starmail_worker_job_duration_seconds_count{kind="restore_tenant"}'
+        values: "0 0 1x18"
+      - series: 'starmail_worker_job_duration_seconds_bucket{kind="restore_tenant", le="900"}'
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: StarMailEdgeRoutesStale
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: StarMailEdgeRoutesStale
+        exp_alerts:
+          - exp_labels: {severity: critical, audience: platform}
+            exp_annotations:
+              summary: The mail edge has not refreshed its routes for 5 minutes
+              description: >-
+                The edge keeps routing with its last table (or has none: all mail
+                is deferred). Check the API and STARMAIL_EDGE_TOKEN.
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#edge-routes-stale
+      - eval_time: 5m
+        alertname: StarMailEdgePinMismatch
+        exp_alerts:
+          - exp_labels: {severity: critical, audience: platform}
+            exp_annotations:
+              summary: A cell presented a certificate other than its pin
+              description: >-
+                Logins were withheld because the server answering for a cell did not
+                hold the cell's certificate: possible impersonation on a tenant
+                network.
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#pin-mismatch
+      - eval_time: 5m
+        alertname: StarMailRestoreSlow
+        exp_alerts:
+          - exp_labels: {severity: warning, audience: platform}
+            exp_annotations:
+              summary: A restore took longer than the 15-minute recovery objective
+              description: >-
+                At least one restore in the last day ran past 15 minutes. Check the
+                backup store's throughput and the cell's size against SLO.md.
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#restore-slow

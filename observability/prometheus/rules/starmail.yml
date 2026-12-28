@@ -18,6 +18,7 @@ groups:
         for: 2m
         labels: {severity: critical, audience: platform}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcontrolplanedown
           summary: The control plane API is not answering metrics scrapes
           description: >-
             Prometheus cannot scrape {{ $labels.instance }}. Tenant
@@ -28,6 +29,7 @@ groups:
         for: 2m
         labels: {severity: critical, audience: platform}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailworkerdown
           summary: The control plane worker is not answering
           description: >-
             No provisioning, backup, usage collection or webhook delivery
@@ -39,6 +41,7 @@ groups:
         for: 5m
         labels: {severity: critical, audience: platform}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailmetricsdatabaseerrors
           summary: The control plane cannot read its database
           description: The database part of the metrics scrape has failed for 5 minutes.
 
@@ -47,6 +50,7 @@ groups:
         for: 15m
         labels: {severity: critical, audience: platform}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailauditarchivelagging
           summary: The audit log is not reaching the write-once archive
           description: >-
             Audit events older than an hour have not been shipped to the
@@ -59,6 +63,7 @@ groups:
         for: 10m
         labels: {severity: warning, audience: platform}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailjobqueuelag
           summary: Jobs wait more than 10 minutes to start
           description: >-
             The oldest due job has waited {{ $value | humanizeDuration }}.
@@ -69,6 +74,7 @@ groups:
         for: 5m
         labels: {severity: critical, audience: platform}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailjobqueuestalled
           summary: Jobs have not started for more than an hour
           description: The oldest due job has waited {{ $value | humanizeDuration }}.
 
@@ -76,6 +82,7 @@ groups:
         expr: sum by (kind) (starmail_jobs_failed_last_hour) > 0
         labels: {severity: warning, audience: platform}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailjobsfailing
           summary: "{{ $labels.kind }} jobs ran out of attempts"
           description: >-
             {{ $value }} {{ $labels.kind }} job(s) failed for good in the last
@@ -86,6 +93,7 @@ groups:
         for: 5m
         labels: {severity: warning, audience: platform}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailjobrunninglong
           summary: A job has been running for more than an hour
           description: >-
             Running for {{ $value | humanizeDuration }}. Large backups and
@@ -96,6 +104,7 @@ groups:
         for: 15m
         labels: {severity: warning, audience: platform}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailwebhookbacklog
           summary: Webhook deliveries are more than an hour behind
           description: >-
             {{ with query "starmail_webhook_deliveries_pending" }}{{ . | first | value }}{{ end }}
@@ -111,6 +120,7 @@ groups:
         for: 10m
         labels: {severity: critical, audience: platform}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailapierrorrate
           summary: More than 5% of API requests fail
           description: "{{ $value | humanizePercentage }} of requests answer 5xx."
 
@@ -122,6 +132,7 @@ groups:
         for: 15m
         labels: {severity: warning, audience: platform}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailapilatency
           summary: API p95 latency is above one second
           description: "p95 is {{ $value | humanizeDuration }}."
 
@@ -130,6 +141,7 @@ groups:
         for: 10m
         labels: {severity: warning, audience: platform}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellscrapefailing
           summary: "Cell metrics of {{ $labels.tenant }} are unavailable"
           description: >-
             The worker cannot fetch the metrics of tenant {{ $labels.tenant }}'s
@@ -143,6 +155,7 @@ groups:
         for: 15m
         labels: {severity: warning, audience: platform}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellmemoryhigh
           summary: "The cell of {{ $labels.tenant }} uses {{ $value | humanize1024 }}B of memory"
           description: The cell is close to its memory limit and may be restarted by the kernel.
 
@@ -150,6 +163,7 @@ groups:
         expr: starmail_tenant_info{status="failed"} == 1
         labels: {severity: warning, audience: platform}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailtenantfailed
           summary: "Tenant {{ $labels.tenant }} failed to provision"
 
       - alert: StarMailTenantUsageStale
@@ -159,6 +173,7 @@ groups:
         for: 15m
         labels: {severity: warning, audience: platform}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailtenantusagestale
           summary: "Usage of {{ $labels.tenant }} has not been collected for 3 hours"
           description: Quota decisions use the last sample; check collect_usage jobs.
 
@@ -171,6 +186,7 @@ groups:
         for: 10m
         labels: {severity: critical, audience: tenant}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailtenantcellnotready
           summary: Mail service is unavailable
           description: >-
             The mail server of {{ $labels.tenant }} is not ready. StarMail
@@ -181,6 +197,7 @@ groups:
         for: 30m
         labels: {severity: warning, audience: tenant}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailtenantstoragesoftlimit
           summary: Storage is close to the quota
           description: >-
             {{ $value | humanize1024 }}B used, above the warning threshold.
@@ -191,6 +208,7 @@ groups:
         for: 15m
         labels: {severity: critical, audience: tenant}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailtenantstoragequotareached
           summary: Storage quota reached
           description: >-
             {{ $value | humanize1024 }}B used: the storage quota is reached and
@@ -203,6 +221,7 @@ groups:
         for: 1h
         labels: {severity: info, audience: tenant}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailtenantmailboxquotareached
           summary: Mailbox quota reached
           description: "All {{ $value }} mailboxes of the plan are in use."
 
@@ -212,6 +231,7 @@ groups:
         for: 10m
         labels: {severity: warning, audience: tenant}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailtenantsigninfailures
           summary: Many failed sign-ins
           description: >-
             {{ $value | printf "%.1f" }} failed sign-ins per second for 10 minutes,
@@ -226,6 +246,7 @@ groups:
         for: 15m
         labels: {severity: warning, audience: tenant}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailtenantbackupoverdue
           summary: Scheduled backups are overdue
           description: >-
             The last completed backup is {{ $value | humanizeDuration }} old,
@@ -238,5 +259,6 @@ groups:
         for: 3h
         labels: {severity: warning, audience: tenant}
         annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailtenantbackupmissing
           summary: No backup has completed yet
           description: Scheduled backups are enabled but none has completed in 3 hours.

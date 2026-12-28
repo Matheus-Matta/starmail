@@ -657,6 +657,27 @@ characters) as a bearer token and does not exist without one.
   collection (so existing cells get it, and a new master key replaces it).
   Cells stay unreachable from Prometheus, and their credentials never leave
   the worker.
+- The mail edge, on `STARMAIL_EDGE_METRICS_BIND` (Compose: `mail-edge:9188`,
+  bound by name to its Compose-network address because the edge joins every
+  tenant network; the token is `STARMAIL_EDGE_METRICS_TOKEN` or
+  `STARMAIL_METRICS_TOKEN`), serves `GET /metrics`:
+  - inbound recipients by outcome (`accepted`, `refused`, `unknown_domain`,
+    `deferred`, `no_routes`, `cell_unavailable`) and messages by outcome
+    (`delivered`, `refused`, `failed`);
+  - client logins by protocol and result (`accepted`, `refused`,
+    `unknown_domain`, `suspended`, `unavailable`, `unpinned`,
+    `pin_mismatch`);
+  - route refreshes, and the age and size of the route table.
+
+  These are the mail SLIs (`SLO.md`). Every series starts at zero.
+
+Service level objectives (`observability/prometheus/rules/starmail-slo.yml`,
+`SLO.md`): error-ratio SLIs for API availability and latency, mail client
+logins, inbound mail and provisioning, multi-window burn-rate alerts on
+30-day budgets, and symptom alerts for stale edge routes, certificate pin
+mismatches and restores slower than the 15-minute recovery objective. Every
+alert links its runbook in `INCIDENT_RESPONSE.md`
+(`scripts/check-runbooks.py` checks the links in CI).
 
 Alert rules (`observability/prometheus/rules/starmail.yml`, unit-tested with
 `promtool test rules`) carry `severity` (critical, warning, info) and

@@ -835,7 +835,8 @@ fn parse_switch(name: &'static str, default: bool) -> Result<bool, ConfigError> 
 }
 
 /// `ip:port`, or `host:port` resolved now (IPv4 preferred).
-fn resolve_bind(raw: &str) -> Option<SocketAddr> {
+/// An address, or `host:port` resolved now (IPv4 first).
+pub(crate) fn resolve_bind(raw: &str) -> Option<SocketAddr> {
     if let Ok(address) = raw.parse::<SocketAddr>() {
         return Some(address);
     }

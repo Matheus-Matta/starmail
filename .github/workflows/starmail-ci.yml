@@ -33,6 +33,25 @@ jobs:
       - name: Licence and forbidden-feature gate
         run: bash scripts/license-gate.sh
 
+  observability:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Alert and SLO rule tests
+        run: >-
+          docker run --rm -v "$PWD/observability/prometheus:/p" --entrypoint promtool
+          prom/prometheus:v3.5.0 test rules
+          /p/tests/starmail-rules.test.yml /p/tests/starmail-slo.test.yml
+      - name: Every alert has a runbook section
+        run: python scripts/check-runbooks.py
+      - name: The dashboard matches its generator
+        run: |
+          python observability/grafana/build_dashboard.py /tmp/overview.json
+          diff -q /tmp/overview.json observability/grafana/dashboards/starmail-overview.json
+
   control-plane:
     runs-on: ubuntu-24.04
     needs: licence-gate

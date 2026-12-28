@@ -46,7 +46,7 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Imap => "imap",
             Self::Submission => "submission",
@@ -357,18 +357,29 @@ impl Session<'_> {
 
     /// Open the cell that owns the login's domain and authenticate there.
     async fn login(&mut self, login: &Login, helo: Option<&str>) -> io::Result<Outcome> {
+        let (outcome, result) = self.try_login(login, helo).await?;
+        super::METRICS.logins.inc(&[self.protocol.name(), result]);
+        Ok(outcome)
+    }
+
+    /// The login's outcome and its result for the metrics.
+    async fn try_login(
+        &mut self,
+        login: &Login,
+        helo: Option<&str>,
+    ) -> io::Result<(Outcome, &'static str)> {
         let Some(domain) = login_domain(&login.user) else {
-            return Ok(Outcome::Unknown);
+            return Ok((Outcome::Unknown, "unknown_domain"));
         };
         let Some(table) = self.routes.snapshot() else {
-            return Ok(Outcome::Unavailable);
+            return Ok((Outcome::Unavailable, "unavailable"));
         };
         let (host, pin) = match table.get(&domain) {
             None => {
                 info!(peer = %self.peer.ip(), protocol = self.protocol.name(), %domain, "mail edge: login for a domain not served");
-                return Ok(Outcome::Unknown);
+                return Ok((Outcome::Unknown, "unknown_domain"));
             }
-            Some(Route::Defer) => return Ok(Outcome::Unavailable),
+            Some(Route::Defer) => return Ok((Outcome::Unavailable, "suspended")),
             Some(Route::Deliver(upstream, pin)) => (
                 upstream
                     .rsplit_once(':')
@@ -384,11 +395,11 @@ impl Session<'_> {
             (None, _) => None,
             (Some(tls), Some(pin)) => match tls.pinned(pin) {
                 Some(config) => Some(config),
-                None => return Ok(Outcome::Unavailable),
+                None => return Ok((Outcome::Unavailable, "unpinned")),
             },
             (Some(_), None) => {
                 info!(%host, %domain, "mail edge: the cell's certificate is not pinned yet");
-                return Ok(Outcome::Unavailable);
+                return Ok((Outcome::Unavailable, "unpinned"));
             }
         };
         let mut cell = match open_cell(&host, port, self.peer, tls).await {
@@ -397,11 +408,11 @@ impl Session<'_> {
                 // Not a cell the edge knows: something else answers for it,
                 // or the cell's certificate changed without its pin.
                 warn!(%host, port, %domain, "mail edge: cell certificate does not match its pin; login withheld");
-                return Ok(Outcome::Unavailable);
+                return Ok((Outcome::Unavailable, "pin_mismatch"));
             }
             Err(error) => {
                 info!(%host, port, %error, "mail edge: cell unreachable for a login");
-                return Ok(Outcome::Unavailable);
+                return Ok((Outcome::Unavailable, "unavailable"));
             }
         };
         let outcome = match self.protocol {
@@ -425,7 +436,7 @@ impl Session<'_> {
             _ => "unavailable",
         };
         info!(peer = %self.peer.ip(), protocol = self.protocol.name(), %domain, result, "mail edge: client login");
-        Ok(outcome)
+        Ok((outcome, result))
     }
 
     async fn failed(&mut self) -> bool {
@@ -1297,6 +1308,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cell_without_a_pin_gets_no_login() {
+        let unpinned = crate::edge::METRICS.logins.get(&["imap", "unpinned"]);
         let cell = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = cell.local_addr().unwrap().port();
         let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -1307,6 +1319,7 @@ mod tests {
             Route::Deliver("127.0.0.1:25".to_owned(), None),
         )]));
         let config = Arc::new(EdgeConfig {
+            metrics: None,
             bind: "127.0.0.1:0".parse().unwrap(),
             hostname: "mx.starmail.test".into(),
             routes_url: "http://unused".into(),
@@ -1331,6 +1344,7 @@ mod tests {
         let reply = talk(&mut client, "A1 LOGIN alice@a.example secret").await;
         assert!(reply.starts_with("A1 NO [UNAVAILABLE]"), "{reply}");
         assert!(seen.lock().await.is_empty(), "the cell was never contacted");
+        assert!(crate::edge::METRICS.logins.get(&["imap", "unpinned"]) > unpinned);
     }
 
     async fn edge(protocol: Protocol) -> (SocketAddr, Arc<tokio::sync::Mutex<Vec<String>>>) {
@@ -1347,6 +1361,7 @@ mod tests {
         table.insert("held.example".to_owned(), Route::Defer);
         routes.replace(table);
         let config = Arc::new(EdgeConfig {
+            metrics: None,
             bind: "127.0.0.1:0".parse().unwrap(),
             hostname: "mx.starmail.test".into(),
             routes_url: "http://unused".into(),

@@ -1927,3 +1927,67 @@ Remaining: per-tenant encryption at rest (R6), shipping on commit to close
 the archive window, DNS restricted to configured resolvers, a shared
 rate-limit store, HA and cell placement, upgrade canaries, SLOs and
 incident response, external review.
+
+## 2026-12-28 — Service level objectives and incident response (Phase 6)
+
+Delivered:
+
+- `SLO.md`: five 30-day objectives with their SLIs:
+  - API availability 99.9% and API latency 99% (under 1 s);
+  - mail client logins 99.9% and inbound mail 99.9%, both measured at the
+    edge;
+  - provisioning 99%;
+  - recovery objectives (RPO, RTO of 15 minutes, audit window);
+  - baselines measured from 136 provisionings and 29 restores;
+  - an error-budget policy and a review cadence.
+- Mail edge metrics (`STARMAIL_EDGE_METRICS_BIND`, Compose `mail-edge:9188`,
+  behind the metrics token, out of reach of tenant networks):
+  - recipients and messages by outcome;
+  - client logins by protocol and result (`suspended`, `unpinned` and
+    `pin_mismatch` told apart);
+  - route refreshes and route table age.
+  Every series starts at zero. Prometheus scrapes it as `starmail-edge`.
+- `observability/prometheus/rules/starmail-slo.yml`:
+  - SLI recording rules over 5 minutes to 30 days, objectives and the
+    remaining budget;
+  - generic multi-window burn-rate alerts (`StarMailSLOFastBurn`,
+    `StarMailSLOSlowBurn`, `StarMailSLOBudgetBurn`), with a minimum-traffic
+    guard;
+  - `StarMailEdgeRoutesStale`, `StarMailEdgePinMismatch` and
+    `StarMailRestoreSlow`.
+- `INCIDENT_RESPONSE.md`:
+  - severities, roles, the incident flow, evidence handling, tenant notice
+    template, postmortem template and game days;
+  - scenarios: cross-tenant access, key compromise, database loss, mail data
+    loss, credential stuffing;
+  - a runbook section for each of the 28 alerts. Every alert carries
+    `runbook_url`.
+- Grafana: a "Service level objectives" row (budget left per SLO, error
+  ratios, edge outcomes).
+- CI job `observability`: promtool tests for both rule files, runbook links
+  (`scripts/check-runbooks.py`), and the dashboard matching its generator.
+
+Validation:
+
+- Unit tests (138): edge metrics (token, zero series, counters), and the
+  SMTP and login paths counting their outcomes.
+- promtool tests:
+  - 10% failing logins page fast and slow but do not yet open a ticket;
+  - suspended tenants and low traffic do not page;
+  - stale routes, pin mismatch and slow restore fire;
+  - the existing 22 alert tests pass with runbook links.
+- Live `e2e_slo` (game day, Prometheus and Alertmanager running), 17/17:
+  - the edge metrics answer on the compose network with the token, and are
+    unreachable from the tenant network;
+  - healthy traffic is counted with a zero error ratio;
+  - a stopped cell gives `[UNAVAILABLE]` logins, and `StarMailSLOFastBurn`
+    pages for `mail-login` after 202 s, then for `mail-inbound`;
+  - the page reaches the control plane as a critical platform alert and
+    resolves after recovery;
+  - the budget shows what was spent.
+- Regressions: mail-client E2E 28/28, full integration suite 19/19.
+
+Remaining: per-tenant encryption at rest (R6), upgrade canaries, HA and
+cell placement with a shared rate-limit store, DNS restricted to configured
+resolvers, shipping the audit log on commit, external penetration test and
+licence review.

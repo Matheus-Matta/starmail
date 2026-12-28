@@ -57,6 +57,23 @@ ts("Job duration p95 by kind", [target('histogram_quantile(0.95, sum by (le, kin
 ts("Jobs waiting or running", [target('sum by (kind, status) (starmail_jobs)', "{{kind}} ({{status}})")],
    16, y, w=8, stack=True)
 y += 8
+row("Service level objectives (30 days, SLO.md)", y); y += 1
+budget = [{"color": "red", "value": None}, {"color": "orange", "value": 0.25}, {"color": "green", "value": 0.5}]
+for i, (slo, title) in enumerate([("api-availability", "API availability"), ("api-latency", "API latency"),
+                                  ("mail-login", "Mail client logins"), ("mail-inbound", "Inbound mail"),
+                                  ("provisioning", "Provisioning")]):
+    stat(f"{title}: budget left", f'slo:error_budget_remaining:ratio{{slo="{slo}"}}', [0, 5, 10, 15, 20][i], y,
+         w=5 if i < 4 else 4, unit="percentunit", thresholds=budget,
+         desc=f"Share of the 30-day error budget of {slo} still unspent (below 0: objective missed).")
+y += 4
+ts("Error ratio by SLO (1 h)", [target('slo:sli_error:ratio_rate1h', "{{slo}}")], 0, y, unit="percentunit",
+   desc="Bad events over all events, per SLO. The objective allows 1 - slo:objective:ratio.")
+ts("Mail edge outcomes", [
+    target('sum by (outcome) (rate(starmail_edge_recipients_total[$__rate_interval]))', "rcpt {{outcome}}", "A"),
+    target('sum by (result) (rate(starmail_edge_client_logins_total[$__rate_interval]))', "login {{result}}", "B"),
+    target('sum by (outcome) (rate(starmail_edge_messages_total[$__rate_interval]))', "message {{outcome}}", "C")],
+   12, y, unit="ops", stack=True)
+y += 8
 row("Tenants", y); y += 1
 panels.append({"type": "table", "title": "Tenant capacity, backups and alerts", "id": nid(), "datasource": DS,
     "gridPos": {"h": 9, "w": 24, "x": 0, "y": y},

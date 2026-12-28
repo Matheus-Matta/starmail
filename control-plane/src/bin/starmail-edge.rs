@@ -39,6 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (config.clients.pop3s, Protocol::Pop3),
     ] {
         let Some(bind) = bind else { continue };
+        edge::metrics::METRICS.serve_protocol(protocol.name());
         let listener = TcpListener::bind(bind).await?;
         info!(%bind, ?protocol, "mail edge: client listener");
         tasks.spawn(client::serve(
@@ -50,6 +51,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     tasks.spawn(edge::serve(listener, config.clone(), routes.clone()));
+    if let Some((bind, token)) = config.metrics.clone() {
+        tasks.spawn(edge::metrics::serve(bind, token));
+    }
     tokio::spawn(edge::refresh_routes(config.clone(), routes.clone()));
     tokio::select! {
         Some(result) = tasks.join_next() => result??,

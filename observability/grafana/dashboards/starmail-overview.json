@@ -604,7 +604,7 @@
     },
     {
       "type": "row",
-      "title": "Tenants",
+      "title": "Service level objectives (30 days, SLO.md)",
       "id": 11,
       "collapsed": false,
       "gridPos": {
@@ -616,9 +616,485 @@
       "panels": []
     },
     {
+      "type": "stat",
+      "title": "API availability: budget left",
+      "id": 12,
+      "description": "Share of the 30-day error budget of api-availability still unspent (below 0: objective missed).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 0,
+        "y": 22
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "slo:error_budget_remaining:ratio{slo=\"api-availability\"}",
+          "refId": "A",
+          "legendFormat": "",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.25
+              },
+              {
+                "color": "green",
+                "value": 0.5
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "API latency: budget left",
+      "id": 13,
+      "description": "Share of the 30-day error budget of api-latency still unspent (below 0: objective missed).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 5,
+        "y": 22
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "slo:error_budget_remaining:ratio{slo=\"api-latency\"}",
+          "refId": "A",
+          "legendFormat": "",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.25
+              },
+              {
+                "color": "green",
+                "value": 0.5
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Mail client logins: budget left",
+      "id": 14,
+      "description": "Share of the 30-day error budget of mail-login still unspent (below 0: objective missed).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 10,
+        "y": 22
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "slo:error_budget_remaining:ratio{slo=\"mail-login\"}",
+          "refId": "A",
+          "legendFormat": "",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.25
+              },
+              {
+                "color": "green",
+                "value": 0.5
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Inbound mail: budget left",
+      "id": 15,
+      "description": "Share of the 30-day error budget of mail-inbound still unspent (below 0: objective missed).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 15,
+        "y": 22
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "slo:error_budget_remaining:ratio{slo=\"mail-inbound\"}",
+          "refId": "A",
+          "legendFormat": "",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.25
+              },
+              {
+                "color": "green",
+                "value": 0.5
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Provisioning: budget left",
+      "id": 16,
+      "description": "Share of the 30-day error budget of provisioning still unspent (below 0: objective missed).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 20,
+        "y": 22
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "slo:error_budget_remaining:ratio{slo=\"provisioning\"}",
+          "refId": "A",
+          "legendFormat": "",
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.25
+              },
+              {
+                "color": "green",
+                "value": 0.5
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Error ratio by SLO (1 h)",
+      "id": 17,
+      "description": "Bad events over all events, per SLO. The objective allows 1 - slo:objective:ratio.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 26
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "slo:sli_error:ratio_rate1h",
+          "refId": "A",
+          "legendFormat": "{{slo}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Mail edge outcomes",
+      "id": 18,
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 26
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (outcome) (rate(starmail_edge_recipients_total[$__rate_interval]))",
+          "refId": "A",
+          "legendFormat": "rcpt {{outcome}}",
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (result) (rate(starmail_edge_client_logins_total[$__rate_interval]))",
+          "refId": "B",
+          "legendFormat": "login {{result}}",
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (outcome) (rate(starmail_edge_messages_total[$__rate_interval]))",
+          "refId": "C",
+          "legendFormat": "message {{outcome}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "row",
+      "title": "Tenants",
+      "id": 19,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 34
+      },
+      "panels": []
+    },
+    {
       "type": "table",
       "title": "Tenant capacity, backups and alerts",
-      "id": 12,
+      "id": 20,
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -627,7 +1103,7 @@
         "h": 9,
         "w": 24,
         "x": 0,
-        "y": 22
+        "y": 35
       },
       "targets": [
         {
@@ -864,7 +1340,7 @@
     {
       "type": "timeseries",
       "title": "Storage used",
-      "id": 13,
+      "id": 21,
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -874,7 +1350,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 31
+        "y": 44
       },
       "targets": [
         {
@@ -918,7 +1394,7 @@
     {
       "type": "timeseries",
       "title": "Mailboxes",
-      "id": 14,
+      "id": 22,
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -928,7 +1404,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 31
+        "y": 44
       },
       "targets": [
         {
@@ -972,20 +1448,20 @@
     {
       "type": "row",
       "title": "Cells (Stalwart metrics through the worker)",
-      "id": 15,
+      "id": 23,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 39
+        "y": 52
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "Cell scrape up",
-      "id": 16,
+      "id": 24,
       "description": "1 when the worker could fetch the cell's metrics.",
       "datasource": {
         "type": "prometheus",
@@ -995,7 +1471,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 40
+        "y": 53
       },
       "targets": [
         {
@@ -1039,7 +1515,7 @@
     {
       "type": "timeseries",
       "title": "Cell memory",
-      "id": 17,
+      "id": 25,
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -1049,7 +1525,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 40
+        "y": 53
       },
       "targets": [
         {
@@ -1093,7 +1569,7 @@
     {
       "type": "timeseries",
       "title": "Sign-ins",
-      "id": 18,
+      "id": 26,
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -1103,7 +1579,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 40
+        "y": 53
       },
       "targets": [
         {
@@ -1157,7 +1633,7 @@
     {
       "type": "timeseries",
       "title": "Open connections by protocol",
-      "id": 19,
+      "id": 27,
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -1167,7 +1643,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 48
+        "y": 61
       },
       "targets": [
         {
@@ -1231,7 +1707,7 @@
     {
       "type": "timeseries",
       "title": "Cell HTTP requests",
-      "id": 20,
+      "id": 28,
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -1241,7 +1717,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 48
+        "y": 61
       },
       "targets": [
         {

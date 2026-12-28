@@ -265,6 +265,11 @@ services:
       STARMAIL_EDGE_IMAPS_BIND: ${STARMAIL_EDGE_IMAPS_BIND:-}
       STARMAIL_EDGE_SUBMISSIONS_BIND: ${STARMAIL_EDGE_SUBMISSIONS_BIND:-}
       STARMAIL_EDGE_POP3S_BIND: ${STARMAIL_EDGE_POP3S_BIND:-}
+      # The edge's metrics (the mail SLIs, SLO.md) for Prometheus on the
+      # compose network. Bound by name to the compose-network address: the
+      # edge joins every tenant network and cells must not reach it.
+      STARMAIL_EDGE_METRICS_BIND: mail-edge:9188
+      STARMAIL_METRICS_TOKEN: ${STARMAIL_METRICS_TOKEN:-dev-metrics-token-change-me-00000000000000000}
       RUST_LOG: starmail_control_plane=info
       RUST_LOG_FORMAT: json
     ports:

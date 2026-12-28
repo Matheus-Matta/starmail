@@ -68,6 +68,8 @@ pub struct EdgeConfig {
     pub cell_ports: CellPorts,
     /// TLS towards the cells' client ports. `None` only in tests (plain).
     pub cell_tls: Option<client::CellTls>,
+    /// Where the edge serves its metrics, and their bearer token.
+    pub metrics: Option<(SocketAddr, String)>,
 }
 
 /// The client listeners the edge offers; each is optional.
@@ -164,7 +166,22 @@ impl EdgeConfig {
                 .filter(|value| range.contains(value))
                 .ok_or(EdgeConfigError::Invalid(name))
         };
+        let metrics = match var("STARMAIL_EDGE_METRICS_BIND") {
+            None => None,
+            Some(raw) => {
+                let bind = crate::config::resolve_bind(&raw)
+                    .ok_or(EdgeConfigError::Invalid("STARMAIL_EDGE_METRICS_BIND"))?;
+                let token = var("STARMAIL_EDGE_METRICS_TOKEN")
+                    .or_else(|| var("STARMAIL_METRICS_TOKEN"))
+                    .ok_or(EdgeConfigError::Missing("STARMAIL_METRICS_TOKEN"))?;
+                if !crate::config::valid_token(&token) {
+                    return Err(EdgeConfigError::Invalid("STARMAIL_METRICS_TOKEN"));
+                }
+                Some((bind, token))
+            }
+        };
         Ok(Self {
+            metrics,
             bind,
             hostname,
             routes_url,
@@ -206,6 +223,9 @@ fn load_tls(cert: &str, key: &str) -> Result<Arc<rustls::ServerConfig>, EdgeConf
 }
 
 pub mod client;
+pub mod metrics;
+
+use metrics::METRICS;
 
 // ---------------------------------------------------------------- routes
 
@@ -300,13 +320,18 @@ pub async fn refresh_routes(config: Arc<EdgeConfig>, routes: Arc<Routes>) {
         .await;
         match result {
             Ok(table) => {
+                METRICS.route_refreshes.inc(&["ok"]);
+                METRICS.routes_loaded(table.len());
                 if last_count != Some(table.len()) {
                     info!(domains = table.len(), "mail edge: routes loaded");
                     last_count = Some(table.len());
                 }
                 routes.replace(table);
             }
-            Err(error) => warn!(%error, "mail edge: route refresh failed; keeping the last routes"),
+            Err(error) => {
+                METRICS.route_refreshes.inc(&["error"]);
+                warn!(%error, "mail edge: route refresh failed; keeping the last routes");
+            }
         }
         tokio::time::sleep(config.refresh).await;
     }
@@ -596,18 +621,21 @@ impl<'a> Session<'a> {
             return Ok(Next::Continue);
         }
         let Some(table) = self.routes.snapshot() else {
+            METRICS.recipients.inc(&["no_routes"]);
             self.reply("451 4.3.0 Temporarily unable to accept mail, try again later")
                 .await?;
             return Ok(Next::Continue);
         };
         let target = match table.get(&domain) {
             None => {
+                METRICS.recipients.inc(&["unknown_domain"]);
                 info!(peer = %self.peer.ip(), %domain, "mail edge: recipient domain not served");
                 return self
                     .error("550 5.1.2 Recipient domain is not served here")
                     .await;
             }
             Some(Route::Defer) => {
+                METRICS.recipients.inc(&["deferred"]);
                 self.reply("451 4.3.2 Recipient temporarily unavailable, try again later")
                     .await?;
                 return Ok(Next::Continue);
@@ -628,6 +656,7 @@ impl<'a> Session<'a> {
                 let upstream = match connect(&target, self.peer, &helo).await {
                     Ok(upstream) => upstream,
                     Err(error) => {
+                        METRICS.recipients.inc(&["cell_unavailable"]);
                         warn!(%target, %error, "mail edge: cell unreachable");
                         self.reply("451 4.4.1 Recipient server unavailable, try again later")
                             .await?;
@@ -638,9 +667,13 @@ impl<'a> Session<'a> {
                 let mail = self.mail.clone().unwrap_or_default();
                 let reply = match self.forward(&mail, UPSTREAM_REPLY_TIMEOUT).await {
                     Ok(reply) => reply,
-                    Err(error) => return self.upstream_failed(error).await,
+                    Err(error) => {
+                        METRICS.recipients.inc(&["cell_unavailable"]);
+                        return self.upstream_failed(error).await;
+                    }
                 };
                 if !reply.starts_with('2') {
+                    METRICS.recipients.inc(&["refused"]);
                     // The cell refused the sender: its answer stands for
                     // this recipient, and the next one tries again.
                     self.drop_upstream().await;
@@ -652,10 +685,18 @@ impl<'a> Session<'a> {
         self.recipients += 1;
         let reply = match self.forward(line, UPSTREAM_REPLY_TIMEOUT).await {
             Ok(reply) => reply,
-            Err(error) => return self.upstream_failed(error).await,
+            Err(error) => {
+                METRICS.recipients.inc(&["cell_unavailable"]);
+                return self.upstream_failed(error).await;
+            }
         };
         if reply.starts_with('2') {
             self.accepted += 1;
+            METRICS.recipients.inc(&["accepted"]);
+        } else {
+            // A 4xx is the cell's own temporary refusal (greylisting,
+            // rate limits): the sender retries, not a platform failure.
+            METRICS.recipients.inc(&["refused"]);
         }
         self.reply(&reply).await?;
         Ok(Next::Continue)
@@ -670,7 +711,10 @@ impl<'a> Session<'a> {
         }
         let reply = match self.forward("DATA", UPSTREAM_REPLY_TIMEOUT).await {
             Ok(reply) => reply,
-            Err(error) => return self.upstream_failed(error).await,
+            Err(error) => {
+                METRICS.messages.inc(&["failed"]);
+                return self.upstream_failed(error).await;
+            }
         };
         self.reply(&reply).await?;
         if !reply.starts_with("354") {
@@ -718,18 +762,24 @@ impl<'a> Session<'a> {
                 break;
             }
         }
-        let reply = if too_big {
-            "552 5.3.4 Message too big".to_owned()
+        let (reply, outcome) = if too_big {
+            ("552 5.3.4 Message too big".to_owned(), "refused")
         } else if self.upstream.is_none() {
-            "451 4.4.2 Connection to the recipient server lost, try again later".to_owned()
+            (
+                "451 4.4.2 Connection to the recipient server lost, try again later".to_owned(),
+                "failed",
+            )
         } else {
             match self.read_upstream_reply(UPSTREAM_DATA_TIMEOUT).await {
-                Ok(reply) => reply,
-                Err(_) => {
-                    "451 4.4.2 No answer from the recipient server, try again later".to_owned()
-                }
+                Ok(reply) if reply.starts_with('2') => (reply, "delivered"),
+                Ok(reply) => (reply, "refused"),
+                Err(_) => (
+                    "451 4.4.2 No answer from the recipient server, try again later".to_owned(),
+                    "failed",
+                ),
             }
         };
+        METRICS.messages.inc(&[outcome]);
         info!(
             peer = %self.peer.ip(),
             upstream = self.upstream.as_ref().map(|upstream| upstream.target.as_str()).unwrap_or("-"),
@@ -1150,6 +1200,20 @@ mod tests {
 
     #[tokio::test]
     async fn routes_a_transaction_to_its_cell() {
+        // The counters are shared by the tests running alongside: compare
+        // what this test adds, at least.
+        let recipients = |outcome: &str| METRICS.recipients.get(&[outcome]);
+        let before: Vec<u64> = [
+            "accepted",
+            "refused",
+            "unknown_domain",
+            "deferred",
+            "cell_unavailable",
+        ]
+        .iter()
+        .map(|outcome| recipients(outcome))
+        .collect();
+        let delivered = METRICS.messages.get(&["delivered"]);
         let cell = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cell_port = cell.local_addr().unwrap().port();
         let cell_address = cell.local_addr().unwrap().to_string();
@@ -1166,6 +1230,7 @@ mod tests {
         table.insert("held.example".to_owned(), Route::Defer);
         routes.replace(table);
         let config = Arc::new(EdgeConfig {
+            metrics: None,
             bind: "127.0.0.1:0".parse().unwrap(),
             hostname: "mx.starmail.test".into(),
             routes_url: "http://unused".into(),
@@ -1266,12 +1331,26 @@ mod tests {
                 .any(|line| line.contains("b.example") || line.contains("unknown")),
             "{log:?}"
         );
+        for (outcome, before) in [
+            "accepted",
+            "refused",
+            "unknown_domain",
+            "deferred",
+            "cell_unavailable",
+        ]
+        .iter()
+        .zip(before)
+        {
+            assert!(recipients(outcome) > before, "{outcome} was not counted");
+        }
+        assert!(METRICS.messages.get(&["delivered"]) > delivered);
     }
 
     #[tokio::test]
     async fn refuses_without_routes_and_rejects_injection() {
         let routes = Arc::new(Routes::default());
         let config = Arc::new(EdgeConfig {
+            metrics: None,
             bind: "127.0.0.1:0".parse().unwrap(),
             hostname: "mx.starmail.test".into(),
             routes_url: "http://unused".into(),

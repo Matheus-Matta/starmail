@@ -1,0 +1,334 @@
+# StarMail service level objectives (SLO.md): one error-ratio SLI per
+# objective, recorded over the burn-rate windows, and multi-window burn-rate
+# alerts (Google SRE workbook, chapter 5) on a 30-day error budget.
+#
+#   slo:objective:ratio{slo}             the objective, e.g. 0.999
+#   slo:sli_error:ratio_rate<window>{slo} bad events / all events
+#   slo:sli_events:rate1h{slo}           events per second over the hour
+#   slo:error_budget_remaining:ratio{slo} 1 - (30-day error ratio / budget)
+#
+# Unit-tested with promtool: tests/starmail-slo.test.yml
+
+groups:
+  - name: starmail-slo-objectives
+    rules:
+      - record: slo:objective:ratio
+        expr: vector(0.999)
+        labels: {slo: api-availability}
+      - record: slo:objective:ratio
+        expr: vector(0.99)
+        labels: {slo: api-latency}
+      - record: slo:objective:ratio
+        expr: vector(0.999)
+        labels: {slo: mail-login}
+      - record: slo:objective:ratio
+        expr: vector(0.999)
+        labels: {slo: mail-inbound}
+      - record: slo:objective:ratio
+        expr: vector(0.99)
+        labels: {slo: provisioning}
+
+  - name: starmail-slo-sli-5m
+    rules:
+      - record: slo:sli_error:ratio_rate5m
+        expr: |
+          (sum(rate(starmail_http_requests_total{status=~"5.."}[5m])))
+            /
+          (sum(rate(starmail_http_requests_total[5m])))
+        labels: {slo: api-availability}
+      - record: slo:sli_error:ratio_rate5m
+        expr: |
+          (sum(rate(starmail_http_request_duration_seconds_count{route!="/metrics"}[5m])) - sum(rate(starmail_http_request_duration_seconds_bucket{route!="/metrics", le="1"}[5m])))
+            /
+          (sum(rate(starmail_http_request_duration_seconds_count{route!="/metrics"}[5m])))
+        labels: {slo: api-latency}
+      - record: slo:sli_error:ratio_rate5m
+        expr: |
+          (sum(rate(starmail_edge_client_logins_total{result=~"unavailable|unpinned|pin_mismatch"}[5m])))
+            /
+          (sum(rate(starmail_edge_client_logins_total{result=~"accepted|refused|unavailable|unpinned|pin_mismatch"}[5m])))
+        labels: {slo: mail-login}
+      - record: slo:sli_error:ratio_rate5m
+        expr: |
+          ((sum(rate(starmail_edge_recipients_total{outcome=~"no_routes|cell_unavailable"}[5m])) + sum(rate(starmail_edge_messages_total{outcome="failed"}[5m]))))
+            /
+          ((sum(rate(starmail_edge_recipients_total{outcome=~"accepted|refused|no_routes|cell_unavailable"}[5m])) + sum(rate(starmail_edge_messages_total[5m]))))
+        labels: {slo: mail-inbound}
+      - record: slo:sli_error:ratio_rate5m
+        expr: |
+          (sum(rate(starmail_worker_jobs_total{kind="provision_tenant", outcome="error"}[5m])))
+            /
+          (sum(rate(starmail_worker_jobs_total{kind="provision_tenant", outcome=~"succeeded|error"}[5m])))
+        labels: {slo: provisioning}
+
+  - name: starmail-slo-sli-30m
+    rules:
+      - record: slo:sli_error:ratio_rate30m
+        expr: |
+          (sum(rate(starmail_http_requests_total{status=~"5.."}[30m])))
+            /
+          (sum(rate(starmail_http_requests_total[30m])))
+        labels: {slo: api-availability}
+      - record: slo:sli_error:ratio_rate30m
+        expr: |
+          (sum(rate(starmail_http_request_duration_seconds_count{route!="/metrics"}[30m])) - sum(rate(starmail_http_request_duration_seconds_bucket{route!="/metrics", le="1"}[30m])))
+            /
+          (sum(rate(starmail_http_request_duration_seconds_count{route!="/metrics"}[30m])))
+        labels: {slo: api-latency}
+      - record: slo:sli_error:ratio_rate30m
+        expr: |
+          (sum(rate(starmail_edge_client_logins_total{result=~"unavailable|unpinned|pin_mismatch"}[30m])))
+            /
+          (sum(rate(starmail_edge_client_logins_total{result=~"accepted|refused|unavailable|unpinned|pin_mismatch"}[30m])))
+        labels: {slo: mail-login}
+      - record: slo:sli_error:ratio_rate30m
+        expr: |
+          ((sum(rate(starmail_edge_recipients_total{outcome=~"no_routes|cell_unavailable"}[30m])) + sum(rate(starmail_edge_messages_total{outcome="failed"}[30m]))))
+            /
+          ((sum(rate(starmail_edge_recipients_total{outcome=~"accepted|refused|no_routes|cell_unavailable"}[30m])) + sum(rate(starmail_edge_messages_total[30m]))))
+        labels: {slo: mail-inbound}
+      - record: slo:sli_error:ratio_rate30m
+        expr: |
+          (sum(rate(starmail_worker_jobs_total{kind="provision_tenant", outcome="error"}[30m])))
+            /
+          (sum(rate(starmail_worker_jobs_total{kind="provision_tenant", outcome=~"succeeded|error"}[30m])))
+        labels: {slo: provisioning}
+
+  - name: starmail-slo-sli-1h
+    rules:
+      - record: slo:sli_error:ratio_rate1h
+        expr: |
+          (sum(rate(starmail_http_requests_total{status=~"5.."}[1h])))
+            /
+          (sum(rate(starmail_http_requests_total[1h])))
+        labels: {slo: api-availability}
+      - record: slo:sli_events:rate1h
+        expr: sum(rate(starmail_http_requests_total[1h]))
+        labels: {slo: api-availability}
+      - record: slo:sli_error:ratio_rate1h
+        expr: |
+          (sum(rate(starmail_http_request_duration_seconds_count{route!="/metrics"}[1h])) - sum(rate(starmail_http_request_duration_seconds_bucket{route!="/metrics", le="1"}[1h])))
+            /
+          (sum(rate(starmail_http_request_duration_seconds_count{route!="/metrics"}[1h])))
+        labels: {slo: api-latency}
+      - record: slo:sli_events:rate1h
+        expr: sum(rate(starmail_http_request_duration_seconds_count{route!="/metrics"}[1h]))
+        labels: {slo: api-latency}
+      - record: slo:sli_error:ratio_rate1h
+        expr: |
+          (sum(rate(starmail_edge_client_logins_total{result=~"unavailable|unpinned|pin_mismatch"}[1h])))
+            /
+          (sum(rate(starmail_edge_client_logins_total{result=~"accepted|refused|unavailable|unpinned|pin_mismatch"}[1h])))
+        labels: {slo: mail-login}
+      - record: slo:sli_events:rate1h
+        expr: sum(rate(starmail_edge_client_logins_total{result=~"accepted|refused|unavailable|unpinned|pin_mismatch"}[1h]))
+        labels: {slo: mail-login}
+      - record: slo:sli_error:ratio_rate1h
+        expr: |
+          ((sum(rate(starmail_edge_recipients_total{outcome=~"no_routes|cell_unavailable"}[1h])) + sum(rate(starmail_edge_messages_total{outcome="failed"}[1h]))))
+            /
+          ((sum(rate(starmail_edge_recipients_total{outcome=~"accepted|refused|no_routes|cell_unavailable"}[1h])) + sum(rate(starmail_edge_messages_total[1h]))))
+        labels: {slo: mail-inbound}
+      - record: slo:sli_events:rate1h
+        expr: (sum(rate(starmail_edge_recipients_total{outcome=~"accepted|refused|no_routes|cell_unavailable"}[1h])) + sum(rate(starmail_edge_messages_total[1h])))
+        labels: {slo: mail-inbound}
+      - record: slo:sli_error:ratio_rate1h
+        expr: |
+          (sum(rate(starmail_worker_jobs_total{kind="provision_tenant", outcome="error"}[1h])))
+            /
+          (sum(rate(starmail_worker_jobs_total{kind="provision_tenant", outcome=~"succeeded|error"}[1h])))
+        labels: {slo: provisioning}
+      - record: slo:sli_events:rate1h
+        expr: sum(rate(starmail_worker_jobs_total{kind="provision_tenant", outcome=~"succeeded|error"}[1h]))
+        labels: {slo: provisioning}
+
+  - name: starmail-slo-sli-6h
+    rules:
+      - record: slo:sli_error:ratio_rate6h
+        expr: |
+          (sum(rate(starmail_http_requests_total{status=~"5.."}[6h])))
+            /
+          (sum(rate(starmail_http_requests_total[6h])))
+        labels: {slo: api-availability}
+      - record: slo:sli_error:ratio_rate6h
+        expr: |
+          (sum(rate(starmail_http_request_duration_seconds_count{route!="/metrics"}[6h])) - sum(rate(starmail_http_request_duration_seconds_bucket{route!="/metrics", le="1"}[6h])))
+            /
+          (sum(rate(starmail_http_request_duration_seconds_count{route!="/metrics"}[6h])))
+        labels: {slo: api-latency}
+      - record: slo:sli_error:ratio_rate6h
+        expr: |
+          (sum(rate(starmail_edge_client_logins_total{result=~"unavailable|unpinned|pin_mismatch"}[6h])))
+            /
+          (sum(rate(starmail_edge_client_logins_total{result=~"accepted|refused|unavailable|unpinned|pin_mismatch"}[6h])))
+        labels: {slo: mail-login}
+      - record: slo:sli_error:ratio_rate6h
+        expr: |
+          ((sum(rate(starmail_edge_recipients_total{outcome=~"no_routes|cell_unavailable"}[6h])) + sum(rate(starmail_edge_messages_total{outcome="failed"}[6h]))))
+            /
+          ((sum(rate(starmail_edge_recipients_total{outcome=~"accepted|refused|no_routes|cell_unavailable"}[6h])) + sum(rate(starmail_edge_messages_total[6h]))))
+        labels: {slo: mail-inbound}
+      - record: slo:sli_error:ratio_rate6h
+        expr: |
+          (sum(rate(starmail_worker_jobs_total{kind="provision_tenant", outcome="error"}[6h])))
+            /
+          (sum(rate(starmail_worker_jobs_total{kind="provision_tenant", outcome=~"succeeded|error"}[6h])))
+        labels: {slo: provisioning}
+
+  - name: starmail-slo-sli-3d
+    rules:
+      - record: slo:sli_error:ratio_rate3d
+        expr: |
+          (sum(rate(starmail_http_requests_total{status=~"5.."}[3d])))
+            /
+          (sum(rate(starmail_http_requests_total[3d])))
+        labels: {slo: api-availability}
+      - record: slo:sli_error:ratio_rate3d
+        expr: |
+          (sum(rate(starmail_http_request_duration_seconds_count{route!="/metrics"}[3d])) - sum(rate(starmail_http_request_duration_seconds_bucket{route!="/metrics", le="1"}[3d])))
+            /
+          (sum(rate(starmail_http_request_duration_seconds_count{route!="/metrics"}[3d])))
+        labels: {slo: api-latency}
+      - record: slo:sli_error:ratio_rate3d
+        expr: |
+          (sum(rate(starmail_edge_client_logins_total{result=~"unavailable|unpinned|pin_mismatch"}[3d])))
+            /
+          (sum(rate(starmail_edge_client_logins_total{result=~"accepted|refused|unavailable|unpinned|pin_mismatch"}[3d])))
+        labels: {slo: mail-login}
+      - record: slo:sli_error:ratio_rate3d
+        expr: |
+          ((sum(rate(starmail_edge_recipients_total{outcome=~"no_routes|cell_unavailable"}[3d])) + sum(rate(starmail_edge_messages_total{outcome="failed"}[3d]))))
+            /
+          ((sum(rate(starmail_edge_recipients_total{outcome=~"accepted|refused|no_routes|cell_unavailable"}[3d])) + sum(rate(starmail_edge_messages_total[3d]))))
+        labels: {slo: mail-inbound}
+      - record: slo:sli_error:ratio_rate3d
+        expr: |
+          (sum(rate(starmail_worker_jobs_total{kind="provision_tenant", outcome="error"}[3d])))
+            /
+          (sum(rate(starmail_worker_jobs_total{kind="provision_tenant", outcome=~"succeeded|error"}[3d])))
+        labels: {slo: provisioning}
+
+  - name: starmail-slo-sli-30d
+    rules:
+      - record: slo:sli_error:ratio_rate30d
+        expr: |
+          (sum(rate(starmail_http_requests_total{status=~"5.."}[30d])))
+            /
+          (sum(rate(starmail_http_requests_total[30d])))
+        labels: {slo: api-availability}
+      - record: slo:sli_error:ratio_rate30d
+        expr: |
+          (sum(rate(starmail_http_request_duration_seconds_count{route!="/metrics"}[30d])) - sum(rate(starmail_http_request_duration_seconds_bucket{route!="/metrics", le="1"}[30d])))
+            /
+          (sum(rate(starmail_http_request_duration_seconds_count{route!="/metrics"}[30d])))
+        labels: {slo: api-latency}
+      - record: slo:sli_error:ratio_rate30d
+        expr: |
+          (sum(rate(starmail_edge_client_logins_total{result=~"unavailable|unpinned|pin_mismatch"}[30d])))
+            /
+          (sum(rate(starmail_edge_client_logins_total{result=~"accepted|refused|unavailable|unpinned|pin_mismatch"}[30d])))
+        labels: {slo: mail-login}
+      - record: slo:sli_error:ratio_rate30d
+        expr: |
+          ((sum(rate(starmail_edge_recipients_total{outcome=~"no_routes|cell_unavailable"}[30d])) + sum(rate(starmail_edge_messages_total{outcome="failed"}[30d]))))
+            /
+          ((sum(rate(starmail_edge_recipients_total{outcome=~"accepted|refused|no_routes|cell_unavailable"}[30d])) + sum(rate(starmail_edge_messages_total[30d]))))
+        labels: {slo: mail-inbound}
+      - record: slo:sli_error:ratio_rate30d
+        expr: |
+          (sum(rate(starmail_worker_jobs_total{kind="provision_tenant", outcome="error"}[30d])))
+            /
+          (sum(rate(starmail_worker_jobs_total{kind="provision_tenant", outcome=~"succeeded|error"}[30d])))
+        labels: {slo: provisioning}
+
+  - name: starmail-slo-budget
+    rules:
+      - record: slo:error_budget_remaining:ratio
+        expr: 1 - slo:sli_error:ratio_rate30d / on (slo) (1 - slo:objective:ratio)
+
+  - name: starmail-slo-alerts
+    rules:
+      # 2% of the 30-day budget in an hour: page.
+      - alert: StarMailSLOFastBurn
+        expr: |
+          slo:sli_error:ratio_rate1h > on (slo) (14.4 * (1 - slo:objective:ratio))
+          and on (slo) slo:sli_error:ratio_rate5m > on (slo) (14.4 * (1 - slo:objective:ratio))
+          and on (slo) slo:sli_events:rate1h * 3600 >= 10
+        for: 2m
+        labels: {severity: critical, audience: platform}
+        annotations:
+          summary: "SLO {{ $labels.slo }}: error budget burning 14 times too fast"
+          description: >-
+            {{ $value | humanizePercentage }} of {{ $labels.slo }} events failed in
+            the last hour; at this rate the 30-day error budget is gone in about
+            two days.
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#slo-burn-rate
+
+      # 5% of the budget in six hours: page.
+      - alert: StarMailSLOSlowBurn
+        expr: |
+          slo:sli_error:ratio_rate6h > on (slo) (6 * (1 - slo:objective:ratio))
+          and on (slo) slo:sli_error:ratio_rate30m > on (slo) (6 * (1 - slo:objective:ratio))
+          and on (slo) slo:sli_events:rate1h * 3600 >= 10
+        for: 15m
+        labels: {severity: critical, audience: platform}
+        annotations:
+          summary: "SLO {{ $labels.slo }}: error budget burning 6 times too fast"
+          description: >-
+            {{ $value | humanizePercentage }} of {{ $labels.slo }} events failed in
+            the last six hours; at this rate the 30-day error budget is gone in
+            five days.
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#slo-burn-rate
+
+      # 10% of the budget in three days: a ticket, not a page.
+      - alert: StarMailSLOBudgetBurn
+        expr: |
+          slo:sli_error:ratio_rate3d > on (slo) (1 - slo:objective:ratio)
+          and on (slo) slo:sli_error:ratio_rate6h > on (slo) (1 - slo:objective:ratio)
+        for: 1h
+        labels: {severity: warning, audience: platform}
+        annotations:
+          summary: "SLO {{ $labels.slo }}: error budget spent faster than it accrues"
+          description: >-
+            {{ $value | humanizePercentage }} of {{ $labels.slo }} events failed over
+            three days, more than the objective allows.
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#slo-burn-rate
+
+      # Recovery objective: a restore takes at most 15 minutes.
+      - alert: StarMailRestoreSlow
+        expr: |
+          sum(increase(starmail_worker_job_duration_seconds_count{kind="restore_tenant"}[1d]))
+            - sum(increase(starmail_worker_job_duration_seconds_bucket{kind="restore_tenant", le="900"}[1d]))
+            > 0.5
+        labels: {severity: warning, audience: platform}
+        annotations:
+          summary: A restore took longer than the 15-minute recovery objective
+          description: >-
+            At least one restore in the last day ran past 15 minutes. Check the
+            backup store's throughput and the cell's size against SLO.md.
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#restore-slow
+
+      # The edge cannot refresh its routes: new tenants, suspensions and
+      # moved cells are not followed.
+      - alert: StarMailEdgeRoutesStale
+        expr: starmail_edge_routes_age_seconds > 300 or starmail_edge_routes_loaded == 0
+        for: 5m
+        labels: {severity: critical, audience: platform}
+        annotations:
+          summary: The mail edge has not refreshed its routes for 5 minutes
+          description: >-
+            The edge keeps routing with its last table (or has none: all mail
+            is deferred). Check the API and STARMAIL_EDGE_TOKEN.
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#edge-routes-stale
+
+      # Something other than the cell answers for it.
+      - alert: StarMailEdgePinMismatch
+        expr: sum(increase(starmail_edge_client_logins_total{result="pin_mismatch"}[10m])) > 0
+        labels: {severity: critical, audience: platform}
+        annotations:
+          summary: A cell presented a certificate other than its pin
+          description: >-
+            Logins were withheld because the server answering for a cell did not
+            hold the cell's certificate: possible impersonation on a tenant
+            network.
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#pin-mismatch

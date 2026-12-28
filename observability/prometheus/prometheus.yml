@@ -1,9 +1,11 @@
 # StarMail Prometheus configuration (development stack, profile
 # "observability" of compose.control-plane.yml).
 #
-# Three jobs, all behind STARMAIL_METRICS_TOKEN:
+# Four jobs, all behind STARMAIL_METRICS_TOKEN:
 #   starmail-control-plane  the API: requests, queues, tenants, alerts
 #   starmail-worker         job executions of the worker
+#   starmail-edge           the mail edge: inbound mail and client logins
+#                           as senders and users see them (the mail SLIs)
 #   starmail-cells          each tenant cell's own Stalwart metrics, found
 #                           through the worker's HTTP service discovery and
 #                           fetched through the worker (cells are never
@@ -38,6 +40,12 @@ scrape_configs:
       credentials: dev-metrics-token-change-me-00000000000000000
     static_configs:
       - targets: ["control-plane-worker:9187"]
+
+  - job_name: starmail-edge
+    authorization:
+      credentials: dev-metrics-token-change-me-00000000000000000
+    static_configs:
+      - targets: ["mail-edge:9188"]
 
   - job_name: starmail-cells
     scrape_interval: 60s

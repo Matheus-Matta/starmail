@@ -1,0 +1,418 @@
+# StarMail incident response
+
+How the platform team handles incidents: who does what, how to tell
+tenants, and what to do for each alert and each kind of incident. Every
+alert's `runbook_url` points at its section below
+(`scripts/check-runbooks.py` keeps the two in step). Objectives and error
+budgets: `SLO.md`. Threats and residual risks: `THREAT_MODEL.md`.
+
+Commands below use `$API` for the control-plane API and `$ADMIN` for a
+platform administrator token. Mutations need `Idempotency-Key`, and most
+need `If-Match` with the resource version, as in normal use.
+
+## Severity
+
+| Level | Meaning | Examples | Response |
+|---|---|---|---|
+| SEV1 | Many tenants lose mail or sign-in, data is at risk, or isolation may be broken. | edge down, database down, `StarMailSLOFastBurn` on `mail-*`, `StarMailEdgePinMismatch`, suspected cross-tenant access, leaked master key | Page now. Incident commander within 15 minutes. Tenant notice within 30 minutes. Postmortem required. |
+| SEV2 | One tenant is down, or the platform is degraded with workarounds. | one cell not ready, `StarMailSLOSlowBurn`, job queue stalled, backups failing | Page during business hours or for critical alerts. Notify the affected tenants. Postmortem if the budget was spent. |
+| SEV3 | No tenant impact yet. | `StarMailSLOBudgetBurn`, usage not collected, webhook backlog | Ticket, next business day. |
+
+Critical alerts page (`platform-oncall` in Alertmanager), warnings go to
+`platform-team`. The severity of an incident is the worst impact seen, not
+the alert's label. Raise it as soon as it is warranted.
+
+## Roles
+
+- **Incident commander (IC):** owns the incident, sets the severity,
+  decides, and keeps the timeline. Hands over explicitly.
+- **Operator:** runs the diagnosis and the fixes, says what will run before
+  running it, and records every command in the incident channel.
+- **Communications:** tenant notices (console banner, status page) and
+  updates at a fixed rhythm: every 30 minutes for SEV1, every hour for SEV2.
+
+One person can hold several roles in a small team. In SEV1, the IC does not
+operate.
+
+## Flow
+
+1. **Detect:** an alert, a tenant report, or a failed drill. Open an
+   incident channel, named with the date and a short title.
+2. **Triage:** set the severity and list the tenants affected
+   (`GET $API/v1/alerts?status=firing`, the Grafana overview, the SLO row).
+3. **Mitigate first:** restore service before finding the root cause
+   (restart, roll back, suspend a tenant, restore a backup). Preserve
+   evidence before destroying anything (see "Evidence").
+4. **Communicate:** first tenant notice within 30 minutes for SEV1, then on
+   the rhythm above, and a final notice at resolution.
+5. **Resolve:** the alerts clear and the SLIs are back. Watch for one more
+   hour.
+6. **Learn:** a postmortem within five business days (template below).
+   Action items get owners and dates.
+
+## Evidence
+
+Before restarting, deleting or restoring anything implicated in a security
+incident:
+
+- **Audit trail:** `GET $API/v1/audit-events` and each tenant's signed
+  `audit-export`. The write-once archive (control-plane README, "Audit
+  archive") is the copy a database superuser cannot change. Run
+  `starmail-control-plane verify-audit-archive` on the original object
+  versions.
+- **Containers:** `docker inspect` and `docker logs` of the cell, the
+  worker, the edge, the Docker proxy and netguard. For a cell, take a
+  backup before any restore (`safetyBackup: true` on restore does this).
+- **Network:** `nft list table inet starmail_netguard` on the cell host.
+- **Database:** a snapshot of the control-plane database before manual
+  changes.
+
+Keep evidence out of tenant-visible places. Never paste secrets, tokens or
+mail content into the incident channel.
+
+## Tenant communication
+
+Tenant-facing alerts already reach the tenant (console, audit log
+`alert.*`, webhooks). For platform incidents, the communications role adds:
+
+> **[Investigating | Identified | Monitoring | Resolved]: <short title>**
+> Since <time UTC>, <what tenants notice: e.g. mail clients cannot sign in;
+> inbound mail is delayed, not lost: senders retry>. <What we are doing>.
+> Next update by <time UTC>.
+
+Inbound mail that the edge defers (`451`/`454`) is retried by the senders
+for days. Say "delayed", not "lost", unless a message was accepted and then
+lost.
+
+## Postmortem template
+
+```markdown
+# <date> <title> (SEV<n>)
+- Duration: <start> to <end> UTC; detected by <alert/report> at <time>
+- Impact: <tenants, users, SLO budget spent per slo>
+- Timeline: <UTC times, decisions, commands>
+- Root cause: <technical and contributing causes>
+- What went well / what did not
+- Action items: <item, owner, due date> (each linked to a ticket)
+```
+
+Blameless: describe systems and decisions, not people.
+
+## Game days
+
+Each quarter, in a staging environment that mirrors production:
+
+- **Restore drill:** restore a production-sized tenant from an off-site
+  backup and time it against the 15-minute RTO in `SLO.md`. Then restore
+  the control-plane database to a scratch instance and start the API
+  against it.
+- **Key drill:** rotate the master key and the derivation root
+  (control-plane README, "Rotating the master key" and "Rotating the
+  derivation root").
+- **Edge drill:** stop a cell and check that `mail-login` and
+  `mail-inbound` page within minutes, that clients get temporary failures,
+  and that queued senders deliver after recovery.
+- **Archive drill:** download the audit archive and verify it.
+
+The live E2E suites (`e2e_backup`, `e2e_rotation`, `e2e_root`, `e2e_pin`,
+`e2e_archive`, `e2e_netguard`, `e2e_proxy`) are the scripted versions.
+
+---
+
+## Scenarios
+
+### Cross-tenant access suspected
+
+SEV1. Something suggests one tenant reached another's data, or a cell
+reached the platform.
+
+1. Contain: suspend the tenant suspected of attacking
+   (`POST $API/v1/tenants/{id}/suspend`). Its cell stops and its routes
+   defer. If a cell escaped, stop the cell host's Docker proxy (the worker
+   then cannot create anything) and isolate the host.
+2. Preserve evidence (above), in particular `docker inspect` of the cell
+   (capabilities, mounts, networks) and the netguard table.
+3. Check the boundaries in `THREAT_MODEL.md`: the Docker proxy's refusals in
+   its log, netguard counters, the cell's networks (exactly one tenant
+   network from the pool), and the edge's pin warnings.
+4. Rotate what the attacker could have read: the affected cells' credentials
+   (`rotate-credentials`), the derivation root if any platform secret was
+   exposed, and the master key if the worker or the database was reached.
+5. Notify the affected tenants as a security incident (legal timelines
+   apply).
+
+### Master key or derivation root compromised
+
+SEV1. The master key or the database plus key material may have leaked.
+
+1. Rotate the master key, then the derivation root (control-plane README).
+   The worker re-seals every stored secret within minutes.
+   `GET $API/v1/platform/keys` shows progress.
+2. Tenants rotate their webhook secrets and replace their SCIM tokens. Tell
+   them, then retire the old root when the dependents are gone
+   (`POST $API/v1/platform/keys/root/retire`).
+3. Rotate every cell's credentials (`rotate-credentials` per tenant), since
+   cell administrator passwords were sealed under the old key.
+4. Backups taken before the rotation stay restorable (their data keys are
+   re-sealed). Their encryption does not change.
+
+### Database loss or corruption
+
+SEV1. The control-plane database is gone or wrong. Cells keep serving mail
+(they do not need the database), but the edge keeps its last routes only
+while it runs.
+
+1. Do not restart the mail edge: it routes from memory and refreshes from
+   the API.
+2. Restore the database from its own backups (point in time, if
+   available) to a new instance, and check `sqlx` migrations at API start.
+3. Point the API and the worker at it, with the same master keys.
+4. Compare the restored audit log with the audit archive. Events after the
+   restore point exist only in the archive. Re-run jobs that the restore
+   rolled back (tenants created since: resume or recreate them).
+
+### Mail data loss for a tenant
+
+SEV2 (SEV1 if several tenants). Mail is missing or a cell's volume is
+damaged.
+
+1. Place a legal hold if the tenant asks, or if a dispute is likely
+   (`POST $API/v1/tenants/{id}/legal-holds`).
+2. Choose the backup (`GET $API/v1/tenants/{id}/backups`) and restore with
+   a safety backup:
+   `POST $API/v1/tenants/{id}/backups/{backup}/restore` with
+   `{"safetyBackup": true}`. Time it against the RTO.
+3. Mail received between the backup and the restore is in the safety
+   backup. Recover individual messages from it if needed.
+
+### Credential stuffing against mail clients
+
+SEV2. Many failed logins (`StarMailTenantSignInFailures`, the edge's
+`refused` logins).
+
+1. The edge closes connections after three failures and delays answers for
+   unknown domains. The cells apply their own limits.
+2. Identify the source addresses in the edge log (`client login`, result
+   `refused`). Block them at the network edge (firewall, load balancer).
+3. Advise the tenant: SSO, password resets for targeted users
+   (`mailboxes/{id}/rotate-credentials`).
+
+---
+
+## Alerts
+
+### SLO burn rate
+
+`StarMailSLOFastBurn`, `StarMailSLOSlowBurn` (critical), and
+`StarMailSLOBudgetBurn` (warning). The `slo` label names the objective (see
+`SLO.md`).
+
+- `api-availability`, `api-latency`: see
+  [StarMailApiErrorRate](#starmailapierrorrate) and
+  [StarMailApiLatency](#starmailapilatency).
+- `mail-login`: the edge cannot serve logins. Check the
+  `starmail_edge_client_logins_total` results:
+  - `unavailable`: cells unreachable, so check the cells
+    ([StarMailTenantCellNotReady](#starmailtenantcellnotready)) and the
+    edge's attachment to tenant networks (edge log `cell unreachable for a
+    login`);
+  - `unpinned`: cells without a certificate pin, so check that the worker
+    runs (it pins at the usage run);
+  - `pin_mismatch`: see [Pin mismatch](#pin-mismatch).
+- `mail-inbound`: the edge cannot hand mail to cells:
+  - `no_routes`: see [Edge routes stale](#edge-routes-stale);
+  - `cell_unavailable` or failed messages: the cells or their networks.
+  Senders retry, so mail is delayed, not lost.
+- `provisioning`: see [StarMailJobsFailing](#starmailjobsfailing).
+  Provisioning failures are often the Docker proxy, the cell image or
+  resource limits.
+
+A fast burn that stops within minutes still costs budget. Check the SLO row
+for what remains.
+
+### Edge routes stale
+
+`StarMailEdgeRoutesStale`. The edge has not fetched routes for 5 minutes
+(or never has). New domains, suspensions and moved cells are not followed,
+and with no table at all every recipient is deferred.
+
+1. Is the API up ([StarMailControlPlaneDown](#starmailcontrolplanedown))?
+2. Edge log: `route refresh failed` names the error. A `401` means
+   `STARMAIL_EDGE_TOKEN` differs between the API and the edge.
+3. `starmail_edge_route_refreshes_total{outcome="error"}` shows how long it
+   has failed. Do not restart the edge while the API is down: it would lose
+   the table it routes with.
+
+### Pin mismatch
+
+`StarMailEdgePinMismatch`. SEV1 until explained. A server answering for a
+cell did not present the cell's certificate, so logins were withheld.
+
+1. Edge log: `cell certificate does not match its pin` names the cell host.
+2. Who answers at that name on the tenant network? Compare
+   `docker network inspect` with the cell container. Another container with
+   the cell's alias is an impersonation attempt: treat it as cross-tenant
+   access (see the scenario above).
+3. A cell that lost its certificate (restored from an old volume, edited
+   registry) is repaired by the worker's usage run. To force it, restart
+   the worker. The pin in `cells.metadata.tlsFingerprint` must not be
+   edited by hand.
+
+### Restore slow
+
+`StarMailRestoreSlow`. A restore ran past the 15-minute RTO.
+
+1. Job duration: `GET $API/v1/jobs` (kind `restore_tenant`). The worker log
+   shows download, verification and data replacement times.
+2. Usual causes: off-site download throughput (S3 region, part size), a
+   large cell, or the host's disk. Record the size and duration in
+   `SLO.md`. If production cells cannot meet 15 minutes, change the
+   objective, not the alert.
+
+### StarMailControlPlaneDown
+
+The API does not answer scrapes. Tenant administration, login discovery
+and SCIM are down, and the edge keeps its last routes.
+
+1. Container state and log (`docker compose ps`, `docker logs`). Startup
+   errors are printed plainly: a wrong master key, the database
+   unreachable, an invalid setting.
+2. `GET /health/ready` checks the database.
+3. Roll back the image if a deploy just happened.
+
+### StarMailWorkerDown
+
+The worker does not answer scrapes. No jobs run (provisioning, backups,
+policy, usage), and webhooks and the audit archive stop.
+
+1. Container log. Netguard must be healthy before the worker starts.
+2. Jobs resume where they were: leases of a crashed worker expire after 5
+   minutes.
+
+### StarMailMetricsDatabaseErrors
+
+The API cannot read the database for metrics. The database is probably
+down or saturated (connections, disk). See "Database loss or corruption"
+if it is gone.
+
+### StarMailAuditArchiveLagging
+
+Audit events older than an hour are not in the write-once archive.
+
+1. Worker log, `audit archive` lines: a bucket without Object Lock, wrong
+   credentials, or `segment N is already in the bucket` (a foreign object
+   at the next key: investigate before removing anything; it may be
+   tampering).
+2. `starmail_audit_archive_pending_events` shows the backlog. Once the
+   cause is fixed it drains at up to 20 segments of 5,000 events per
+   interval.
+
+### StarMailJobQueueLag
+
+Due jobs wait more than 10 minutes. Is the worker running? Is one job
+holding it (see [StarMailJobRunningLong](#starmailjobrunninglong))?
+Is the Docker proxy slow?
+
+### StarMailJobQueueStalled
+
+Due jobs have not started for an hour. Treat as SEV2: no provisioning,
+suspension or backup is happening. See
+[StarMailWorkerDown](#starmailworkerdown).
+
+### StarMailJobsFailing
+
+Jobs ran out of attempts in the last hour. `GET $API/v1/jobs` shows
+`last_error`. Cell administration errors name the failing properties.
+Fix the cause, then re-queue: `resume` a failed tenant, or retry the
+operation.
+
+### StarMailJobRunningLong
+
+A job has run for more than an hour. Large backups, restores and
+migrations can take long legitimately. Otherwise, check the worker log for
+that job and the cell's health.
+
+### StarMailWebhookBacklog
+
+Many webhook deliveries are pending. Usually one tenant's endpoint is down:
+its deliveries retry for a day, then fail. Look at the deliveries per
+endpoint. The tenant fixes or disables its endpoint.
+
+### StarMailApiErrorRate
+
+More than 5% of API requests answer `5xx`. Check the API log for the error
+(database, cell administration). Roll back a recent deploy. Rate limiting
+answers `429`, not `5xx`.
+
+### StarMailApiLatency
+
+API p95 above one second. Check the slow routes (Grafana "API latency p95
+by route") and the database. Exports and live DNS checks are slow by
+nature and rate limited.
+
+### StarMailCellScrapeFailing
+
+The worker cannot fetch a cell's metrics. The cell may be down (see
+[StarMailTenantCellNotReady](#starmailtenantcellnotready)), or its metrics
+credential not yet set (the next usage run sets it).
+
+### StarMailCellMemoryHigh
+
+A cell is close to its memory limit. Check the tenant's mailbox count and
+storage against its plan. Raise `STARMAIL_DOCKER_MEMORY_BYTES` for large
+tenants, or move the tenant to a bigger host.
+
+### StarMailTenantFailed
+
+A tenant's provisioning ran out of attempts. The job's `last_error` says
+why. `POST $API/v1/tenants/{id}/resume` provisions it again once the cause
+is fixed.
+
+### StarMailTenantUsageStale
+
+The tenant's usage has not been collected recently. The worker's usage run
+is failing for that cell (worker log, `usage`). Quota decisions use the
+last sample meanwhile.
+
+### StarMailTenantCellNotReady
+
+The tenant's cell is not serving (also shown to the tenant). Logins and
+inbound mail for that tenant get temporary failures.
+
+1. `GET $API/v1/tenants/{id}/cell` and the cell container's state and log.
+2. Out of memory or disk: free resources or raise limits. A broken volume:
+   see "Mail data loss for a tenant".
+3. `resume` re-runs provisioning without touching the data.
+
+### StarMailTenantStorageSoftLimit
+
+The tenant passed its storage soft limit (shown to the tenant). No action
+for the platform unless the tenant asks for a bigger quota.
+
+### StarMailTenantStorageQuotaReached
+
+The tenant's storage quota is full (shown to the tenant). New mail may be
+refused by the cell. The tenant cleans up, or its quota is raised
+(`PUT $API/v1/tenants/{id}/quota`).
+
+### StarMailTenantMailboxQuotaReached
+
+The tenant reached its mailbox limit (shown to the tenant). New mailboxes
+are refused until the plan or quota changes.
+
+### StarMailTenantSignInFailures
+
+Many failed sign-ins for the tenant (shown to the tenant). See "Credential
+stuffing against mail clients".
+
+### StarMailTenantBackupOverdue
+
+The last completed backup is older than twice the interval (shown to the
+tenant). Check the tenant's backup jobs and the backup store
+(`the backup store cannot be written` at worker start, S3 errors). Take a
+backup by hand once fixed (`POST $API/v1/tenants/{id}/backups`).
+
+### StarMailTenantBackupMissing
+
+Backups are enabled but none has completed in three hours. Same checks as
+[StarMailTenantBackupOverdue](#starmailtenantbackupoverdue).
