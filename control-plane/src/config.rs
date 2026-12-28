@@ -1,0 +1,887 @@
+use std::{
+    env,
+    net::{IpAddr, SocketAddr},
+};
+
+use thiserror::Error;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub bind: SocketAddr,
+    pub database_url: String,
+    pub database_max_connections: u32,
+    pub auth: AuthConfig,
+    pub runtime_mode: RuntimeMode,
+    pub provisioner: ProvisionerMode,
+    pub docker: DockerProvisionerConfig,
+    pub worker_id: String,
+    pub worker_poll_ms: u64,
+    pub job_max_attempts: i32,
+    pub log_format: String,
+    pub master_key: String,
+    pub domain_verification: DomainVerificationMode,
+    pub usage_interval_secs: u64,
+    /// Development only: webhooks may target http:// and private,
+    /// loopback or link-local addresses.
+    pub webhooks_allow_private: bool,
+    /// Development only: tenant SSO issuers may be http://.
+    pub sso_allow_http_issuer: bool,
+    /// Development only: mail migration sources may be private addresses,
+    /// unencrypted, or present certificates that do not verify.
+    pub migration_allow_insecure: bool,
+    /// How long one migration job copies before handing the tenant's queue
+    /// back (`STARMAIL_MIGRATION_SLICE_SECS`, 10-600, default 120).
+    pub migration_slice_secs: u64,
+    /// Where mail clients reach a tenant's cell; answers login discovery.
+    pub cell_public_url: CellPublicUrl,
+    /// `STARMAIL_WEBMAIL_ORIGIN`: the webmail origin cells answer CORS for.
+    pub webmail_origin: Option<String>,
+    /// The API's own public base URL, for absolute links such as the SCIM
+    /// base URL shown to tenant administrators.
+    pub public_api_url: Option<String>,
+    /// `STARMAIL_BACKUP_DIR`: where the worker writes encrypted tenant
+    /// backups. Unset: backup and restore jobs fail with a clear error.
+    pub backup_dir: Option<std::path::PathBuf>,
+    /// `STARMAIL_BACKUP_S3_*`: an S3 bucket for off-site backups. When set,
+    /// new backups go there.
+    pub backup_s3: Option<crate::s3::S3Config>,
+    /// `STARMAIL_BACKUP_MODE`: `online` (default) backs running cells up
+    /// while they serve; `offline` always stops the cell for the copy.
+    pub backup_online: bool,
+    /// `STARMAIL_METRICS_TOKEN`: bearer token of every metrics endpoint;
+    /// without it they answer 404.
+    pub metrics_token: Option<String>,
+    /// `STARMAIL_METRICS_BIND`: where the worker serves its metrics, the
+    /// cell target list and the cell metrics proxy (needs the token).
+    pub metrics_bind: Option<SocketAddr>,
+    /// `STARMAIL_ALERTMANAGER_TOKEN`: bearer token Alertmanager presents to
+    /// `POST /v1/alerts/alertmanager`; without it the receiver answers 404.
+    pub alertmanager_token: Option<String>,
+    /// `STARMAIL_MAIL_*`: the public mail host and the DNS records tenants
+    /// publish for their domains.
+    pub mail: MailConfig,
+    /// `STARMAIL_EDGE_TOKEN`: bearer token the mail edge presents to read
+    /// the mail routes; without it the route endpoint answers 404.
+    pub edge_token: Option<String>,
+}
+
+/// How mail reaches the cells: every tenant domain points its MX at one
+/// public host, the StarMail mail edge, which routes each message to the
+/// cell that owns its recipient domain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailConfig {
+    /// `STARMAIL_MAIL_HOSTNAME`: the MX host. Unset: no MX, SPF or DMARC
+    /// records are suggested and cells keep their container name.
+    pub hostname: Option<String>,
+    /// `STARMAIL_MAIL_SPF`: the SPF record suggested for tenant domains.
+    pub spf: String,
+    /// `STARMAIL_MAIL_DMARC`: the DMARC record suggested for tenant domains.
+    pub dmarc: String,
+}
+
+impl Default for MailConfig {
+    fn default() -> Self {
+        Self {
+            hostname: None,
+            spf: DEFAULT_SPF.to_owned(),
+            dmarc: DEFAULT_DMARC.to_owned(),
+        }
+    }
+}
+
+pub const DEFAULT_SPF: &str = "v=spf1 mx -all";
+pub const DEFAULT_DMARC: &str = "v=DMARC1; p=quarantine; adkim=s; aspf=r";
+
+impl MailConfig {
+    fn from_env() -> Result<Self, ConfigError> {
+        let hostname = match optional("STARMAIL_MAIL_HOSTNAME", "").trim() {
+            "" => None,
+            raw => Some(parse_hostname(raw).ok_or(ConfigError::Invalid("STARMAIL_MAIL_HOSTNAME"))?),
+        };
+        let spf = optional("STARMAIL_MAIL_SPF", DEFAULT_SPF).trim().to_owned();
+        if !valid_txt(&spf, "v=spf1") {
+            return Err(ConfigError::Invalid("STARMAIL_MAIL_SPF"));
+        }
+        let dmarc = optional("STARMAIL_MAIL_DMARC", DEFAULT_DMARC)
+            .trim()
+            .to_owned();
+        if !valid_txt(&dmarc, "v=DMARC1") {
+            return Err(ConfigError::Invalid("STARMAIL_MAIL_DMARC"));
+        }
+        Ok(Self {
+            hostname,
+            spf,
+            dmarc,
+        })
+    }
+}
+
+/// A TXT record value with the given version tag: printable ASCII, at most
+/// one 255-byte string.
+fn valid_txt(value: &str, tag: &str) -> bool {
+    value.len() <= 255
+        && value.starts_with(tag)
+        && value
+            .bytes()
+            .all(|byte| (b' '..=b'~').contains(&byte) && byte != b'"' && byte != b'\\')
+}
+
+/// A DNS host name: lowercase letters, digits and hyphens in dot-separated
+/// labels of at most 63 bytes, with at least two labels.
+pub fn parse_hostname(raw: &str) -> Option<String> {
+    let value = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    let valid = !value.is_empty()
+        && value.len() <= 253
+        && value.contains('.')
+        && value.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        });
+    valid.then_some(value)
+}
+
+/// The address mail clients use for a tenant's cell, returned by login
+/// discovery for the tenant's verified domains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CellPublicUrl {
+    /// Login discovery answers 404 for every domain.
+    Disabled,
+    /// `STARMAIL_CELL_PUBLIC_URL`, with `{slug}` or `{tenantId}` replaced.
+    Template(String),
+    /// Development only: the cell's HTTP port as published on the host.
+    Published,
+}
+
+impl CellPublicUrl {
+    /// Parses `STARMAIL_CELL_PUBLIC_URL`. With `dev` false the template must
+    /// be https. Every tenant must get its own address, so the template needs
+    /// a placeholder; it is a bare origin, without path, query or user info.
+    pub fn parse(template: &str, dev: bool) -> Result<Self, ConfigError> {
+        let template = template.trim().trim_end_matches('/');
+        let invalid = ConfigError::Invalid("STARMAIL_CELL_PUBLIC_URL");
+        if !template.contains("{slug}") && !template.contains("{tenantId}") {
+            return Err(invalid);
+        }
+        let sample = Self::fill(template, "sample", "00000000-0000-0000-0000-000000000000");
+        let url = url::Url::parse(&sample).map_err(|_| invalid)?;
+        let scheme_ok = url.scheme() == "https" || (dev && url.scheme() == "http");
+        if !scheme_ok
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(ConfigError::Invalid("STARMAIL_CELL_PUBLIC_URL"));
+        }
+        Ok(Self::Template(template.to_owned()))
+    }
+
+    fn fill(template: &str, slug: &str, tenant_id: &str) -> String {
+        template
+            .replace("{slug}", slug)
+            .replace("{tenantId}", tenant_id)
+    }
+
+    /// The template's address for this tenant; None unless it is a template.
+    pub fn templated(&self, slug: &str, tenant_id: uuid::Uuid) -> Option<String> {
+        match self {
+            Self::Template(template) => Some(Self::fill(template, slug, &tenant_id.to_string())),
+            _ => None,
+        }
+    }
+
+    /// The cell's address for this tenant, if one is known.
+    pub fn resolve(
+        &self,
+        slug: &str,
+        tenant_id: uuid::Uuid,
+        cell_metadata: &serde_json::Value,
+    ) -> Option<String> {
+        match self {
+            Self::Disabled => None,
+            Self::Template(template) => Some(Self::fill(template, slug, &tenant_id.to_string())),
+            Self::Published => cell_metadata
+                .get("managementUrl")
+                .and_then(serde_json::Value::as_str)
+                .map(|url| url.trim_end_matches('/').to_owned()),
+        }
+    }
+}
+
+/// `STARMAIL_WEBMAIL_ORIGIN`: a bare https (http in development) origin, as
+/// browsers send it in `Origin`.
+pub fn parse_webmail_origin(raw: &str, dev: bool) -> Result<String, ConfigError> {
+    let invalid = ConfigError::Invalid("STARMAIL_WEBMAIL_ORIGIN");
+    let url = url::Url::parse(raw.trim()).map_err(|_| invalid)?;
+    let scheme_ok = url.scheme() == "https" || (dev && url.scheme() == "http");
+    if !scheme_ok
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || raw.trim().trim_end_matches('/') != url.origin().ascii_serialization()
+    {
+        return Err(ConfigError::Invalid("STARMAIL_WEBMAIL_ORIGIN"));
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+/// `STARMAIL_PUBLIC_API_URL`: an https (http in development) base URL with
+/// no credentials, query or fragment; a path is kept, a trailing slash not.
+pub fn parse_public_api_url(raw: &str, dev: bool) -> Result<String, ConfigError> {
+    let invalid = ConfigError::Invalid("STARMAIL_PUBLIC_API_URL");
+    let url = url::Url::parse(raw.trim()).map_err(|_| invalid)?;
+    let scheme_ok = url.scheme() == "https" || (dev && url.scheme() == "http");
+    if !scheme_ok
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ConfigError::Invalid("STARMAIL_PUBLIC_API_URL"));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DomainVerificationMode {
+    Dns,
+    /// Development-only: every domain is treated as verified.
+    AcceptAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellAccess {
+    /// Reach the cell through its published loopback port (worker on host).
+    Published,
+    /// Attach the worker container to the tenant network and use the
+    /// internal hostname (worker running inside Docker).
+    Network,
+}
+
+#[derive(Debug, Clone)]
+pub enum AuthConfig {
+    Dev {
+        admin_token: String,
+        actor_tokens: Vec<(String, String)>,
+    },
+    Oidc {
+        issuer: String,
+        audience: String,
+        allow_http: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeMode {
+    Api,
+    Worker,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProvisionerMode {
+    Disabled,
+    Mock,
+    Docker,
+}
+
+#[derive(Debug, Clone)]
+pub struct DockerProvisionerConfig {
+    pub image: String,
+    pub resource_prefix: String,
+    pub host_ip: String,
+    pub publish_admin_port: bool,
+    pub pull_missing_image: bool,
+    pub ready_timeout_secs: u64,
+    pub memory_bytes: i64,
+    pub nano_cpus: i64,
+    pub pids_limit: i64,
+    pub cell_access: CellAccess,
+    pub self_container: Option<String>,
+    /// Where clients reach a cell, `STARMAIL_CELL_PUBLIC_URL`: the cell is
+    /// told (`STALWART_PUBLIC_URL`) so the JMAP session, OAuth metadata and
+    /// links it hands out name that address and not its container name.
+    pub public_url: CellPublicUrl,
+    /// `STARMAIL_MAIL_HOSTNAME`: the name cells use in SMTP and in the DNS
+    /// records they suggest (`STALWART_HOSTNAME`).
+    pub mail_hostname: Option<String>,
+    /// `STARMAIL_EDGE_CONTAINER`: the mail edge container, attached to each
+    /// tenant network so it reaches the cell's SMTP port; the cell trusts
+    /// PROXY protocol headers from that network on port 25.
+    pub edge_container: Option<String>,
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self, ConfigError> {
+        let database_url = required("DATABASE_URL")?;
+        let auth_mode = optional("STARMAIL_AUTH_MODE", "dev");
+        let auth = match auth_mode.as_str() {
+            "dev" => {
+                let admin_token = required("STARMAIL_DEV_ADMIN_TOKEN")?;
+                if admin_token.len() < 32 {
+                    return Err(ConfigError::WeakAdminToken);
+                }
+                AuthConfig::Dev {
+                    admin_token,
+                    actor_tokens: parse_actor_tokens(&optional("STARMAIL_DEV_ACTOR_TOKENS", ""))?,
+                }
+            }
+            "oidc" => AuthConfig::Oidc {
+                issuer: required("STARMAIL_OIDC_ISSUER")?,
+                audience: required("STARMAIL_OIDC_AUDIENCE")?,
+                allow_http: parse_bool("STARMAIL_OIDC_ALLOW_HTTP", false)?,
+            },
+            _ => return Err(ConfigError::Invalid("STARMAIL_AUTH_MODE")),
+        };
+
+        let runtime_mode = match optional("STARMAIL_RUNTIME_MODE", "all").as_str() {
+            "api" => RuntimeMode::Api,
+            "worker" => RuntimeMode::Worker,
+            "all" => RuntimeMode::All,
+            _ => return Err(ConfigError::Invalid("STARMAIL_RUNTIME_MODE")),
+        };
+
+        let provisioner = match optional("STARMAIL_PROVISIONER", "disabled").as_str() {
+            "disabled" => ProvisionerMode::Disabled,
+            "mock" if matches!(auth, AuthConfig::Dev { .. }) => ProvisionerMode::Mock,
+            "mock" => return Err(ConfigError::MockProvisionerWithOidc),
+            "docker" => ProvisionerMode::Docker,
+            _ => return Err(ConfigError::Invalid("STARMAIL_PROVISIONER")),
+        };
+
+        let docker = DockerProvisionerConfig {
+            image: optional("STARMAIL_DOCKER_IMAGE", "starmail/stalwart-oss:1.3.2"),
+            resource_prefix: optional("STARMAIL_DOCKER_RESOURCE_PREFIX", "starmail"),
+            host_ip: optional("STARMAIL_DOCKER_HOST_IP", "127.0.0.1"),
+            publish_admin_port: parse_bool("STARMAIL_DOCKER_PUBLISH_ADMIN", true)?,
+            pull_missing_image: parse_bool("STARMAIL_DOCKER_PULL_MISSING", false)?,
+            ready_timeout_secs: parse("STARMAIL_DOCKER_READY_TIMEOUT_SECS", "180")?,
+            memory_bytes: parse("STARMAIL_DOCKER_MEMORY_BYTES", "1073741824")?,
+            nano_cpus: parse("STARMAIL_DOCKER_NANO_CPUS", "2000000000")?,
+            pids_limit: parse("STARMAIL_DOCKER_PIDS_LIMIT", "512")?,
+            cell_access: match optional("STARMAIL_DOCKER_CELL_ACCESS", "published").as_str() {
+                "published" => CellAccess::Published,
+                "network" => CellAccess::Network,
+                _ => return Err(ConfigError::Invalid("STARMAIL_DOCKER_CELL_ACCESS")),
+            },
+            self_container: env::var("STARMAIL_DOCKER_SELF_CONTAINER")
+                .ok()
+                .or_else(|| env::var("HOSTNAME").ok())
+                .filter(|value| !value.trim().is_empty()),
+            public_url: CellPublicUrl::Disabled,
+            mail_hostname: None,
+            edge_container: env::var("STARMAIL_EDGE_CONTAINER")
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+        };
+        let mut docker = docker;
+        docker.validate()?;
+        if provisioner == ProvisionerMode::Docker
+            && docker.cell_access == CellAccess::Published
+            && !docker.publish_admin_port
+        {
+            return Err(ConfigError::Invalid("STARMAIL_DOCKER_CELL_ACCESS"));
+        }
+
+        let domain_verification = match optional("STARMAIL_DOMAIN_VERIFICATION", "dns").as_str() {
+            "dns" => DomainVerificationMode::Dns,
+            "accept-all" if matches!(auth, AuthConfig::Dev { .. }) => {
+                DomainVerificationMode::AcceptAll
+            }
+            "accept-all" => return Err(ConfigError::AcceptAllWithOidc),
+            _ => return Err(ConfigError::Invalid("STARMAIL_DOMAIN_VERIFICATION")),
+        };
+
+        let webhooks_allow_private = parse_bool("STARMAIL_WEBHOOK_ALLOW_PRIVATE", false)?;
+        if webhooks_allow_private && !matches!(auth, AuthConfig::Dev { .. }) {
+            return Err(ConfigError::PrivateWebhooksWithOidc);
+        }
+
+        let dev = matches!(auth, AuthConfig::Dev { .. });
+        let sso_allow_http_issuer = parse_bool("STARMAIL_SSO_ALLOW_HTTP_ISSUER", false)?;
+        if sso_allow_http_issuer && !dev {
+            return Err(ConfigError::HttpSsoIssuerWithOidc);
+        }
+        let migration_allow_insecure = parse_bool("STARMAIL_MIGRATION_ALLOW_INSECURE", false)?;
+        if migration_allow_insecure && !dev {
+            return Err(ConfigError::InsecureMigrationsWithOidc);
+        }
+        let migration_slice_secs: u64 = parse("STARMAIL_MIGRATION_SLICE_SECS", "120")?;
+        if !(10..=600).contains(&migration_slice_secs) {
+            return Err(ConfigError::Invalid("STARMAIL_MIGRATION_SLICE_SECS"));
+        }
+        let cell_public_url = match optional("STARMAIL_CELL_PUBLIC_URL", "").trim() {
+            // The API may run without the provisioner and still read the
+            // ports the worker published.
+            "" if dev && docker.cell_access == CellAccess::Published => CellPublicUrl::Published,
+            "" => CellPublicUrl::Disabled,
+            template => CellPublicUrl::parse(template, dev)?,
+        };
+        // Discovery names the published port in development whichever way the
+        // worker itself reaches the cell, so the cell is told it in that case too.
+        docker.public_url = match &cell_public_url {
+            CellPublicUrl::Template(_) => cell_public_url.clone(),
+            _ if dev && docker.publish_admin_port => CellPublicUrl::Published,
+            _ => CellPublicUrl::Disabled,
+        };
+
+        let webmail_origin = match optional("STARMAIL_WEBMAIL_ORIGIN", "").trim() {
+            "" => None,
+            raw => Some(parse_webmail_origin(raw, dev)?),
+        };
+
+        let public_api_url = match optional("STARMAIL_PUBLIC_API_URL", "").trim() {
+            "" => None,
+            raw => Some(parse_public_api_url(raw, dev)?),
+        };
+
+        let backup_dir = match optional("STARMAIL_BACKUP_DIR", "").trim() {
+            "" => None,
+            raw if std::path::Path::new(raw).is_absolute() => Some(std::path::PathBuf::from(raw)),
+            _ => return Err(ConfigError::Invalid("STARMAIL_BACKUP_DIR")),
+        };
+
+        let backup_s3 = parse_backup_s3(dev)?;
+        let backup_online = match optional("STARMAIL_BACKUP_MODE", "online").trim() {
+            "online" => true,
+            "offline" => false,
+            _ => return Err(ConfigError::Invalid("STARMAIL_BACKUP_MODE")),
+        };
+
+        let metrics_token = optional_token("STARMAIL_METRICS_TOKEN")?;
+        let metrics_bind = match optional("STARMAIL_METRICS_BIND", "").trim() {
+            "" => None,
+            raw => Some(
+                raw.parse::<SocketAddr>()
+                    .map_err(|_| ConfigError::Invalid("STARMAIL_METRICS_BIND"))?,
+            ),
+        };
+        if metrics_bind.is_some() && metrics_token.is_none() {
+            return Err(ConfigError::Missing("STARMAIL_METRICS_TOKEN"));
+        }
+        let alertmanager_token = optional_token("STARMAIL_ALERTMANAGER_TOKEN")?;
+        let mail = MailConfig::from_env()?;
+        docker.mail_hostname = mail.hostname.clone();
+        if let Some(edge) = &docker.edge_container
+            && !valid_container_name(edge)
+        {
+            return Err(ConfigError::Invalid("STARMAIL_EDGE_CONTAINER"));
+        }
+        let edge_token = optional_token("STARMAIL_EDGE_TOKEN")?;
+
+        let master_key = required("STARMAIL_MASTER_KEY")?;
+        crate::crypto::SecretBox::from_hex(&master_key)
+            .map_err(|_| ConfigError::Invalid("STARMAIL_MASTER_KEY"))?;
+
+        Ok(Self {
+            bind: optional("STARMAIL_BIND", "127.0.0.1:8088")
+                .parse()
+                .map_err(|_| ConfigError::Invalid("STARMAIL_BIND"))?,
+            database_url,
+            database_max_connections: optional("STARMAIL_DATABASE_MAX_CONNECTIONS", "10")
+                .parse()
+                .map_err(|_| ConfigError::Invalid("STARMAIL_DATABASE_MAX_CONNECTIONS"))?,
+            auth,
+            runtime_mode,
+            provisioner,
+            docker,
+            worker_id: optional("STARMAIL_WORKER_ID", "worker-1"),
+            worker_poll_ms: parse("STARMAIL_WORKER_POLL_MS", "1000")?,
+            job_max_attempts: parse("STARMAIL_JOB_MAX_ATTEMPTS", "5")?,
+            log_format: optional("RUST_LOG_FORMAT", "pretty"),
+            master_key,
+            domain_verification,
+            usage_interval_secs: parse("STARMAIL_USAGE_INTERVAL_SECS", "900")?,
+            webhooks_allow_private,
+            sso_allow_http_issuer,
+            migration_allow_insecure,
+            migration_slice_secs,
+            cell_public_url,
+            webmail_origin,
+            public_api_url,
+            backup_dir,
+            backup_s3,
+            backup_online,
+            metrics_token,
+            metrics_bind,
+            alertmanager_token,
+            mail,
+            edge_token,
+        })
+    }
+}
+
+/// A Docker container name or id.
+fn valid_container_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+impl DockerProvisionerConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let image_name = self.image.rsplit('/').next().unwrap_or_default();
+        let pinned = self.image.contains('@') || image_name.contains(':');
+        if self.image.trim().is_empty() || !pinned || self.image.ends_with(":latest") {
+            return Err(ConfigError::UnpinnedDockerImage);
+        }
+        if self.resource_prefix.is_empty()
+            || self.resource_prefix.len() > 24
+            || !self
+                .resource_prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            || self.resource_prefix.starts_with('-')
+            || self.resource_prefix.ends_with('-')
+        {
+            return Err(ConfigError::Invalid("STARMAIL_DOCKER_RESOURCE_PREFIX"));
+        }
+        self.host_ip
+            .parse::<IpAddr>()
+            .map_err(|_| ConfigError::Invalid("STARMAIL_DOCKER_HOST_IP"))?;
+        if !(10..=900).contains(&self.ready_timeout_secs) {
+            return Err(ConfigError::Invalid("STARMAIL_DOCKER_READY_TIMEOUT_SECS"));
+        }
+        if self.memory_bytes < 268_435_456 || self.nano_cpus < 100_000_000 || self.pids_limit < 64 {
+            return Err(ConfigError::Invalid("STARMAIL_DOCKER_RESOURCE_LIMITS"));
+        }
+        Ok(())
+    }
+}
+
+/// Parses `token=actor-id,token2=actor-id2` (development only).
+fn parse_actor_tokens(value: &str) -> Result<Vec<(String, String)>, ConfigError> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let (token, actor) = entry
+                .split_once('=')
+                .ok_or(ConfigError::Invalid("STARMAIL_DEV_ACTOR_TOKENS"))?;
+            let (token, actor) = (token.trim(), actor.trim());
+            if token.len() < 32 || actor.is_empty() || actor.len() > 255 {
+                return Err(ConfigError::Invalid("STARMAIL_DEV_ACTOR_TOKENS"));
+            }
+            Ok((token.to_owned(), actor.to_owned()))
+        })
+        .collect()
+}
+
+/// An optional bearer token: at least 32 visible ASCII characters.
+fn optional_token(name: &'static str) -> Result<Option<String>, ConfigError> {
+    match optional(name, "").trim() {
+        "" => Ok(None),
+        token if valid_token(token) => Ok(Some(token.to_owned())),
+        _ => Err(ConfigError::Invalid(name)),
+    }
+}
+
+pub fn valid_token(token: &str) -> bool {
+    token.len() >= 32 && token.len() <= 512 && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// The off-site backup bucket, from `STARMAIL_BACKUP_S3_*`; `None` unless
+/// `STARMAIL_BACKUP_S3_BUCKET` is set. Without `dev` the endpoint must use
+/// HTTPS.
+fn parse_backup_s3(dev: bool) -> Result<Option<crate::s3::S3Config>, ConfigError> {
+    use crate::s3;
+
+    let bucket = optional("STARMAIL_BACKUP_S3_BUCKET", "").trim().to_owned();
+    if bucket.is_empty() {
+        return Ok(None);
+    }
+    if !s3::valid_bucket(&bucket) {
+        return Err(ConfigError::Invalid("STARMAIL_BACKUP_S3_BUCKET"));
+    }
+    let region = optional("STARMAIL_BACKUP_S3_REGION", "us-east-1")
+        .trim()
+        .to_owned();
+    if region.is_empty()
+        || region.len() > 64
+        || !region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(ConfigError::Invalid("STARMAIL_BACKUP_S3_REGION"));
+    }
+    let endpoint_raw = match optional("STARMAIL_BACKUP_S3_ENDPOINT", "").trim() {
+        "" => format!("https://s3.{region}.amazonaws.com"),
+        raw => raw.to_owned(),
+    };
+    let endpoint = url::Url::parse(&endpoint_raw)
+        .ok()
+        .filter(|url| {
+            (url.scheme() == "https" || (dev && url.scheme() == "http"))
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
+        .ok_or(ConfigError::Invalid("STARMAIL_BACKUP_S3_ENDPOINT"))?;
+    let prefix = s3::normalize_prefix(&optional("STARMAIL_BACKUP_S3_PREFIX", ""))
+        .ok_or(ConfigError::Invalid("STARMAIL_BACKUP_S3_PREFIX"))?;
+    let access_key_id = required("STARMAIL_BACKUP_S3_ACCESS_KEY_ID")?
+        .trim()
+        .to_owned();
+    let secret_access_key = required("STARMAIL_BACKUP_S3_SECRET_ACCESS_KEY")?
+        .trim()
+        .to_owned();
+    let printable = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic());
+    if !printable(&access_key_id) {
+        return Err(ConfigError::Invalid("STARMAIL_BACKUP_S3_ACCESS_KEY_ID"));
+    }
+    if !printable(&secret_access_key) {
+        return Err(ConfigError::Invalid("STARMAIL_BACKUP_S3_SECRET_ACCESS_KEY"));
+    }
+    let session_token = match optional("STARMAIL_BACKUP_S3_SESSION_TOKEN", "").trim() {
+        "" => None,
+        token if printable(token) => Some(token.to_owned()),
+        _ => return Err(ConfigError::Invalid("STARMAIL_BACKUP_S3_SESSION_TOKEN")),
+    };
+    let part_mib: usize = parse("STARMAIL_BACKUP_S3_PART_MIB", "16")?;
+    let part_bytes = part_mib.saturating_mul(1024 * 1024);
+    if !(s3::MIN_PART_BYTES..=s3::MAX_PART_BYTES).contains(&part_bytes) {
+        return Err(ConfigError::Invalid("STARMAIL_BACKUP_S3_PART_MIB"));
+    }
+    Ok(Some(s3::S3Config {
+        endpoint,
+        region,
+        bucket,
+        prefix,
+        path_style: parse_bool("STARMAIL_BACKUP_S3_PATH_STYLE", false)?,
+        access_key_id,
+        secret_access_key,
+        session_token,
+        part_bytes,
+    }))
+}
+
+fn required(name: &'static str) -> Result<String, ConfigError> {
+    env::var(name).map_err(|_| ConfigError::Missing(name))
+}
+
+fn optional(name: &str, default: &str) -> String {
+    env::var(name).unwrap_or_else(|_| default.to_owned())
+}
+
+fn parse<T>(name: &'static str, default: &str) -> Result<T, ConfigError>
+where
+    T: std::str::FromStr,
+{
+    optional(name, default)
+        .parse()
+        .map_err(|_| ConfigError::Invalid(name))
+}
+
+fn parse_bool(name: &'static str, default: bool) -> Result<bool, ConfigError> {
+    match optional(name, if default { "true" } else { "false" }).as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(ConfigError::Invalid(name)),
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("required environment variable {0} is missing")]
+    Missing(&'static str),
+    #[error("environment variable {0} is invalid")]
+    Invalid(&'static str),
+    #[error("STARMAIL_DEV_ADMIN_TOKEN must contain at least 32 characters")]
+    WeakAdminToken,
+    #[error("the mock provisioner is only allowed with STARMAIL_AUTH_MODE=dev")]
+    MockProvisionerWithOidc,
+    #[error("STARMAIL_DOMAIN_VERIFICATION=accept-all is only allowed with STARMAIL_AUTH_MODE=dev")]
+    AcceptAllWithOidc,
+    #[error("STARMAIL_WEBHOOK_ALLOW_PRIVATE is only allowed with STARMAIL_AUTH_MODE=dev")]
+    PrivateWebhooksWithOidc,
+    #[error("STARMAIL_SSO_ALLOW_HTTP_ISSUER is only allowed with STARMAIL_AUTH_MODE=dev")]
+    HttpSsoIssuerWithOidc,
+    #[error("STARMAIL_MIGRATION_ALLOW_INSECURE is only allowed with STARMAIL_AUTH_MODE=dev")]
+    InsecureMigrationsWithOidc,
+    #[error("STARMAIL_DOCKER_IMAGE must use a fixed tag or digest and must not use latest")]
+    UnpinnedDockerImage,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mail_hostnames_and_records() {
+        assert_eq!(
+            parse_hostname("MX.StarMail.example."),
+            Some("mx.starmail.example".into())
+        );
+        assert_eq!(parse_hostname("localhost"), None);
+        assert_eq!(parse_hostname("-a.example"), None);
+        assert_eq!(parse_hostname("a_b.example"), None);
+        assert_eq!(parse_hostname("a..example"), None);
+        assert!(valid_txt(DEFAULT_SPF, "v=spf1"));
+        assert!(valid_txt(DEFAULT_DMARC, "v=DMARC1"));
+        assert!(!valid_txt("v=spf1 \"x", "v=spf1"));
+        assert!(!valid_txt("spf1 mx", "v=spf1"));
+        assert!(valid_container_name("starmail-control-plane-mail-edge-1"));
+        assert!(!valid_container_name("-x"));
+        assert!(!valid_container_name("a/b"));
+    }
+
+    #[test]
+    fn public_api_url_is_an_https_base() {
+        assert_eq!(
+            parse_public_api_url("https://api.example.com/", false).unwrap(),
+            "https://api.example.com"
+        );
+        assert_eq!(
+            parse_public_api_url("https://example.com/starmail/", false).unwrap(),
+            "https://example.com/starmail"
+        );
+        assert!(parse_public_api_url("http://api.example.com", false).is_err());
+        assert!(parse_public_api_url("http://localhost:8088", true).is_ok());
+        assert!(parse_public_api_url("https://u:p@api.example.com", false).is_err());
+        assert!(parse_public_api_url("https://api.example.com?x", false).is_err());
+    }
+
+    #[test]
+    fn webmail_origin_is_a_bare_origin() {
+        assert_eq!(
+            parse_webmail_origin("https://mail.example.com/", false).unwrap(),
+            "https://mail.example.com"
+        );
+        assert_eq!(
+            parse_webmail_origin("http://localhost:3210", true).unwrap(),
+            "http://localhost:3210"
+        );
+        for raw in [
+            "http://localhost:3210",
+            "https://mail.example.com/app",
+            "https://u@mail.example.com",
+            "https://mail.example.com?x",
+            "*",
+            "https://MAIL.example.com",
+        ] {
+            assert!(parse_webmail_origin(raw, false).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn cell_public_url_needs_a_placeholder_and_a_bare_https_origin() {
+        let tenant = uuid::Uuid::nil();
+        let parsed = CellPublicUrl::parse("https://{slug}.mail.example.com/", false).unwrap();
+        assert_eq!(
+            parsed.resolve("acme", tenant, &serde_json::json!({})),
+            Some("https://acme.mail.example.com".to_owned())
+        );
+        let by_id = CellPublicUrl::parse("https://mail.example.com:8443/{tenantId}", false);
+        assert!(by_id.is_err(), "a path is refused");
+        assert!(CellPublicUrl::parse("https://mail-{tenantId}.example.com", false).is_ok());
+        for bad in [
+            "https://mail.example.com",
+            "http://{slug}.mail.example.com",
+            "https://{slug}.mail.example.com/jmap",
+            "https://{slug}.mail.example.com?x=1",
+            "https://user@{slug}.mail.example.com",
+            "ftp://{slug}.mail.example.com",
+            "{slug}",
+        ] {
+            assert!(CellPublicUrl::parse(bad, false).is_err(), "{bad}");
+        }
+        assert!(CellPublicUrl::parse("http://{slug}.localhost:8080", true).is_ok());
+
+        let published = CellPublicUrl::Published;
+        let metadata = serde_json::json!({"managementUrl": "http://127.0.0.1:49153"});
+        assert_eq!(
+            published.resolve("acme", tenant, &metadata),
+            Some("http://127.0.0.1:49153".to_owned())
+        );
+        assert_eq!(
+            published.resolve("acme", tenant, &serde_json::json!({})),
+            None
+        );
+        assert_eq!(
+            CellPublicUrl::Disabled.resolve("acme", tenant, &metadata),
+            None
+        );
+    }
+
+    fn docker_config(image: &str) -> DockerProvisionerConfig {
+        DockerProvisionerConfig {
+            image: image.to_owned(),
+            resource_prefix: "starmail".to_owned(),
+            host_ip: "127.0.0.1".to_owned(),
+            publish_admin_port: true,
+            pull_missing_image: false,
+            ready_timeout_secs: 180,
+            memory_bytes: 1_073_741_824,
+            nano_cpus: 2_000_000_000,
+            pids_limit: 512,
+            cell_access: CellAccess::Published,
+            self_container: None,
+            public_url: CellPublicUrl::Disabled,
+            mail_hostname: None,
+            edge_container: None,
+        }
+    }
+
+    #[test]
+    fn bearer_tokens_are_long_and_visible() {
+        assert!(valid_token(&"a".repeat(32)));
+        assert!(!valid_token(&"a".repeat(31)));
+        assert!(!valid_token(&format!("{} x", "a".repeat(32))));
+        assert!(!valid_token(&"a".repeat(513)));
+    }
+
+    #[test]
+    fn dev_actor_tokens_require_strong_tokens() {
+        let token = "t".repeat(32);
+        assert_eq!(
+            parse_actor_tokens(&format!("{token}=oidc|alice, ")).unwrap(),
+            vec![(token.clone(), "oidc|alice".to_owned())]
+        );
+        assert!(parse_actor_tokens("short=alice").is_err());
+        assert!(parse_actor_tokens(&token).is_err());
+        assert!(parse_actor_tokens("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn docker_image_must_be_pinned() {
+        assert!(
+            docker_config("starmail/stalwart-oss:1.3.2")
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            docker_config("registry.example/stalwart@sha256:abc")
+                .validate()
+                .is_ok()
+        );
+        assert!(matches!(
+            docker_config("starmail/stalwart-oss").validate(),
+            Err(ConfigError::UnpinnedDockerImage)
+        ));
+        assert!(matches!(
+            docker_config("starmail/stalwart-oss:latest").validate(),
+            Err(ConfigError::UnpinnedDockerImage)
+        ));
+    }
+}

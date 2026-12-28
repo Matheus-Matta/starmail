@@ -1,0 +1,230 @@
+# StarMail alert rules.
+#
+# Every alert carries:
+#   severity  critical | warning | info
+#   audience  platform (operators only) | tenant (also shown to the tenant:
+#             console, audit log as alert.firing / alert.resolved, and the
+#             tenant's webhooks). Tenant alerts must keep the tenant_id label.
+#
+# Alertmanager sends every alert to the control plane and pages operators
+# for critical ones (see observability/alertmanager/alertmanager.yml).
+# Rule logic is unit-tested: promtool test rules tests/starmail-rules.test.yml
+
+groups:
+  - name: starmail-platform
+    rules:
+      - alert: StarMailControlPlaneDown
+        expr: up{job="starmail-control-plane"} == 0
+        for: 2m
+        labels: {severity: critical, audience: platform}
+        annotations:
+          summary: The control plane API is not answering metrics scrapes
+          description: >-
+            Prometheus cannot scrape {{ $labels.instance }}. Tenant
+            administration, login discovery and SCIM are unavailable.
+
+      - alert: StarMailWorkerDown
+        expr: up{job="starmail-worker"} == 0
+        for: 2m
+        labels: {severity: critical, audience: platform}
+        annotations:
+          summary: The control plane worker is not answering
+          description: >-
+            No provisioning, backup, usage collection or webhook delivery
+            runs while the worker is down. Cell metrics are fetched through
+            it too.
+
+      - alert: StarMailMetricsDatabaseErrors
+        expr: starmail_metrics_scrape_error == 1
+        for: 5m
+        labels: {severity: critical, audience: platform}
+        annotations:
+          summary: The control plane cannot read its database
+          description: The database part of the metrics scrape has failed for 5 minutes.
+
+      - alert: StarMailJobQueueLag
+        expr: starmail_jobs_oldest_pending_age_seconds > 600
+        for: 10m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          summary: Jobs wait more than 10 minutes to start
+          description: >-
+            The oldest due job has waited {{ $value | humanizeDuration }}.
+            Check that the worker runs and is not stuck on one tenant.
+
+      - alert: StarMailJobQueueStalled
+        expr: starmail_jobs_oldest_pending_age_seconds > 3600
+        for: 5m
+        labels: {severity: critical, audience: platform}
+        annotations:
+          summary: Jobs have not started for more than an hour
+          description: The oldest due job has waited {{ $value | humanizeDuration }}.
+
+      - alert: StarMailJobsFailing
+        expr: sum by (kind) (starmail_jobs_failed_last_hour) > 0
+        labels: {severity: warning, audience: platform}
+        annotations:
+          summary: "{{ $labels.kind }} jobs ran out of attempts"
+          description: >-
+            {{ $value }} {{ $labels.kind }} job(s) failed for good in the last
+            hour. GET /v1/jobs/{id} shows the last error.
+
+      - alert: StarMailJobRunningLong
+        expr: starmail_jobs_longest_running_seconds > 3600
+        for: 5m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          summary: A job has been running for more than an hour
+          description: >-
+            Running for {{ $value | humanizeDuration }}. Large backups and
+            restores can take this long; anything else is stuck.
+
+      - alert: StarMailWebhookBacklog
+        expr: starmail_webhook_oldest_pending_age_seconds > 3600
+        for: 15m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          summary: Webhook deliveries are more than an hour behind
+          description: >-
+            {{ with query "starmail_webhook_deliveries_pending" }}{{ . | first | value }}{{ end }}
+            deliveries are pending; failing receivers retry for up to a day.
+
+      - alert: StarMailApiErrorRate
+        expr: |
+          (
+            sum(rate(starmail_http_requests_total{status=~"5.."}[5m]))
+              / sum(rate(starmail_http_requests_total[5m]))
+          ) > 0.05
+          and sum(rate(starmail_http_requests_total[5m])) > 0.1
+        for: 10m
+        labels: {severity: critical, audience: platform}
+        annotations:
+          summary: More than 5% of API requests fail
+          description: "{{ $value | humanizePercentage }} of requests answer 5xx."
+
+      - alert: StarMailApiLatency
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(starmail_http_request_duration_seconds_bucket{route!="/metrics"}[5m]))
+          ) > 1
+        for: 15m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          summary: API p95 latency is above one second
+          description: "p95 is {{ $value | humanizeDuration }}."
+
+      - alert: StarMailCellScrapeFailing
+        expr: up{job="starmail-cells"} == 0
+        for: 10m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          summary: "Cell metrics of {{ $labels.tenant }} are unavailable"
+          description: >-
+            The worker cannot fetch the metrics of tenant {{ $labels.tenant }}'s
+            cell: the cell is down, or its metrics credential is outdated (the
+            next usage collection sets it again).
+
+      - alert: StarMailCellMemoryHigh
+        # The development cells are limited to 1 GiB
+        # (STARMAIL_DOCKER_MEMORY_BYTES); keep this below that limit.
+        expr: stalwart_server_memory_bytes{job="starmail-cells"} > 900 * 1024 * 1024
+        for: 15m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          summary: "The cell of {{ $labels.tenant }} uses {{ $value | humanize1024 }}B of memory"
+          description: The cell is close to its memory limit and may be restarted by the kernel.
+
+      - alert: StarMailTenantFailed
+        expr: starmail_tenant_info{status="failed"} == 1
+        labels: {severity: warning, audience: platform}
+        annotations:
+          summary: "Tenant {{ $labels.tenant }} failed to provision"
+
+      - alert: StarMailTenantUsageStale
+        expr: |
+          time() - starmail_tenant_usage_observed_timestamp_seconds > 3 * 3600
+          and on (tenant_id) starmail_tenant_info{status="active"} == 1
+        for: 15m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          summary: "Usage of {{ $labels.tenant }} has not been collected for 3 hours"
+          description: Quota decisions use the last sample; check collect_usage jobs.
+
+  - name: starmail-tenants
+    rules:
+      - alert: StarMailTenantCellNotReady
+        expr: |
+          starmail_tenant_cell_ready == 0
+          and on (tenant_id) starmail_tenant_info{status="active"} == 1
+        for: 10m
+        labels: {severity: critical, audience: tenant}
+        annotations:
+          summary: Mail service is unavailable
+          description: >-
+            The mail server of {{ $labels.tenant }} is not ready. StarMail
+            operators have been notified.
+
+      - alert: StarMailTenantStorageSoftLimit
+        expr: starmail_tenant_storage_used_bytes > starmail_tenant_storage_soft_limit_bytes
+        for: 30m
+        labels: {severity: warning, audience: tenant}
+        annotations:
+          summary: Storage is close to the quota
+          description: >-
+            {{ $value | humanize1024 }}B used, above the warning threshold.
+            Delete mail, lower mailbox quotas or ask for a larger plan.
+
+      - alert: StarMailTenantStorageQuotaReached
+        expr: starmail_tenant_storage_used_bytes >= starmail_tenant_storage_limit_bytes
+        for: 15m
+        labels: {severity: critical, audience: tenant}
+        annotations:
+          summary: Storage quota reached
+          description: >-
+            {{ $value | humanize1024 }}B used: the storage quota is reached and
+            no mailbox can be added or enlarged.
+
+      - alert: StarMailTenantMailboxQuotaReached
+        expr: |
+          starmail_tenant_mailboxes >= starmail_tenant_mailbox_limit
+          and starmail_tenant_mailbox_limit > 0
+        for: 1h
+        labels: {severity: info, audience: tenant}
+        annotations:
+          summary: Mailbox quota reached
+          description: "All {{ $value }} mailboxes of the plan are in use."
+
+      - alert: StarMailTenantSignInFailures
+        expr: |
+          sum by (tenant, tenant_id) (rate(stalwart_auth_failed_total{job="starmail-cells"}[10m])) > 1
+        for: 10m
+        labels: {severity: warning, audience: tenant}
+        annotations:
+          summary: Many failed sign-ins
+          description: >-
+            {{ $value | printf "%.1f" }} failed sign-ins per second for 10 minutes,
+            which looks like password guessing. Consider single sign-on or
+            reviewing the users concerned.
+
+      - alert: StarMailTenantBackupOverdue
+        expr: |
+          starmail_tenant_last_backup_age_seconds
+            > 2 * starmail_tenant_backup_interval_seconds + 3600
+          and on (tenant_id) starmail_tenant_backup_enabled == 1
+        for: 15m
+        labels: {severity: warning, audience: tenant}
+        annotations:
+          summary: Scheduled backups are overdue
+          description: >-
+            The last completed backup is {{ $value | humanizeDuration }} old,
+            more than twice the backup interval.
+
+      - alert: StarMailTenantBackupMissing
+        expr: |
+          starmail_tenant_backup_enabled == 1
+          unless on (tenant_id) starmail_tenant_last_backup_age_seconds
+        for: 3h
+        labels: {severity: warning, audience: tenant}
+        annotations:
+          summary: No backup has completed yet
+          description: Scheduled backups are enabled but none has completed in 3 hours.

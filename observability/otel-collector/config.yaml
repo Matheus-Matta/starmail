@@ -1,0 +1,61 @@
+# OpenTelemetry Collector for StarMail metrics (profile "otel" of
+# compose.control-plane.yml): scrapes the same endpoints as Prometheus,
+# cells included through the worker's service discovery, and exports them as
+# OTLP. The development pipeline only logs a summary (debug exporter); to
+# send them to an OTLP backend, uncomment `otlphttp` and add it to the
+# pipeline's exporters.
+#
+# Check: otelcol-contrib validate --config=config.yaml
+
+receivers:
+  prometheus:
+    config:
+      global:
+        scrape_interval: 30s
+      scrape_configs:
+        - job_name: starmail-control-plane
+          authorization:
+            credentials: ${env:STARMAIL_METRICS_TOKEN}
+          static_configs:
+            - targets: ["control-plane-api:8088"]
+        - job_name: starmail-worker
+          authorization:
+            credentials: ${env:STARMAIL_METRICS_TOKEN}
+          static_configs:
+            - targets: ["control-plane-worker:9187"]
+        - job_name: starmail-cells
+          scrape_interval: 60s
+          scrape_timeout: 15s
+          authorization:
+            credentials: ${env:STARMAIL_METRICS_TOKEN}
+          http_sd_configs:
+            - url: http://control-plane-worker:9187/metrics/targets
+              refresh_interval: 60s
+              authorization:
+                credentials: ${env:STARMAIL_METRICS_TOKEN}
+          relabel_configs:
+            - source_labels: [tenant]
+              target_label: instance
+
+processors:
+  batch: {}
+  resource:
+    attributes:
+      - key: service.namespace
+        value: starmail
+        action: upsert
+
+exporters:
+  debug:
+    verbosity: basic
+  # otlphttp:
+  #   endpoint: https://otlp.example.com
+  #   headers:
+  #     authorization: Bearer ${env:OTLP_TOKEN}
+
+service:
+  pipelines:
+    metrics:
+      receivers: [prometheus]
+      processors: [resource, batch]
+      exporters: [debug]

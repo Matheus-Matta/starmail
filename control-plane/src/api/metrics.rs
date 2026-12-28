@@ -1,0 +1,383 @@
+//! `GET /metrics`: the API's Prometheus metrics.
+//!
+//! Request metrics come from the middleware; the rest is read from the
+//! database at scrape time, so one API instance answers for the whole
+//! control plane: tenants, the job and webhook queues, alerts, and a set of
+//! per-tenant gauges (labels `tenant` = slug and `tenant_id`) for capacity,
+//! cell state, backups and legal holds. Worker execution metrics and the
+//! cells' own metrics are served by the worker (`STARMAIL_METRICS_BIND`).
+//!
+//! Per-tenant series: about a dozen per tenant. A database failure is not a
+//! scrape failure: the request metrics are still returned, with
+//! `starmail_metrics_scrape_error 1`.
+
+use std::time::{Duration, Instant};
+
+use axum::{extract::State, http::HeaderMap, response::Response};
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
+use crate::metrics::{self, Family};
+
+use super::AppState;
+
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+const TENANT_STATUSES: [&str; 5] = ["provisioning", "active", "suspended", "deleting", "failed"];
+
+pub async fn scrape(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = metrics::check(&headers, state.metrics_token.as_deref()) {
+        return response;
+    }
+    let started = Instant::now();
+    let mut out = String::with_capacity(16 * 1024);
+    Family::gauge(
+        &mut out,
+        "starmail_build_info",
+        "Control plane build; the value is always 1.",
+    )
+    .sample(&[("version", env!("CARGO_PKG_VERSION"))], 1.0);
+    state.http_metrics.render(&mut out);
+
+    let error = match tokio::time::timeout(QUERY_TIMEOUT, database_metrics(&state, &mut out)).await
+    {
+        Ok(Ok(())) => false,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "metrics database query failed");
+            true
+        }
+        Err(_) => {
+            tracing::warn!("metrics database query timed out");
+            true
+        }
+    };
+    Family::gauge(
+        &mut out,
+        "starmail_metrics_scrape_error",
+        "1 when the database part of this scrape failed.",
+    )
+    .sample(&[], if error { 1.0 } else { 0.0 });
+    Family::gauge(
+        &mut out,
+        "starmail_metrics_scrape_duration_seconds",
+        "Time spent producing this scrape.",
+    )
+    .sample(&[], started.elapsed().as_secs_f64());
+    metrics::respond(out)
+}
+
+#[derive(sqlx::FromRow)]
+struct TenantRow {
+    id: Uuid,
+    slug: String,
+    status: String,
+    plan: String,
+    max_storage_bytes: Option<i64>,
+    soft_limit_percent: Option<i32>,
+    max_mailboxes: Option<i32>,
+    storage_used: Option<i64>,
+    usage_observed_at: Option<DateTime<Utc>>,
+    mailboxes: i64,
+    cell_status: Option<String>,
+    backup_enabled: bool,
+    backup_interval_hours: i32,
+    last_backup_age: Option<f64>,
+    holds: i64,
+    alerts_firing: i64,
+}
+
+/// Write into `out` only once every query succeeded, so a failure never
+/// leaves half a metric family.
+async fn database_metrics(state: &AppState, out: &mut String) -> Result<(), sqlx::Error> {
+    let mut body = String::with_capacity(16 * 1024);
+    let pool = &state.pool;
+
+    let tenants: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT status, count(*) FROM tenants WHERE status <> 'deleted' GROUP BY status",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut family = Family::gauge(&mut body, "starmail_tenants", "Tenants by status.");
+    for status in TENANT_STATUSES {
+        let count = tenants
+            .iter()
+            .find(|(name, _)| name == status)
+            .map_or(0, |(_, count)| *count);
+        family.sample(&[("status", status)], count as f64);
+    }
+
+    let queue: Vec<(String, String, i64)> = sqlx::query_as(
+        r#"
+        SELECT kind, status, count(*) FROM jobs
+        WHERE status IN ('pending', 'running')
+        GROUP BY kind, status ORDER BY kind, status
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_jobs",
+        "Jobs waiting or running, by kind and status.",
+    );
+    for (kind, status, count) in &queue {
+        family.sample(&[("kind", kind), ("status", status)], *count as f64);
+    }
+    let (oldest, running_longest): (f64, f64) = sqlx::query_as(
+        r#"
+        SELECT
+            COALESCE(EXTRACT(EPOCH FROM now() - min(available_at)
+                FILTER (WHERE status = 'pending' AND available_at <= now())), 0)::float8,
+            COALESCE(EXTRACT(EPOCH FROM now()
+                - min(locked_at) FILTER (WHERE status = 'running')), 0)::float8
+        FROM jobs WHERE status IN ('pending', 'running')
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+    Family::gauge(
+        &mut body,
+        "starmail_jobs_oldest_pending_age_seconds",
+        "Age of the oldest job due and not yet started (queue lag).",
+    )
+    .sample(&[], oldest);
+    Family::gauge(
+        &mut body,
+        "starmail_jobs_longest_running_seconds",
+        "How long the oldest running job has been running.",
+    )
+    .sample(&[], running_longest);
+    let failed: Vec<(String, i64)> = sqlx::query_as(
+        r#"
+        SELECT kind, count(*) FROM jobs
+        WHERE status = 'failed' AND updated_at > now() - interval '1 hour'
+        GROUP BY kind ORDER BY kind
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_jobs_failed_last_hour",
+        "Jobs that ran out of attempts in the last hour, by kind.",
+    );
+    for (kind, count) in &failed {
+        family.sample(&[("kind", kind)], *count as f64);
+    }
+
+    let (pending, pending_age, failed_day): (i64, f64, i64) = sqlx::query_as(
+        r#"
+        SELECT
+            count(*) FILTER (WHERE status = 'pending'),
+            COALESCE(EXTRACT(EPOCH FROM now()
+                - min(created_at) FILTER (WHERE status = 'pending')), 0)::float8,
+            count(*) FILTER (WHERE status = 'failed' AND updated_at > now() - interval '1 day')
+        FROM webhook_deliveries
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+    Family::gauge(
+        &mut body,
+        "starmail_webhook_deliveries_pending",
+        "Webhook deliveries not yet delivered (including retries).",
+    )
+    .sample(&[], pending as f64);
+    Family::gauge(
+        &mut body,
+        "starmail_webhook_oldest_pending_age_seconds",
+        "Age of the oldest webhook delivery not yet delivered.",
+    )
+    .sample(&[], pending_age);
+    Family::gauge(
+        &mut body,
+        "starmail_webhook_deliveries_failed_last_day",
+        "Webhook deliveries abandoned after every retry in the last day.",
+    )
+    .sample(&[], failed_day as f64);
+
+    let alerts: Vec<(String, String, i64)> = sqlx::query_as(
+        r#"
+        SELECT audience, severity, count(*) FROM alerts
+        WHERE status = 'firing' GROUP BY audience, severity ORDER BY audience, severity
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_alerts_firing",
+        "Alerts received from Alertmanager and still firing.",
+    );
+    for (audience, severity, count) in &alerts {
+        family.sample(
+            &[("audience", audience), ("severity", severity)],
+            *count as f64,
+        );
+    }
+
+    // Finished migrations are kept; only the live ones are counted by
+    // status, so the family stays small.
+    let migrations: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT status, count(*) FROM mail_migrations WHERE status IN ('queued', 'running') GROUP BY status",
+    )
+    .fetch_all(pool)
+    .await?;
+    let failed_migrations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mail_migrations WHERE status = 'failed' AND finished_at > now() - interval '1 day'",
+    )
+    .fetch_one(pool)
+    .await?;
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_mail_migrations",
+        "Mail migrations queued or running, and failed in the last day.",
+    );
+    for status in ["queued", "running"] {
+        let count = migrations
+            .iter()
+            .find(|(name, _)| name == status)
+            .map_or(0, |(_, count)| *count);
+        family.sample(&[("status", status)], count as f64);
+    }
+    family.sample(&[("status", "failed_last_day")], failed_migrations as f64);
+
+    let rows = sqlx::query_as::<_, TenantRow>(
+        r#"
+        SELECT t.id, t.slug, t.status, t.plan,
+               q.max_storage_bytes, q.soft_limit_percent, q.max_mailboxes,
+               usage.value AS storage_used, usage.observed_at AS usage_observed_at,
+               (SELECT count(*) FROM mailboxes m
+                 WHERE m.tenant_id = t.id AND m.status NOT IN ('deleted', 'deleting')) AS mailboxes,
+               c.status AS cell_status,
+               COALESCE((t.backup_policy->>'enabled')::boolean, false) AS backup_enabled,
+               COALESCE((t.backup_policy->>'intervalHours')::int, 24) AS backup_interval_hours,
+               (SELECT EXTRACT(EPOCH FROM now() - max(b.completed_at))::float8 FROM backups b
+                 WHERE b.tenant_id = t.id AND b.status = 'completed') AS last_backup_age,
+               (SELECT count(*) FROM legal_holds h
+                 WHERE h.tenant_id = t.id AND h.released_at IS NULL) AS holds,
+               (SELECT count(*) FROM alerts a
+                 WHERE a.tenant_id = t.id AND a.status = 'firing' AND a.audience = 'tenant')
+                 AS alerts_firing
+        FROM tenants t
+        LEFT JOIN tenant_quotas q ON q.tenant_id = t.id
+        LEFT JOIN cells c ON c.tenant_id = t.id
+        LEFT JOIN LATERAL (
+            SELECT s.value, s.observed_at FROM usage_samples s
+            WHERE s.tenant_id = t.id AND s.metric = 'tenant_storage_bytes'
+            ORDER BY s.observed_at DESC LIMIT 1
+        ) usage ON true
+        WHERE t.status <> 'deleted'
+        ORDER BY t.slug
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    write_tenant_metrics(&mut body, &rows);
+
+    out.push_str(&body);
+    Ok(())
+}
+
+fn write_tenant_metrics(out: &mut String, rows: &[TenantRow]) {
+    let ids: Vec<String> = rows.iter().map(|row| row.id.to_string()).collect();
+    let labels = |index: usize| {
+        [
+            ("tenant", rows[index].slug.as_str()),
+            ("tenant_id", ids[index].as_str()),
+        ]
+    };
+
+    let mut family = Family::gauge(
+        out,
+        "starmail_tenant_info",
+        "One series per tenant with its status and plan; the value is always 1.",
+    );
+    for (index, row) in rows.iter().enumerate() {
+        let [tenant, tenant_id] = labels(index);
+        family.sample(
+            &[
+                tenant,
+                tenant_id,
+                ("status", &row.status),
+                ("plan", &row.plan),
+            ],
+            1.0,
+        );
+    }
+
+    type Getter = fn(&TenantRow) -> Option<f64>;
+    let gauges: [(&str, &str, Getter); 12] = [
+        (
+            "starmail_tenant_storage_used_bytes",
+            "Storage used by the tenant at the last usage collection.",
+            |row| row.storage_used.map(|value| value as f64),
+        ),
+        (
+            "starmail_tenant_storage_limit_bytes",
+            "The tenant's storage quota.",
+            |row| row.max_storage_bytes.map(|value| value as f64),
+        ),
+        (
+            "starmail_tenant_storage_soft_limit_bytes",
+            "Storage above which the tenant is warned (soft limit).",
+            |row| Some((row.max_storage_bytes? / 100 * i64::from(row.soft_limit_percent?)) as f64),
+        ),
+        (
+            "starmail_tenant_usage_observed_timestamp_seconds",
+            "When the tenant's usage was last collected (Unix time).",
+            |row| row.usage_observed_at.map(|at| at.timestamp() as f64),
+        ),
+        (
+            "starmail_tenant_mailboxes",
+            "Mailboxes of the tenant, deleted ones excluded.",
+            |row| Some(row.mailboxes as f64),
+        ),
+        (
+            "starmail_tenant_mailbox_limit",
+            "The tenant's mailbox quota.",
+            |row| row.max_mailboxes.map(f64::from),
+        ),
+        (
+            "starmail_tenant_cell_ready",
+            "1 when the tenant's cell is ready, 0 otherwise (absent without a cell).",
+            |row| {
+                row.cell_status
+                    .as_deref()
+                    .map(|status| if status == "ready" { 1.0 } else { 0.0 })
+            },
+        ),
+        (
+            "starmail_tenant_backup_enabled",
+            "1 when scheduled backups are enabled for the tenant.",
+            |row| Some(if row.backup_enabled { 1.0 } else { 0.0 }),
+        ),
+        (
+            "starmail_tenant_backup_interval_seconds",
+            "The tenant's scheduled backup interval.",
+            |row| Some(f64::from(row.backup_interval_hours) * 3600.0),
+        ),
+        (
+            "starmail_tenant_last_backup_age_seconds",
+            "Time since the tenant's last completed backup (absent without one).",
+            |row| row.last_backup_age,
+        ),
+        (
+            "starmail_tenant_legal_holds_active",
+            "Legal holds in force for the tenant.",
+            |row| Some(row.holds as f64),
+        ),
+        (
+            "starmail_tenant_alerts_firing",
+            "Tenant-facing alerts firing for the tenant.",
+            |row| Some(row.alerts_firing as f64),
+        ),
+    ];
+    for (name, help, get) in gauges {
+        let mut family = Family::gauge(out, name, help);
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(value) = get(row) {
+                family.sample(&labels(index), value);
+            }
+        }
+    }
+}

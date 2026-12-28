@@ -1,0 +1,5889 @@
+//! PostgreSQL-backed integration tests.
+//!
+//! Run with:
+//! `TEST_DATABASE_URL=postgres://starmail:starmail@localhost:54329/starmail_test cargo test --test api -- --ignored`
+//!
+//! The tests truncate every table, so point them at a dedicated database.
+
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use serde_json::{Value, json};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use starmail_control_plane::{
+    api::{self, AppState},
+    auth::Authenticator,
+    config::{CellPublicUrl, MailConfig},
+    crypto::SecretBox,
+    dns::DomainVerifier,
+    provisioner::Provisioner,
+    worker::Worker,
+};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const ADMIN: &str = "integration-platform-admin-token-0000000000000000";
+const ACME_OPERATOR: &str = "integration-acme-operator-token-000000000000000";
+const BETA_AUDITOR: &str = "integration-beta-auditor-token-0000000000000000";
+const ACME_ADMIN: &str = "integration-acme-tenant-admin-token-00000000000";
+const SUPPORT: &str = "integration-platform-support-token-000000000000";
+const METRICS_TOKEN: &str = "integration-metrics-token-00000000000000000000";
+const EDGE_TOKEN: &str = "integration-edge-token-000000000000000000000000";
+const ALERTMANAGER_TOKEN: &str = "integration-alertmanager-token-000000000000000";
+const MASTER_KEY: &str = "4f1c2a9e7b3d5f6a8c0e1d2b3a4c5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f";
+
+/// Tests share one database, so they run one at a time.
+fn serial() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+struct Harness {
+    pool: PgPool,
+    app: Router,
+    secrets: SecretBox,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let database_url = std::env::var("TEST_DATABASE_URL")
+            .expect("TEST_DATABASE_URL is required for this ignored integration test");
+        let pool = PgPoolOptions::new()
+            .max_connections(20)
+            .connect(&database_url)
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query(
+            r#"TRUNCATE idempotency_keys, audit_events, role_bindings, cells, jobs,
+               mailboxes, domains, tenant_secrets, tenant_quotas, usage_samples,
+               webhook_deliveries, webhook_endpoints, scim_tokens, alerts, mail_migrations,
+               tenants
+               RESTART IDENTITY CASCADE"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let secrets = SecretBox::from_hex(MASTER_KEY).unwrap();
+        let auth = Authenticator::Dev {
+            admin_token: Arc::from(ADMIN),
+            actor_tokens: Arc::from(vec![
+                (ACME_OPERATOR.to_owned(), "oidc|acme-operator".to_owned()),
+                (BETA_AUDITOR.to_owned(), "oidc|beta-auditor".to_owned()),
+                (ACME_ADMIN.to_owned(), "oidc|acme-admin".to_owned()),
+                (SUPPORT.to_owned(), "oidc|support".to_owned()),
+            ]),
+        };
+        // Webhook receivers in these tests listen on loopback.
+        let app = api::router(
+            AppState::with_auth(pool.clone(), auth, secrets.clone())
+                .with_private_webhooks(true)
+                .with_cell_public_url(
+                    CellPublicUrl::parse("https://{slug}.mail.example.test", false).unwrap(),
+                )
+                .with_metrics_token(Some(METRICS_TOKEN.to_owned()))
+                .with_alertmanager_token(Some(ALERTMANAGER_TOKEN.to_owned()))
+                // Migration sources in these tests listen on loopback.
+                .with_insecure_migrations(true)
+                .with_mail(
+                    MailConfig {
+                        hostname: Some("mx.starmail.test".to_owned()),
+                        ..MailConfig::default()
+                    },
+                    Some(EDGE_TOKEN.to_owned()),
+                    DomainVerifier::AcceptAll,
+                ),
+        );
+        Self { pool, app, secrets }
+    }
+
+    fn worker(&self, id: &str) -> Worker {
+        Worker::new(
+            self.pool.clone(),
+            id.to_owned(),
+            Duration::from_millis(10),
+            3,
+            Provisioner::Mock,
+            self.secrets.clone(),
+            DomainVerifier::AcceptAll,
+        )
+    }
+
+    fn spawn_worker(&self, id: &str) -> tokio::task::JoinHandle<()> {
+        let worker = self
+            .worker(id)
+            .with_usage_interval(Duration::from_millis(200))
+            .with_private_webhooks(true);
+        tokio::spawn(async move {
+            let _ = worker.run().await;
+        })
+    }
+
+    async fn call(
+        &self,
+        token: Option<&str>,
+        method: &str,
+        uri: &str,
+        key: Option<&str>,
+        if_match: Option<i64>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        if let Some(key) = key {
+            builder = builder.header("idempotency-key", key);
+        }
+        if let Some(version) = if_match {
+            builder = builder.header("if-match", format!("\"{version}\""));
+        }
+        let body = match body {
+            Some(value) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(serde_json::to_vec(&value).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .app
+            .clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// Like `call`, for responses that are not JSON.
+    async fn call_raw(
+        &self,
+        token: &str,
+        uri: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let request = Request::builder()
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        (status, headers, bytes.to_vec())
+    }
+
+    async fn admin(
+        &self,
+        method: &str,
+        uri: &str,
+        key: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        self.call(Some(ADMIN), method, uri, key, None, body).await
+    }
+
+    async fn admin_with_version(
+        &self,
+        method: &str,
+        uri: &str,
+        key: &str,
+        version: i64,
+    ) -> (StatusCode, Value) {
+        self.call(Some(ADMIN), method, uri, Some(key), Some(version), None)
+            .await
+    }
+
+    async fn create_tenant(&self, key: &str, slug: &str) -> String {
+        let (status, body) = self
+            .admin(
+                "POST",
+                "/v1/tenants",
+                Some(key),
+                Some(json!({"slug": slug, "displayName": slug, "plan": "business"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body["data"]["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn create_domain(&self, tenant: &str, name: &str) -> String {
+        let (status, body) = self
+            .admin(
+                "POST",
+                &format!("/v1/tenants/{tenant}/domains"),
+                Some(&format!("domain-{name}")),
+                Some(json!({"name": name})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["meta"]["dnsRecord"]["name"], "_starmail-verification");
+        body["data"]["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn create_mailbox(&self, tenant: &str, domain: &str, local: &str) -> (StatusCode, Value) {
+        self.admin(
+            "POST",
+            &format!("/v1/tenants/{tenant}/mailboxes"),
+            Some(&format!("mailbox-{tenant}-{local}")),
+            Some(json!({
+                "domainId": domain,
+                "localPart": local,
+                "displayName": local,
+                "password": format!("Sup3r-Secret-{local}-Passw0rd"),
+                "quotaBytes": 1073741824_i64
+            })),
+        )
+        .await
+    }
+
+    async fn bind(&self, actor: &str, tenant: &str, role: &str) {
+        let (status, body) = self
+            .admin(
+                "POST",
+                "/v1/role-bindings",
+                Some(&format!("bind-{}-{tenant}-{role}", actor.replace('|', "-"))),
+                Some(json!({"actorId": actor, "tenantId": tenant, "role": role})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    async fn version(&self, uri: &str) -> i64 {
+        let (status, body) = self.admin("GET", uri, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        body["data"]["version"].as_i64().unwrap()
+    }
+
+    async fn wait_for(&self, description: &str, sql: &str, bind: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let done = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(sql.to_owned()))
+                .bind(bind)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+            if done {
+                return;
+            }
+            if tokio::time::Instant::now() > deadline {
+                let jobs: Vec<(String, String, Option<String>)> =
+                    sqlx::query_as("SELECT kind, status, last_error FROM jobs ORDER BY created_at")
+                        .fetch_all(&self.pool)
+                        .await
+                        .unwrap();
+                panic!("timed out waiting for {description}; jobs: {jobs:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn wait_mailbox(&self, id: &str, status: &str) {
+        self.wait_for(
+            &format!("mailbox {id} to become {status}"),
+            &format!("SELECT EXISTS (SELECT 1 FROM mailboxes WHERE id = $1::uuid AND status = '{status}')"),
+            id,
+        )
+        .await;
+    }
+
+    async fn wait_tenant(&self, id: &str, status: &str) {
+        self.wait_for(
+            &format!("tenant {id} to become {status}"),
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM tenants WHERE id = $1::uuid AND status = '{status}')"
+            ),
+            id,
+        )
+        .await;
+    }
+
+    async fn wait_idle(&self, tenant: &str) {
+        self.wait_for(
+            "tenant jobs to drain",
+            r#"SELECT NOT EXISTS (
+                SELECT 1 FROM jobs WHERE tenant_id = $1::uuid
+                  AND status IN ('pending', 'running') AND kind <> 'collect_usage')"#,
+            tenant,
+        )
+        .await;
+    }
+}
+
+/// Phase 1 exit criterion: two tenants, one domain and two users each, and
+/// no credential or API request from one tenant reaches the other.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn two_tenants_are_provisioned_and_fully_isolated() {
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let worker_a = h.spawn_worker("integration-a");
+    let worker_b = h.spawn_worker("integration-b");
+
+    let (status, _) = h.call(None, "GET", "/v1/tenants", None, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = h
+        .call(
+            Some("not-a-valid-token-but-long-enough-000000"),
+            "GET",
+            "/v1/tenants",
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let acme = h.create_tenant("tenant-acme", "acme-test").await;
+    // Idempotent replay and key reuse with a different payload.
+    let (status, replay) = h
+        .admin(
+            "POST",
+            "/v1/tenants",
+            Some("tenant-acme"),
+            Some(json!({"slug": "acme-test", "displayName": "acme-test", "plan": "business"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(replay["data"]["id"], acme.as_str());
+    let (status, reused) = h
+        .admin(
+            "POST",
+            "/v1/tenants",
+            Some("tenant-acme"),
+            Some(json!({"slug": "changed", "displayName": "Changed"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reused["error"]["code"], "idempotency_key_reused");
+    let beta = h.create_tenant("tenant-beta", "beta-test").await;
+
+    let acme_domain = h.create_domain(&acme, "mail.acme-test.example").await;
+    let beta_domain = h.create_domain(&beta, "mail.beta-test.example").await;
+    let (status, duplicate) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{beta}/domains"),
+            Some("steal-acme-domain"),
+            Some(json!({"name": "MAIL.acme-test.example."})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
+
+    h.wait_for(
+        "both domains to be provisioned",
+        "SELECT count(*) = 2 FROM domains WHERE status = 'active' AND $1 = $1",
+        "",
+    )
+    .await;
+
+    let mut mailboxes = Vec::new();
+    for (tenant, domain) in [(&acme, &acme_domain), (&beta, &beta_domain)] {
+        for local in ["alice", "bob"] {
+            let (status, body) = h.create_mailbox(tenant, domain, local).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            mailboxes.push((
+                tenant.clone(),
+                body["data"]["id"].as_str().unwrap().to_owned(),
+            ));
+        }
+    }
+    for (_, id) in &mailboxes {
+        h.wait_mailbox(id, "active").await;
+    }
+    let beta_mailbox = &mailboxes[2].1;
+
+    // Passwords never persist in plaintext anywhere, and sealed payloads are
+    // wiped once applied.
+    let leaked = sqlx::query_scalar::<_, i64>(
+        r#"
+        SELECT (SELECT count(*) FROM jobs WHERE payload::text LIKE '%Sup3r-Secret%')
+             + (SELECT count(*) FROM idempotency_keys WHERE response_body::text LIKE '%Sup3r-Secret%')
+             + (SELECT count(*) FROM audit_events WHERE metadata::text LIKE '%Sup3r-Secret%')
+        "#,
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(leaked, 0);
+    let unwiped = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM jobs WHERE status = 'succeeded' AND payload <> '{}'::jsonb",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(unwiped, 0);
+    let secrets = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM tenant_secrets WHERE purpose = 'cell_admin' AND sealed LIKE 'v1.%'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(secrets, 2, "each tenant has its own sealed cell credential");
+
+    h.bind("oidc|acme-operator", &acme, "tenant_operator").await;
+    h.bind("oidc|beta-auditor", &beta, "tenant_auditor").await;
+
+    // /v1/me reports each actor's own bindings and nothing else.
+    let (status, me) = h.call(Some(ADMIN), "GET", "/v1/me", None, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["data"]["platformAdmin"], true);
+    let (status, me) = h
+        .call(Some(BETA_AUDITOR), "GET", "/v1/me", None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["data"]["actorId"], "oidc|beta-auditor");
+    assert_eq!(me["data"]["platformAdmin"], false);
+    assert_eq!(
+        me["data"]["tenants"],
+        json!([{
+            "tenantId": beta,
+            "roles": ["tenant_auditor"],
+            "permissions": ["read_tenant", "view_jobs", "view_audit", "view_usage"],
+            "breakGlass": null,
+        }])
+    );
+    let (status, _) = h.call(None, "GET", "/v1/me", None, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let op = Some(ACME_OPERATOR);
+
+    // Own tenant works.
+    let (status, own) = h
+        .call(
+            op,
+            "GET",
+            &format!("/v1/tenants/{acme}/mailboxes"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(own["data"].as_array().unwrap().len(), 2);
+    let (status, listed) = h.call(op, "GET", "/v1/tenants", None, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["data"][0]["id"], acme.as_str());
+
+    // Other tenant: denied at the route layer.
+    for uri in [
+        format!("/v1/tenants/{beta}"),
+        format!("/v1/tenants/{beta}/mailboxes"),
+        format!("/v1/tenants/{beta}/domains"),
+        format!("/v1/tenants/{beta}/usage"),
+        format!("/v1/jobs?tenantId={beta}"),
+        format!("/v1/audit-events?tenantId={beta}"),
+        "/v1/audit-events".to_owned(),
+        "/v1/jobs".to_owned(),
+    ] {
+        let (status, _) = h.call(op, "GET", &uri, None, None, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+    }
+    let (status, _) = h
+        .call(
+            op,
+            "POST",
+            &format!("/v1/tenants/{beta}/mailboxes"),
+            Some("op-into-beta"),
+            None,
+            Some(json!({"domainId": beta_domain, "localPart": "mallory", "password": "Mallory-Password-123"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Other tenant's object ids through an authorised tenant path: denied at
+    // the repository layer and indistinguishable from a missing object.
+    let (status, _) = h
+        .call(
+            op,
+            "GET",
+            &format!("/v1/tenants/{acme}/mailboxes/{beta_mailbox}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = h
+        .call(
+            op,
+            "GET",
+            &format!("/v1/tenants/{acme}/domains/{beta_domain}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = h
+        .call(
+            op,
+            "POST",
+            &format!("/v1/tenants/{acme}/mailboxes"),
+            Some("cross-domain"),
+            None,
+            Some(json!({"domainId": beta_domain, "localPart": "mallory", "password": "Mallory-Password-123"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = h
+        .call(
+            op,
+            "POST",
+            &format!("/v1/tenants/{acme}/mailboxes/{beta_mailbox}/disable"),
+            Some("cross-disable"),
+            Some(1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Role limits inside the own tenant.
+    let (status, _) = h
+        .call(
+            op,
+            "GET",
+            &format!("/v1/audit-events?tenantId={acme}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "operators cannot read audit");
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, _) = h
+        .call(
+            op,
+            "POST",
+            &format!("/v1/tenants/{acme}/suspend"),
+            Some("op-suspend"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "operators cannot change lifecycle"
+    );
+    let (status, _) = h
+        .call(
+            op,
+            "POST",
+            "/v1/role-bindings",
+            Some("op-escalate"),
+            None,
+            Some(
+                json!({"actorId": "oidc|acme-operator", "tenantId": acme, "role": "tenant_admin"}),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no self-escalation");
+
+    let auditor = Some(BETA_AUDITOR);
+    let (status, audit) = h
+        .call(
+            auditor,
+            "GET",
+            &format!("/v1/audit-events?tenantId={beta}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        audit["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["tenantId"] == beta.as_str())
+    );
+    let (status, _) = h
+        .call(
+            auditor,
+            "POST",
+            &format!("/v1/tenants/{beta}/mailboxes"),
+            Some("auditor-write"),
+            None,
+            Some(json!({"domainId": beta_domain, "localPart": "eve", "password": "Auditor-Password-123"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "auditors are read-only");
+
+    // Stale session: a revoked binding takes effect on the next request.
+    sqlx::query("DELETE FROM role_bindings WHERE actor_id = 'oidc|acme-operator'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, _) = h
+        .call(
+            op,
+            "GET",
+            &format!("/v1/tenants/{acme}/mailboxes"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    worker_a.abort();
+    worker_b.abort();
+}
+
+/// Lifecycle, optimistic concurrency, quotas under concurrency, metering and
+/// destruction.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn lifecycle_concurrency_quotas_and_deletion() {
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let worker = h.spawn_worker("integration-lifecycle");
+
+    let acme = h.create_tenant("tenant-acme-life", "acme-life").await;
+    let domain = h.create_domain(&acme, "acme-life.example").await;
+    h.wait_for(
+        "domain to be active",
+        "SELECT EXISTS (SELECT 1 FROM domains WHERE id = $1::uuid AND status = 'active')",
+        &domain,
+    )
+    .await;
+    let (_, created) = h.create_mailbox(&acme, &domain, "carol").await;
+    let carol = created["data"]["id"].as_str().unwrap().to_owned();
+    h.wait_mailbox(&carol, "active").await;
+    let carol_uri = format!("/v1/tenants/{acme}/mailboxes/{carol}");
+
+    // Optimistic concurrency.
+    let (status, _) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("{carol_uri}/disable"),
+            Some("disable-no-if-match"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    let version = h.version(&carol_uri).await;
+    let (status, stale) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("{carol_uri}/disable"),
+            Some("disable-stale"),
+            Some(version - 1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(stale["error"]["details"]["currentVersion"], version);
+    let (status, disabled) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("{carol_uri}/disable"),
+            Some("disable-ok"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{disabled}");
+    assert_eq!(disabled["data"]["status"], "disabled");
+    // Replay with the same key returns the original response even though the
+    // version has moved on.
+    let (status, replayed) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("{carol_uri}/disable"),
+            Some("disable-ok"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(replayed, disabled);
+    let version = h.version(&carol_uri).await;
+    let (status, _) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("{carol_uri}/enable"),
+            Some("enable"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let version = h.version(&carol_uri).await;
+    let (status, _) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("{carol_uri}/rotate-credentials"),
+            Some("rotate-carol"),
+            Some(version),
+            Some(json!({"password": "Brand-New-Passw0rd-2026"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    h.wait_idle(&acme).await;
+    let applied: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_events WHERE resource_type = 'job' AND action LIKE 'mailbox.%_applied' ORDER BY created_at",
+    )
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        applied,
+        [
+            "mailbox.disable_applied",
+            "mailbox.enable_applied",
+            "mailbox.credentials_applied"
+        ],
+        "per-tenant job ordering is preserved"
+    );
+
+    // Quotas hold under concurrent provisioning.
+    let quota_version = h.version(&format!("/v1/tenants/{acme}/quota")).await;
+    let (status, quota) = h
+        .call(
+            Some(ADMIN),
+            "PUT",
+            &format!("/v1/tenants/{acme}/quota"),
+            Some("quota-3"),
+            Some(quota_version),
+            Some(json!({
+                "maxDomains": 2, "maxMailboxes": 3,
+                "maxStorageBytes": 10_i64 * 1073741824, "defaultMailboxQuotaBytes": 1073741824_i64
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{quota}");
+    let attempts = (0..8).map(|index| {
+        let h = &h;
+        let acme = &acme;
+        let domain = &domain;
+        async move {
+            h.create_mailbox(acme, domain, &format!("burst{index}"))
+                .await
+        }
+    });
+    let results = futures_util::future::join_all(attempts).await;
+    let created = results
+        .iter()
+        .filter(|(status, _)| *status == StatusCode::CREATED)
+        .count();
+    let rejected = results
+        .iter()
+        .filter(|(status, body)| {
+            *status == StatusCode::UNPROCESSABLE_ENTITY && body["error"]["code"] == "quota_exceeded"
+        })
+        .count();
+    assert_eq!(
+        created, 2,
+        "exactly the remaining quota is allocated: {results:?}"
+    );
+    assert_eq!(rejected, 6);
+    let (_, usage) = h
+        .admin("GET", &format!("/v1/tenants/{acme}/usage"), None, None)
+        .await;
+    assert_eq!(usage["data"]["mailboxes"]["used"], 3);
+    assert_eq!(usage["data"]["mailboxes"]["max"], 3);
+    h.wait_idle(&acme).await;
+
+    // Delete a mailbox; its address becomes reusable and quota is released.
+    let version = h.version(&carol_uri).await;
+    let (status, _) = h
+        .call(
+            Some(ADMIN),
+            "DELETE",
+            &carol_uri,
+            Some("delete-carol"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    h.wait_mailbox(&carol, "deleted").await;
+    let (status, _) = h.admin("GET", &carol_uri, None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, again) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{acme}/mailboxes"),
+            Some("carol-again"),
+            Some(json!({"domainId": domain, "localPart": "carol", "password": "Carol-Returns-Passw0rd"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{again}");
+    h.wait_idle(&acme).await;
+
+    // Metering: usage is collected without touching content, samples are
+    // append-only, and so is the audit log.
+    h.wait_for(
+        "usage samples",
+        "SELECT EXISTS (SELECT 1 FROM usage_samples WHERE tenant_id = $1::uuid AND metric = 'tenant_storage_bytes')",
+        &acme,
+    )
+    .await;
+    let mutate_samples = sqlx::query("UPDATE usage_samples SET value = 0")
+        .execute(&h.pool)
+        .await;
+    assert!(mutate_samples.is_err(), "usage samples are append-only");
+    let mutate_audit = sqlx::query("DELETE FROM audit_events")
+        .execute(&h.pool)
+        .await;
+    assert!(mutate_audit.is_err(), "audit events are append-only");
+
+    // Suspended tenants reject changes.
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, _) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("/v1/tenants/{acme}/suspend"),
+            Some("suspend-acme"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, body) = h.create_mailbox(&acme, &domain, "late").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "tenant_not_active");
+    h.wait_idle(&acme).await;
+    let cell_status =
+        sqlx::query_scalar::<_, String>("SELECT status FROM cells WHERE tenant_id = $1::uuid")
+            .bind(&acme)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(cell_status, "suspended");
+
+    // Resume and rotate the cell credential.
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, _) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("/v1/tenants/{acme}/resume"),
+            Some("resume-acme"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    h.wait_tenant(&acme, "active").await;
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, _) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("/v1/tenants/{acme}/rotate-credentials"),
+            Some("rotate-cell"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    h.wait_idle(&acme).await;
+    let generation = sqlx::query_scalar::<_, i32>(
+        "SELECT generation FROM tenant_secrets WHERE tenant_id = $1::uuid",
+    )
+    .bind(&acme)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(generation, 2);
+
+    let other_life = h.create_tenant("tenant-other", "other-life").await;
+    // Tenant admins cannot destroy tenants; platform admins can.
+    h.bind("oidc|acme-admin", &acme, "tenant_admin").await;
+
+    // Tenant admins manage their own tenant's roles, and only those.
+    let tenant_admin = Some(ACME_ADMIN);
+    let (status, granted) = h
+        .call(
+            tenant_admin,
+            "POST",
+            "/v1/role-bindings",
+            Some("acme-admin-grant"),
+            None,
+            Some(
+                json!({"actorId": "oidc|acme-helper", "tenantId": acme, "role": "tenant_operator"}),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{granted}");
+    let granted_id = granted["data"]["id"].as_str().unwrap().to_owned();
+    let (status, _) = h
+        .call(
+            tenant_admin,
+            "POST",
+            "/v1/role-bindings",
+            Some("acme-admin-grant-platform"),
+            None,
+            Some(json!({"actorId": "oidc|acme-helper", "role": "platform_admin"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no platform escalation");
+    let (status, _) = h
+        .call(
+            tenant_admin,
+            "POST",
+            "/v1/role-bindings",
+            Some("acme-admin-grant-other"),
+            None,
+            Some(json!({"actorId": "oidc|acme-helper", "tenantId": other_life, "role": "tenant_admin"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no cross-tenant grants");
+    let foreign = sqlx::query_scalar::<_, String>(
+        r#"
+        INSERT INTO role_bindings (id, actor_id, tenant_id, role, created_by)
+        VALUES (gen_random_uuid(), 'oidc|foreign', $1::uuid, 'tenant_auditor', 'test')
+        RETURNING id::text
+        "#,
+    )
+    .bind(&other_life)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    let (status, _) = h
+        .call(
+            tenant_admin,
+            "DELETE",
+            &format!("/v1/role-bindings/{foreign}"),
+            Some("acme-admin-remove-foreign"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "foreign bindings are invisible"
+    );
+    let own = sqlx::query_scalar::<_, String>(
+        "SELECT id::text FROM role_bindings WHERE actor_id = 'oidc|acme-admin'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    let (status, body) = h
+        .call(
+            tenant_admin,
+            "DELETE",
+            &format!("/v1/role-bindings/{own}"),
+            Some("acme-admin-remove-self"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "cannot_remove_own_role");
+    let (status, _) = h
+        .call(
+            tenant_admin,
+            "DELETE",
+            &format!("/v1/role-bindings/{granted_id}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "deletes need an idempotency key"
+    );
+    for _ in 0..2 {
+        let (status, body) = h
+            .call(
+                tenant_admin,
+                "DELETE",
+                &format!("/v1/role-bindings/{granted_id}"),
+                Some("acme-admin-remove"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "replays return the first answer: {body}"
+        );
+    }
+    let remaining = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM role_bindings WHERE actor_id = 'oidc|acme-helper'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0);
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "DELETE",
+            &format!("/v1/tenants/{acme}"),
+            Some("tenant-admin-delete"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = h
+        .call(
+            Some(ADMIN),
+            "DELETE",
+            &format!("/v1/tenants/{acme}"),
+            Some("delete-acme"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    h.wait_tenant(&acme, "deleted").await;
+    let leftovers = sqlx::query_scalar::<_, i64>(
+        r#"
+        SELECT (SELECT count(*) FROM domains WHERE tenant_id = $1::uuid)
+             + (SELECT count(*) FROM mailboxes WHERE tenant_id = $1::uuid)
+             + (SELECT count(*) FROM tenant_secrets WHERE tenant_id = $1::uuid)
+             + (SELECT count(*) FROM role_bindings WHERE tenant_id = $1::uuid)
+             + (SELECT count(*) FROM cells WHERE tenant_id = $1::uuid)
+        "#,
+    )
+    .bind(&acme)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(leftovers, 0);
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "GET",
+            &format!("/v1/tenants/{acme}/mailboxes"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "access is revoked with the tenant"
+    );
+
+    // The released domain can be claimed by another tenant.
+    h.create_domain(&other_life, "acme-life.example").await;
+
+    worker.abort();
+}
+
+/// Phase 2 exit criterion: provisioning survives worker restarts and a
+/// failed step resumes without duplicating resources.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn crashed_worker_jobs_are_recovered_without_duplicates() {
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let tenant = h.create_tenant("tenant-crash", "crash-test").await;
+    // Simulate a worker that claimed the job and died mid-flight.
+    sqlx::query(
+        r#"
+        UPDATE jobs SET status = 'running', attempts = 1, locked_by = 'dead-worker',
+            locked_at = now() - interval '10 minutes'
+        WHERE tenant_id = $1::uuid
+        "#,
+    )
+    .bind(&tenant)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let domain = h.create_domain(&tenant, "crash-test.example").await;
+
+    let worker = h.spawn_worker("integration-recovery");
+    h.wait_tenant(&tenant, "active").await;
+    h.wait_for(
+        "domain to be active",
+        "SELECT EXISTS (SELECT 1 FROM domains WHERE id = $1::uuid AND status = 'active')",
+        &domain,
+    )
+    .await;
+    // A stale lease holder cannot complete the job behind the new owner.
+    let stolen = sqlx::query(
+        "UPDATE jobs SET status = 'succeeded' WHERE locked_by = 'dead-worker' AND status = 'running'",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(stolen, 0);
+    let (cells, provisioned): (i64, i64) = sqlx::query_as(
+        r#"
+        SELECT (SELECT count(*) FROM cells WHERE tenant_id = $1::uuid),
+               (SELECT count(*) FROM audit_events
+                WHERE tenant_id = $1::uuid AND action = 'tenant.provisioned')
+        "#,
+    )
+    .bind(&tenant)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!((cells, provisioned), (1, 1));
+    worker.abort();
+}
+
+/// Phase 3: support staff reach a tenant only through a time-bound,
+/// audited break-glass binding; tenant admins brand their own tenant.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn break_glass_access_is_time_bound_and_audited() {
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let acme = h.create_tenant("tenant-bg-acme", "bg-acme").await;
+    let beta = h.create_tenant("tenant-bg-beta", "bg-beta").await;
+    h.bind("oidc|acme-admin", &acme, "tenant_admin").await;
+    h.bind("oidc|acme-operator", &acme, "tenant_operator").await;
+
+    // Only platform administrators grant platform roles.
+    let grant = json!({"actorId": "oidc|support", "role": "platform_support"});
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            "/v1/role-bindings",
+            Some("bg-grant-by-tenant-admin"),
+            None,
+            Some(grant.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = h
+        .admin(
+            "POST",
+            "/v1/role-bindings",
+            Some("bg-grant-scoped"),
+            Some(json!({"actorId": "oidc|support", "tenantId": acme, "role": "platform_support"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = h
+        .admin("POST", "/v1/role-bindings", Some("bg-grant"), Some(grant))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Support staff see the directory but nothing inside a tenant.
+    let support = |method: &'static str, uri: String, key: Option<&'static str>, body| {
+        let h = &h;
+        async move { h.call(Some(SUPPORT), method, &uri, key, None, body).await }
+    };
+    let (status, me) = support("GET", "/v1/me".into(), None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["data"]["platformSupport"], true);
+    assert_eq!(me["data"]["platformAdmin"], false);
+    assert_eq!(me["data"]["tenants"], json!([]));
+    let (status, list) = support("GET", "/v1/tenants".into(), None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["data"].as_array().unwrap().len(), 2);
+    let (status, _) = support("GET", format!("/v1/tenants/{acme}"), None, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let open_uri = format!("/v1/tenants/{acme}/break-glass");
+    let open =
+        |role: &str, reason: &str| json!({"role": role, "durationMinutes": 30, "reason": reason});
+    // Only support staff may open one, with a key, a role and a real reason.
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &open_uri,
+            Some("bg-open-by-admin"),
+            None,
+            Some(open("tenant_auditor", "ticket #1 mail not arriving")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = support(
+        "POST",
+        open_uri.clone(),
+        None,
+        Some(open("tenant_operator", "ticket #1 mail not arriving")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = support(
+        "POST",
+        open_uri.clone(),
+        Some("bg-open-short"),
+        Some(open("tenant_operator", "help")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid_reason");
+
+    let (status, opened) = support(
+        "POST",
+        open_uri.clone(),
+        Some("bg-open-1"),
+        Some(open("tenant_operator", "ticket #1 mail not arriving")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{opened}");
+    let binding = opened["data"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(opened["data"]["kind"], "break_glass");
+    assert_eq!(opened["data"]["reason"], "ticket #1 mail not arriving");
+    assert!(opened["data"]["expiresAt"].is_string());
+    let (status, replay) = support(
+        "POST",
+        open_uri.clone(),
+        Some("bg-open-1"),
+        Some(open("tenant_operator", "ticket #1 mail not arriving")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(replay["data"]["id"], binding.as_str());
+    let (status, body) = support(
+        "POST",
+        open_uri.clone(),
+        Some("bg-open-2"),
+        Some(open("tenant_auditor", "ticket #1 second session")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "break_glass_active");
+
+    // The binding grants exactly its role on exactly its tenant.
+    let (status, me) = support("GET", "/v1/me".into(), None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["data"]["tenants"][0]["tenantId"], acme.as_str());
+    assert_eq!(
+        me["data"]["tenants"][0]["breakGlass"]["bindingId"],
+        binding.as_str()
+    );
+    let (status, _) = support("GET", format!("/v1/tenants/{acme}"), None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = support("GET", format!("/v1/tenants/{beta}"), None, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = support(
+        "GET",
+        format!("/v1/audit-events?tenantId={acme}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "operators cannot read audit");
+
+    // Actions taken under break-glass name the binding in the audit log.
+    let (status, body) = support(
+        "POST",
+        format!("/v1/tenants/{acme}/domains"),
+        Some("bg-domain"),
+        Some(json!({"name": "bg-acme.example"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let tagged: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT metadata->>'breakGlassBindingId' FROM audit_events
+        WHERE tenant_id = $1::uuid AND action = 'domain.created'
+        "#,
+    )
+    .bind(&acme)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(tagged.as_deref(), Some(binding.as_str()));
+
+    // The tenant sees the session, with its reason, in its access list.
+    let (status, bindings) = h
+        .call(
+            Some(ACME_ADMIN),
+            "GET",
+            &format!("/v1/role-bindings?tenantId={acme}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let session = bindings["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == binding.as_str())
+        .expect("break-glass binding listed");
+    assert_eq!(session["reason"], "ticket #1 mail not arriving");
+
+    // Its holder may end it early, unlike a standard binding.
+    let (status, _) = support(
+        "DELETE",
+        format!("/v1/role-bindings/{binding}"),
+        Some("bg-close-1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = support("GET", format!("/v1/tenants/{acme}"), None, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // A tenant admin may revoke a session on their tenant.
+    let (status, reopened) = support(
+        "POST",
+        open_uri.clone(),
+        Some("bg-open-3"),
+        Some(open("tenant_auditor", "ticket #2 audit review")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reopened}");
+    let reopened = reopened["data"]["id"].as_str().unwrap().to_owned();
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "DELETE",
+            &format!("/v1/role-bindings/{reopened}"),
+            Some("bg-revoke-3"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Expiry: the binding stops granting at once, and the sweep removes it
+    // and records the expiry.
+    let (status, expiring) = support(
+        "POST",
+        open_uri.clone(),
+        Some("bg-open-4"),
+        Some(open("tenant_auditor", "ticket #3 expiry check")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{expiring}");
+    let expiring = expiring["data"]["id"].as_str().unwrap().to_owned();
+    let (status, _) = support("GET", format!("/v1/tenants/{acme}"), None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query(
+        "UPDATE role_bindings SET expires_at = now() - interval '1 second' WHERE id = $1::uuid",
+    )
+    .bind(&expiring)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (status, _) = support("GET", format!("/v1/tenants/{acme}"), None, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, me) = support("GET", "/v1/me".into(), None, None).await;
+    assert_eq!(me["data"]["tenants"], json!([]));
+    assert_eq!(
+        h.worker("integration-expiry")
+            .expire_access()
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        h.worker("integration-expiry")
+            .expire_access()
+            .await
+            .unwrap(),
+        0
+    );
+
+    let actions: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT action FROM audit_events
+        WHERE tenant_id = $1::uuid AND action LIKE 'break_glass.%'
+        ORDER BY created_at, id
+        "#,
+    )
+    .bind(&acme)
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        actions,
+        [
+            "break_glass.opened",
+            "break_glass.closed",
+            "break_glass.opened",
+            "break_glass.closed",
+            "break_glass.opened",
+            "break_glass.expired",
+        ]
+    );
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM role_bindings WHERE kind = 'break_glass'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+
+    // Branding: tenant admins brand their own tenant, with If-Match.
+    let branding_uri = format!("/v1/tenants/{acme}/branding");
+    let brand = json!({
+        "primaryColor": "#0A7CFF",
+        "logoUrl": "https://cdn.example.com/acme.svg",
+        "supportEmail": "help@acme.example"
+    });
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &branding_uri,
+            Some("brand-no-match"),
+            None,
+            Some(brand.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &branding_uri,
+            Some("brand-bad"),
+            Some(version),
+            Some(json!({"logoUrl": "http://cdn.example.com/acme.svg"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid_logo_url");
+    let (status, _) = h
+        .call(
+            Some(ACME_OPERATOR),
+            "PUT",
+            &branding_uri,
+            Some("brand-operator"),
+            Some(version),
+            Some(brand.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &format!("/v1/tenants/{beta}/branding"),
+            Some("brand-cross"),
+            Some(1),
+            Some(brand.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, branded) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &branding_uri,
+            Some("brand-ok"),
+            Some(version),
+            Some(brand.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{branded}");
+    assert_eq!(branded["data"]["branding"]["primaryColor"], "#0a7cff");
+    assert_eq!(branded["data"]["version"], version + 1);
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &branding_uri,
+            Some("brand-stale"),
+            Some(version),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(body["error"]["details"]["currentVersion"], version + 1);
+    let (status, cleared) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &branding_uri,
+            Some("brand-clear"),
+            Some(version + 1),
+            Some(json!({"primaryColor": "", "logoUrl": null})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["data"]["branding"], json!({}));
+    let branding_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE tenant_id = $1::uuid AND action = 'tenant.branding_updated'",
+    )
+    .bind(&acme)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(branding_events, 2);
+}
+
+/// What a local webhook receiver saw.
+#[derive(Clone, Debug)]
+struct Received {
+    path: String,
+    headers: axum::http::HeaderMap,
+    body: Vec<u8>,
+}
+
+#[derive(Clone, Default)]
+struct Receiver {
+    seen: Arc<std::sync::Mutex<Vec<Received>>>,
+    /// While set, `/flaky` answers 500.
+    failing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Receiver {
+    async fn start() -> (Self, String) {
+        use axum::{extract::State, http::HeaderMap, routing::post};
+        let receiver = Receiver::default();
+        receiver
+            .failing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        async fn record(
+            State(receiver): State<Receiver>,
+            uri: axum::http::Uri,
+            headers: HeaderMap,
+            body: axum::body::Bytes,
+        ) -> StatusCode {
+            let path = uri.path().to_owned();
+            receiver.seen.lock().unwrap().push(Received {
+                path: path.clone(),
+                headers,
+                body: body.to_vec(),
+            });
+            if path == "/flaky" && receiver.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                StatusCode::NO_CONTENT
+            }
+        }
+        let app = Router::new()
+            .route("/hook", post(record))
+            .route("/flaky", post(record))
+            .with_state(receiver.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (receiver, base)
+    }
+
+    fn events(&self, path: &str) -> Vec<(Received, Value)> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| seen.path == path)
+            .map(|seen| (seen.clone(), serde_json::from_slice(&seen.body).unwrap()))
+            .collect()
+    }
+
+    async fn wait_event(&self, path: &str, event_type: &str) -> (Received, Value) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(found) = self
+                .events(path)
+                .into_iter()
+                .find(|(_, body)| body["type"] == event_type)
+            {
+                return found;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no {event_type} delivery reached {path}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+fn verify_signature(received: &Received, secret: &str) -> bool {
+    let header = |name: &str| received.headers.get(name).unwrap().to_str().unwrap();
+    let timestamp: u64 = header("starmail-timestamp").parse().unwrap();
+    starmail_control_plane::webhooks::signature(secret, timestamp, &received.body)
+        == header("starmail-signature")
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn webhooks_deliver_signed_events_and_audit_exports_verify() {
+    use starmail_control_plane::audit_export;
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let (receiver, base) = Receiver::start().await;
+    let acme = h.create_tenant("tenant-wh-acme", "wh-acme").await;
+    let beta = h.create_tenant("tenant-wh-beta", "wh-beta").await;
+    h.bind("oidc|acme-admin", &acme, "tenant_admin").await;
+    h.bind("oidc|acme-operator", &acme, "tenant_operator").await;
+    h.bind("oidc|beta-auditor", &beta, "tenant_auditor").await;
+    let hooks = format!("/v1/tenants/{acme}/webhooks");
+    let request = json!({
+        "url": format!("{base}/hook?token=abc"),
+        "description": "SIEM",
+        "eventTypes": ["tenant.*", "webhook.test"],
+    });
+
+    // Without the development flag, loopback and plain http are refused.
+    let strict = api::router(AppState::new(
+        h.pool.clone(),
+        ADMIN.to_owned(),
+        h.secrets.clone(),
+    ));
+    let response = strict
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(&hooks)
+                .header("authorization", format!("Bearer {ADMIN}"))
+                .header("idempotency-key", "wh-strict")
+                .header("content-type", "application/json")
+                .body(Body::from(request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // Only tenant administrators manage webhooks.
+    let (status, _) = h
+        .call(
+            Some(ACME_OPERATOR),
+            "POST",
+            &hooks,
+            Some("wh-op"),
+            None,
+            Some(request.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &hooks,
+            Some("wh-bad-pattern"),
+            None,
+            Some(json!({"url": format!("{base}/hook"), "eventTypes": ["Tenant.*"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_event_types");
+
+    let (status, created) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &hooks,
+            Some("wh-create"),
+            None,
+            Some(request.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let hook_id = created["data"]["id"].as_str().unwrap().to_owned();
+    let secret = created["secret"].as_str().unwrap().to_owned();
+    assert!(secret.starts_with("whsec_"));
+    assert_eq!(
+        created["data"]["eventTypes"],
+        json!(["tenant.*", "webhook.test"])
+    );
+    // A replay returns the same secret; it is never stored.
+    let (status, replay) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &hooks,
+            Some("wh-create"),
+            None,
+            Some(request.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(replay["secret"], secret.as_str());
+    let leaked: i64 = sqlx::query_scalar(
+        r#"SELECT (SELECT count(*) FROM idempotency_keys WHERE response_body::text LIKE '%whsec_%')
+                + (SELECT count(*) FROM audit_events WHERE metadata::text LIKE '%whsec_%'
+                                                        OR metadata::text LIKE '%token=abc%')"#,
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        leaked, 0,
+        "secrets or URL tokens leaked into stored records"
+    );
+
+    // Isolation: other tenants' actors see nothing, cross-tenant ids are 404.
+    let (status, _) = h
+        .call(Some(BETA_AUDITOR), "GET", &hooks, None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = h
+        .admin(
+            "GET",
+            &format!("/v1/tenants/{beta}/webhooks/{hook_id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, listed) = h
+        .call(Some(ACME_ADMIN), "GET", &hooks, None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+
+    // Matching audit events are delivered, signed; others are not.
+    let worker = h.spawn_worker("webhook-worker");
+    let tenant_uri = format!("/v1/tenants/{acme}");
+    let version = h.version(&tenant_uri).await;
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &format!("{tenant_uri}/branding"),
+            Some("wh-brand-1"),
+            Some(version),
+            Some(json!({"primaryColor": "#112233"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    h.bind("oidc|someone", &acme, "tenant_auditor").await; // role_binding.created
+    let (received, event) = receiver
+        .wait_event("/hook", "tenant.branding_updated")
+        .await;
+    assert!(verify_signature(&received, &secret));
+    assert!(!verify_signature(&received, "whsec_wrong"));
+    assert_eq!(event["tenantId"], acme.as_str());
+    assert_eq!(event["actorId"], "oidc|acme-admin");
+    assert_eq!(event["data"]["branding"]["primaryColor"], "#112233");
+    assert_eq!(
+        received.headers["starmail-event-id"].to_str().unwrap(),
+        event["id"].as_str().unwrap()
+    );
+    let (_, test) = {
+        let (status, body) = h
+            .call(
+                Some(ACME_ADMIN),
+                "POST",
+                &format!("{hooks}/{hook_id}/test"),
+                Some("wh-test"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        receiver.wait_event("/hook", "webhook.test").await
+    };
+    assert_eq!(test["resource"]["id"], hook_id.as_str());
+    assert!(
+        receiver
+            .events("/hook")
+            .iter()
+            .all(|(_, body)| body["type"] != "role_binding.created"),
+        "an unsubscribed event was delivered"
+    );
+
+    // A failing endpoint is retried and finally marked failed; a manual
+    // retry sends it again.
+    let (status, flaky) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &hooks,
+            Some("wh-flaky"),
+            None,
+            Some(json!({"url": format!("{base}/flaky"), "eventTypes": ["*"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let flaky_id = flaky["data"]["id"].as_str().unwrap().to_owned();
+    let version = h.version(&tenant_uri).await;
+    h.call(
+        Some(ACME_ADMIN),
+        "PUT",
+        &format!("{tenant_uri}/branding"),
+        Some("wh-brand-2"),
+        Some(version),
+        Some(json!({"primaryColor": "#445566"})),
+    )
+    .await;
+    receiver
+        .wait_event("/flaky", "tenant.branding_updated")
+        .await;
+    // Skip the backoff: the next attempt is the last one.
+    sqlx::query(
+        "UPDATE webhook_deliveries SET attempts = $2 - 1, next_attempt_at = now() WHERE endpoint_id = $1::uuid AND status = 'pending'",
+    )
+    .bind(&flaky_id)
+    .bind(starmail_control_plane::webhooks::MAX_ATTEMPTS)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    h.wait_for(
+        "the flaky delivery to fail",
+        "SELECT EXISTS (SELECT 1 FROM webhook_deliveries WHERE endpoint_id = $1::uuid AND status = 'failed' AND last_status_code = 500)",
+        &flaky_id,
+    )
+    .await;
+    let (status, history) = h
+        .call(
+            Some(ACME_ADMIN),
+            "GET",
+            &format!("{hooks}/{flaky_id}/deliveries"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let failed = history["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|delivery| delivery["status"] == "failed")
+        .unwrap()
+        .clone();
+    assert_eq!(failed["lastError"], "endpoint answered HTTP 500");
+    let retry_uri = format!(
+        "{hooks}/{flaky_id}/deliveries/{}/retry",
+        failed["id"].as_str().unwrap()
+    );
+    receiver
+        .failing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &retry_uri,
+            Some("wh-retry"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    h.wait_for(
+        "the retried delivery",
+        "SELECT EXISTS (SELECT 1 FROM webhook_deliveries WHERE endpoint_id = $1::uuid AND status = 'delivered')",
+        &flaky_id,
+    )
+    .await;
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &retry_uri,
+            Some("wh-retry-2"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // Rotation: later deliveries are signed with the new secret only.
+    let hook_uri = format!("{hooks}/{hook_id}");
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &format!("{hook_uri}/rotate-secret"),
+            Some("wh-rot"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    let hook_version = created["data"]["version"].as_i64().unwrap();
+    let (status, rotated) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &format!("{hook_uri}/rotate-secret"),
+            Some("wh-rot"),
+            Some(hook_version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    let new_secret = rotated["secret"].as_str().unwrap().to_owned();
+    assert_ne!(new_secret, secret);
+    // The create replay no longer reveals a secret: it was rotated.
+    let (_, replay) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &hooks,
+            Some("wh-create"),
+            None,
+            Some(request.clone()),
+        )
+        .await;
+    assert!(replay.get("secret").is_none());
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &format!("{hook_uri}/test"),
+            Some("wh-test-2"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let second_test = loop {
+        let tests: Vec<_> = receiver
+            .events("/hook")
+            .into_iter()
+            .filter(|(_, body)| body["type"] == "webhook.test")
+            .collect();
+        if tests.len() == 2 {
+            break tests[1].0.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "second test not delivered"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(verify_signature(&second_test, &new_secret));
+    assert!(!verify_signature(&second_test, &secret));
+
+    // Disabling (If-Match) stops new deliveries to the endpoint.
+    let (status, disabled) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &hook_uri,
+            Some("wh-disable"),
+            Some(hook_version + 1),
+            Some(json!({"url": format!("{base}/hook"), "eventTypes": ["tenant.*"], "enabled": false})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    let before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM webhook_deliveries WHERE endpoint_id = $1::uuid")
+            .bind(&hook_id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    let version = h.version(&tenant_uri).await;
+    h.call(
+        Some(ACME_ADMIN),
+        "PUT",
+        &format!("{tenant_uri}/branding"),
+        Some("wh-brand-3"),
+        Some(version),
+        Some(json!({})),
+    )
+    .await;
+    let after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM webhook_deliveries WHERE endpoint_id = $1::uuid")
+            .bind(&hook_id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(before, after);
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &format!("{hook_uri}/test"),
+            Some("wh-test-3"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Delete removes the endpoint and its delivery history.
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "DELETE",
+            &hook_uri,
+            Some("wh-del"),
+            Some(hook_version + 1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "DELETE",
+            &hook_uri,
+            Some("wh-del-2"),
+            Some(hook_version + 2),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = h
+        .call(Some(ACME_ADMIN), "GET", &hook_uri, None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // At most ten endpoints per tenant.
+    for index in 0..10 {
+        let (status, body) = h
+            .admin(
+                "POST",
+                &format!("/v1/tenants/{beta}/webhooks"),
+                Some(&format!("wh-limit-{index}")),
+                Some(json!({"url": format!("{base}/hook"), "eventTypes": ["*"], "enabled": false})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let (status, body) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{beta}/webhooks"),
+            Some("wh-limit-10"),
+            Some(json!({"url": format!("{base}/hook"), "eventTypes": ["*"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    worker.abort();
+
+    // A deleted tenant's endpoints are removed once nothing is pending.
+    sqlx::query("UPDATE tenants SET status = 'deleted' WHERE id = $1::uuid")
+        .bind(&beta)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let dispatcher =
+        starmail_control_plane::webhooks::Dispatcher::new(h.pool.clone(), h.secrets.clone(), true)
+            .unwrap();
+    dispatcher.prune().await.unwrap();
+    let remaining: (i64, i64) = sqlx::query_as(
+        r#"SELECT (SELECT count(*) FROM webhook_endpoints WHERE tenant_id = $1::uuid),
+                  (SELECT count(*) FROM webhook_endpoints WHERE tenant_id = $2::uuid)"#,
+    )
+    .bind(&beta)
+    .bind(&acme)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining,
+        (0, 1),
+        "deleted tenant endpoints pruned, others kept"
+    );
+
+    // Signed audit export, verified with the published key.
+    let (status, keys) = h
+        .call(None, "GET", "/v1/audit-export/keys", None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let public = audit_export::parse_public_key(keys["keys"][0]["x"].as_str().unwrap()).unwrap();
+    let export_uri = format!("/v1/tenants/{acme}/audit-export");
+    for token in [ACME_OPERATOR, BETA_AUDITOR] {
+        let (status, _, _) = h.call_raw(token, &export_uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let total: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE tenant_id = $1::uuid")
+            .bind(&acme)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    let (status, headers, bytes) = h.call_raw(ACME_ADMIN, &export_uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("application/x-ndjson")
+    );
+    assert!(
+        headers["content-disposition"]
+            .to_str()
+            .unwrap()
+            .contains("wh-acme")
+    );
+    let verified = audit_export::verify(&bytes, &public).unwrap();
+    assert_eq!(verified.event_count as i64, total);
+    assert!(verified.complete && verified.next.is_none());
+    assert_eq!(verified.tenant_id, acme);
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    assert!(
+        !text.contains(&beta),
+        "another tenant's events were exported"
+    );
+    let tampered = text.replacen("tenant.branding_updated", "tenant.branding_updatex", 1);
+    assert!(audit_export::verify(tampered.as_bytes(), &public).is_err());
+
+    // Pages chain through `next`; the export itself is audited.
+    let (_, _, first) = h
+        .call_raw(ACME_ADMIN, &format!("{export_uri}?limit=2"))
+        .await;
+    let first = audit_export::verify(&first, &public).unwrap();
+    assert_eq!(first.event_count, 2);
+    assert!(!first.complete);
+    let next = first.next.unwrap();
+    let (status, _, second) = h
+        .call_raw(ACME_ADMIN, &format!("{export_uri}?limit=2&after={next}"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let second_text = String::from_utf8(second.clone()).unwrap();
+    assert!(!second_text.contains(&format!("\"id\":\"{next}\"")));
+    audit_export::verify(&second, &public).unwrap();
+    let beta_event: Uuid =
+        sqlx::query_scalar("SELECT id FROM audit_events WHERE tenant_id = $1::uuid LIMIT 1")
+            .bind(&beta)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    let (status, _, _) = h
+        .call_raw(ACME_ADMIN, &format!("{export_uri}?after={beta_event}"))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let exports: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE tenant_id = $1::uuid AND action = 'audit.exported'",
+    )
+    .bind(&acme)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(exports, 3);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn mail_policy_follows_the_plan_and_reaches_the_cell() {
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let worker = h.spawn_worker("policy-worker");
+    let acme = h.create_tenant("tenant-policy-acme", "policy-acme").await; // business plan
+    h.bind("oidc|acme-admin", &acme, "tenant_admin").await;
+    h.bind("oidc|acme-operator", &acme, "tenant_operator").await;
+    h.wait_tenant(&acme, "active").await;
+    let uri = format!("/v1/tenants/{acme}/mail-policy");
+    let applied = |sql_generation: i64| {
+        let h = &h;
+        let acme = acme.clone();
+        async move {
+            h.wait_for(
+                "the mail policy to be applied",
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM tenants WHERE id = $1::uuid AND mail_policy_applied_generation >= {sql_generation})"
+                ),
+                &acme,
+            )
+            .await;
+        }
+    };
+
+    // Provisioning applies the plan defaults.
+    applied(1).await;
+    let (status, body) = h
+        .call(Some(ACME_OPERATOR), "GET", &uri, None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let policy = &body["data"];
+    assert_eq!(policy["effective"]["maxRecipients"], 100);
+    assert_eq!(policy["effective"]["maxMessageBytes"], 50 * 1024 * 1024);
+    assert_eq!(policy["limits"]["sendRatePerHour"], 2000);
+    assert_eq!(policy["overrides"], json!({}));
+    assert_eq!(policy["applied"], true);
+
+    // Only tenant administrators change it, within the plan, with If-Match.
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let change = json!({"maxRecipients": 20, "sendRatePerHour": 60, "trashRetentionDays": 7});
+    let (status, _) = h
+        .call(
+            Some(ACME_OPERATOR),
+            "PUT",
+            &uri,
+            Some("pol-op"),
+            Some(version),
+            Some(change.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &uri,
+            Some("pol-nover"),
+            None,
+            Some(change.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &uri,
+            Some("pol-big"),
+            Some(version),
+            Some(json!({"sendRatePerHour": 5000})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "mail_policy_out_of_range");
+    assert_eq!(body["error"]["details"]["max"], 2000);
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &uri,
+            Some("pol-unknown"),
+            Some(version),
+            Some(json!({"maxRecipient": 5})),
+        )
+        .await;
+    assert!(status.is_client_error(), "{status} {body}");
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &uri,
+            Some("pol-ok"),
+            Some(version),
+            Some(change.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["effective"]["maxRecipients"], 20);
+    assert_eq!(
+        body["data"]["effective"]["maxMessageBytes"],
+        50 * 1024 * 1024
+    );
+    assert_eq!(body["data"]["generation"], 2);
+    assert!(body["meta"]["jobId"].is_string());
+    let (status, replay) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &uri,
+            Some("pol-ok"),
+            Some(version),
+            Some(change.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["meta"], body["meta"]);
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &uri,
+            Some("pol-stale"),
+            Some(version),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    applied(2).await;
+    let (_, body) = h
+        .call(Some(ACME_ADMIN), "GET", &uri, None, None, None)
+        .await;
+    assert_eq!(body["data"]["applied"], true);
+    let event: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events WHERE tenant_id = $1::uuid AND action = 'tenant.mail_policy_applied' ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&acme)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(event["policy"]["sendRatePerHour"], 60);
+    assert_eq!(event["generation"], 2);
+
+    // A suspended tenant keeps the change until it is resumed.
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, _) = h
+        .admin_with_version(
+            "POST",
+            &format!("/v1/tenants/{acme}/suspend"),
+            "pol-suspend",
+            version,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    h.wait_idle(&acme).await;
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &uri,
+            Some("pol-susp"),
+            Some(version),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["meta"]["jobId"].is_null());
+    assert_eq!(body["data"]["applied"], false);
+    assert_eq!(body["data"]["effective"]["maxRecipients"], 100);
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, _) = h
+        .admin_with_version(
+            "POST",
+            &format!("/v1/tenants/{acme}/resume"),
+            "pol-resume",
+            version,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    applied(3).await;
+    worker.abort();
+}
+
+/// Unauthenticated GET, as a sign-in page sends it.
+async fn discover(h: &Harness, query: &str) -> (StatusCode, Option<String>, Value) {
+    let request = Request::builder()
+        .uri(format!("/v1/login-discovery?{query}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = h.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let cache = response
+        .headers()
+        .get("cache-control")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    (
+        status,
+        cache,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn login_discovery_finds_the_cell_of_verified_domains_only() {
+    let h = Harness::new().await;
+    let worker = h.spawn_worker("discovery");
+    let acme = h
+        .create_tenant("tenant-discovery-acme", "discovery-acme")
+        .await;
+    h.wait_tenant(&acme, "active").await;
+    let domain = h.create_domain(&acme, "acme-discovery.example").await;
+    h.wait_for(
+        "the domain to be set up in the cell",
+        "SELECT EXISTS (SELECT 1 FROM domains WHERE id = $1::uuid AND status = 'active')",
+        &domain,
+    )
+    .await;
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, _) = h
+        .call(
+            Some(ADMIN),
+            "PUT",
+            &format!("/v1/tenants/{acme}/branding"),
+            Some("discovery-branding"),
+            Some(version),
+            Some(json!({"primaryColor": "#0a7cff"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // By address or by domain, in any case, without credentials.
+    for query in [
+        "email=alice%40Acme-Discovery.example",
+        "domain=acme-discovery.example.",
+    ] {
+        let (status, cache, body) = discover(&h, query).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        assert_eq!(cache.as_deref(), Some("public, max-age=60"));
+        let data = &body["data"];
+        assert_eq!(data["domain"], "acme-discovery.example");
+        assert_eq!(
+            data["serverUrl"],
+            "https://discovery-acme.mail.example.test"
+        );
+        assert_eq!(
+            data["sessionUrl"],
+            "https://discovery-acme.mail.example.test/.well-known/jmap"
+        );
+        assert_eq!(data["tenant"]["displayName"], "discovery-acme");
+        assert_eq!(data["branding"]["primaryColor"], "#0a7cff");
+        assert!(data.get("tenantId").is_none() && data.get("status").is_none());
+    }
+
+    // A domain verified but not yet in the cell, an unknown one and a
+    // suspended tenant all get the same answer.
+    h.create_domain(&acme, "pending-discovery.example").await;
+    h.wait_idle(&acme).await;
+    sqlx::query("UPDATE domains SET status = 'verified' WHERE name = 'pending-discovery.example'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, _, pending) = discover(&h, "domain=pending-discovery.example").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, cache, unknown) = discover(&h, "domain=nobody.example").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(cache.as_deref(), Some("public, max-age=60"));
+    assert_eq!(pending, unknown);
+
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, _) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("/v1/tenants/{acme}/suspend"),
+            Some("discovery-suspend"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    h.wait_tenant(&acme, "suspended").await;
+    let (status, _, suspended) = discover(&h, "domain=acme-discovery.example").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(suspended, unknown);
+
+    // Malformed queries.
+    for query in [
+        "",
+        "domain=a.example&email=b%40b.example",
+        "email=no-at-sign",
+        "domain=not_a_domain",
+        "domain=a.example&tenant=x",
+    ] {
+        let (status, _, _) = discover(&h, query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    worker.abort();
+}
+
+/// A SCIM request with a bearer token, as an identity provider sends it.
+async fn scim(
+    h: &Harness,
+    token: Option<&str>,
+    method: &str,
+    uri: &str,
+    if_match: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    if let Some(tag) = if_match {
+        builder = builder.header("if-match", tag);
+    }
+    let body = match body {
+        Some(value) => {
+            builder = builder.header("content-type", "application/scim+json");
+            Body::from(serde_json::to_vec(&value).unwrap())
+        }
+        None => Body::empty(),
+    };
+    let response = h
+        .app
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    (
+        status,
+        headers,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn mailbox_status(h: &Harness, id: &str) -> String {
+    sqlx::query_scalar("SELECT status FROM mailboxes WHERE id = $1::uuid")
+        .bind(id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn scim_provisions_mailboxes_from_an_identity_provider() {
+    let h = Harness::new().await;
+    let worker = h.spawn_worker("scim");
+    let acme = h.create_tenant("tenant-scim-acme", "scim-acme").await;
+    let beta = h.create_tenant("tenant-scim-beta", "scim-beta").await;
+    h.wait_tenant(&acme, "active").await;
+    h.wait_tenant(&beta, "active").await;
+    let domain = h.create_domain(&acme, "acme-scim.example").await;
+    h.wait_for(
+        "the domain to be set up",
+        "SELECT EXISTS (SELECT 1 FROM domains WHERE id = $1::uuid AND status = 'active')",
+        &domain,
+    )
+    .await;
+
+    // Tokens: tenant administrators only; shown once, again on a replay.
+    let tokens = format!("/v1/tenants/{acme}/scim-tokens");
+    let (status, _) = h
+        .call(Some(BETA_AUDITOR), "GET", &tokens, None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let request = json!({"description": "Okta", "expiresInDays": 30});
+    let (status, created) = h
+        .admin("POST", &tokens, Some("scim-token-1"), Some(request.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let token = created["token"].as_str().unwrap().to_owned();
+    let token_id = created["data"]["id"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("scim_"));
+    assert_eq!(
+        created["meta"]["scimBaseUrl"],
+        format!("/scim/v2/tenants/{acme}")
+    );
+    let (_, replay) = h
+        .admin("POST", &tokens, Some("scim-token-1"), Some(request))
+        .await;
+    assert_eq!(replay["token"], created["token"]);
+    let (_, listed) = h.admin("GET", &tokens, None, None).await;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+    assert!(listed["data"][0].get("token").is_none());
+    assert!(
+        !listed.to_string().contains(&token),
+        "the list never shows tokens"
+    );
+    let (status, _) = h
+        .admin(
+            "POST",
+            &tokens,
+            Some("scim-token-bad"),
+            Some(json!({"description": "x", "expiresInDays": 0})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let base = format!("/scim/v2/tenants/{acme}");
+    let t = Some(token.as_str());
+
+    // Authentication: one 401 for every failure.
+    for (bearer, uri) in [
+        (None, format!("{base}/Users")),
+        (Some("scim_nope"), format!("{base}/Users")),
+        (t, format!("/scim/v2/tenants/{beta}/Users")),
+        (t, "/scim/v2/tenants/not-a-uuid/Users".to_owned()),
+    ] {
+        let (status, headers, body) = scim(&h, bearer, "GET", &uri, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        assert!(headers.get("www-authenticate").is_some());
+        assert_eq!(
+            body["schemas"][0],
+            "urn:ietf:params:scim:api:messages:2.0:Error"
+        );
+        assert_eq!(body["status"], "401");
+    }
+    let mut tampered = token.clone();
+    tampered.pop();
+    tampered.push(if token.ends_with('0') { '1' } else { '0' });
+    let (status, _, _) = scim(
+        &h,
+        Some(&tampered),
+        "GET",
+        &format!("{base}/Users"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Discovery.
+    let (status, headers, config) = scim(
+        &h,
+        t,
+        "GET",
+        &format!("{base}/ServiceProviderConfig"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "application/scim+json");
+    assert_eq!(config["patch"]["supported"], true);
+    assert_eq!(config["bulk"]["supported"], false);
+    let (_, _, types) = scim(&h, t, "GET", &format!("{base}/ResourceTypes"), None, None).await;
+    assert_eq!(types["Resources"][0]["endpoint"], "/Users");
+    let (status, _, _) = scim(
+        &h,
+        t,
+        "GET",
+        &format!("{base}/Schemas/urn:ietf:params:scim:schemas:core:2.0:User"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Create.
+    let alice = json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "userName": "Alice@Acme-Scim.example",
+        "externalId": "ext-alice",
+        "name": {"givenName": "Alice", "familyName": "Liddell"},
+        "active": true,
+        "title": "ignored",
+        "emails": [{"value": "Alice@Acme-Scim.example", "primary": true}]
+    });
+    let (status, headers, user) = scim(
+        &h,
+        t,
+        "POST",
+        &format!("{base}/Users"),
+        None,
+        Some(alice.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{user}");
+    let alice_id = user["id"].as_str().unwrap().to_owned();
+    assert_eq!(user["userName"], "alice@acme-scim.example");
+    assert_eq!(user["displayName"], "Alice Liddell");
+    assert_eq!(user["active"], true);
+    assert_eq!(user["externalId"], "ext-alice");
+    assert!(user.get("password").is_none());
+    assert_eq!(
+        headers["location"],
+        format!("{base}/Users/{alice_id}").as_str()
+    );
+    assert_eq!(headers["etag"], user["meta"]["version"].as_str().unwrap());
+    h.wait_mailbox(&alice_id, "active").await;
+    let actor: String = sqlx::query_scalar(
+        "SELECT actor_id FROM audit_events WHERE action = 'mailbox.created' AND resource_id = $1",
+    )
+    .bind(&alice_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(actor, format!("scim:{token_id}"));
+
+    for (body, expected, scim_type) in [
+        (alice.clone(), StatusCode::CONFLICT, "uniqueness"),
+        (
+            json!({"userName": "other@acme-scim.example", "externalId": "ext-alice"}),
+            StatusCode::CONFLICT,
+            "uniqueness",
+        ),
+        (
+            json!({"userName": "x@elsewhere.example"}),
+            StatusCode::BAD_REQUEST,
+            "invalidValue",
+        ),
+        (
+            json!({"userName": "no-at-sign"}),
+            StatusCode::BAD_REQUEST,
+            "invalidValue",
+        ),
+        (
+            json!({"userName": "weak@acme-scim.example", "password": "short"}),
+            StatusCode::BAD_REQUEST,
+            "invalidValue",
+        ),
+        (
+            json!({"externalId": "x"}),
+            StatusCode::BAD_REQUEST,
+            "invalidValue",
+        ),
+    ] {
+        let (status, _, error) = scim(
+            &h,
+            t,
+            "POST",
+            &format!("{base}/Users"),
+            None,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}: {error}");
+        assert_eq!(error["scimType"], scim_type, "{body}");
+    }
+
+    // Lookups and paging.
+    let (status, _, bob) = scim(
+        &h,
+        t,
+        "POST",
+        &format!("{base}/Users"),
+        None,
+        Some(json!({"userName": "bob@acme-scim.example", "displayName": "Bob"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bob_id = bob["id"].as_str().unwrap().to_owned();
+    h.wait_idle(&acme).await;
+    for (filter, total) in [
+        ("userName eq \"ALICE@acme-scim.example\"", 1),
+        ("externalId eq \"ext-alice\"", 1),
+        (
+            "emails[type eq \"work\"].value eq \"bob@acme-scim.example\"",
+            1,
+        ),
+        ("active eq true", 2),
+        ("userName eq \"nobody@acme-scim.example\"", 0),
+        ("id eq \"not-a-uuid\"", 0),
+    ] {
+        let uri = format!("{base}/Users?filter={}", urlencode(filter));
+        let (status, _, list) = scim(&h, t, "GET", &uri, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{filter}");
+        assert_eq!(list["totalResults"], total, "{filter}: {list}");
+        assert_eq!(
+            list["schemas"][0],
+            "urn:ietf:params:scim:api:messages:2.0:ListResponse"
+        );
+    }
+    let (_, _, page) = scim(
+        &h,
+        t,
+        "GET",
+        &format!("{base}/Users?startIndex=2&count=1"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(page["totalResults"], 2);
+    assert_eq!(page["startIndex"], 2);
+    assert_eq!(page["Resources"].as_array().unwrap().len(), 1);
+    assert_eq!(page["Resources"][0]["id"], bob_id.as_str());
+    let (status, _, error) = scim(
+        &h,
+        t,
+        "GET",
+        &format!("{base}/Users?filter={}", urlencode("title co \"x\"")),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, error["scimType"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalidFilter"))
+    );
+    // Another tenant's mailbox is not reachable by id.
+    let (status, _, _) = scim(
+        &h,
+        t,
+        "GET",
+        &format!("{base}/Users/{}", Uuid::now_v7()),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // PATCH, as Entra ID sends it: disable and rename.
+    let alice_uri = format!("{base}/Users/{alice_id}");
+    let (status, _, patched) = scim(
+        &h,
+        t,
+        "PATCH",
+        &alice_uri,
+        None,
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [
+                {"op": "Replace", "path": "active", "value": "False"},
+                {"op": "Replace", "path": "displayName", "value": "Alice L."},
+                {"op": "Add", "path": "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:department", "value": "R&D"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["active"], false);
+    assert_eq!(patched["displayName"], "Alice L.");
+    assert_eq!(mailbox_status(&h, &alice_id).await, "disabled");
+    h.wait_idle(&acme).await;
+    let audited: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM audit_events WHERE resource_id = $1")
+            .bind(&alice_id)
+            .fetch_all(&h.pool)
+            .await
+            .unwrap();
+    for action in ["mailbox.updated", "mailbox.disabled"] {
+        assert!(
+            audited.iter().any(|a| a == action),
+            "{action} in {audited:?}"
+        );
+    }
+    // Display name and disable both reached the cell (payloads are cleared
+    // once a job is done).
+    let applied: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE resource_id = $1::uuid
+         AND kind = 'update_mailbox' AND status = 'succeeded'",
+    )
+    .bind(&alice_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(applied, 2);
+
+    // PUT replaces: the externalId goes, active comes back; a stale ETag or
+    // a new userName is refused.
+    let (_, _, current) = scim(&h, t, "GET", &alice_uri, None, None).await;
+    let tag = current["meta"]["version"].as_str().unwrap().to_owned();
+    let (status, _, _) = scim(
+        &h,
+        t,
+        "PUT",
+        &alice_uri,
+        Some("W/\"1\""),
+        Some(json!({"userName": "alice@acme-scim.example", "active": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    let (status, _, error) = scim(
+        &h,
+        t,
+        "PUT",
+        &alice_uri,
+        Some(&tag),
+        Some(json!({"userName": "alicia@acme-scim.example", "active": true})),
+    )
+    .await;
+    assert_eq!(
+        (status, error["scimType"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("mutability"))
+    );
+    let (status, _, replaced) = scim(
+        &h,
+        t,
+        "PUT",
+        &alice_uri,
+        Some(&tag),
+        Some(json!({"userName": "alice@acme-scim.example", "displayName": "Alice", "active": true, "password": "N3w-Secret-Passw0rd!"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    assert_eq!(replaced["active"], true);
+    assert!(replaced.get("externalId").is_none() && replaced.get("name").is_none());
+    assert_eq!(mailbox_status(&h, &alice_id).await, "active");
+
+    // Created inactive, and changed while still being provisioned: the last
+    // change wins once the jobs ran.
+    let (status, _, carol) = scim(
+        &h,
+        t,
+        "POST",
+        &format!("{base}/Users"),
+        None,
+        Some(json!({"userName": "carol@acme-scim.example", "active": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(carol["active"], false, "reads back as made");
+    let carol_id = carol["id"].as_str().unwrap().to_owned();
+    let (_, _, dave) = scim(
+        &h,
+        t,
+        "POST",
+        &format!("{base}/Users"),
+        None,
+        Some(json!({"userName": "dave@acme-scim.example"})),
+    )
+    .await;
+    let dave_id = dave["id"].as_str().unwrap().to_owned();
+    for value in [false, true, false] {
+        let (status, _, body) = scim(
+            &h,
+            t,
+            "PATCH",
+            &format!("{base}/Users/{dave_id}"),
+            None,
+            Some(json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "replace", "value": {"active": value}}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["active"], value);
+    }
+    // Deleted before it reached the cell.
+    let (_, _, erin) = scim(
+        &h,
+        t,
+        "POST",
+        &format!("{base}/Users"),
+        None,
+        Some(json!({"userName": "erin@acme-scim.example"})),
+    )
+    .await;
+    let erin_id = erin["id"].as_str().unwrap().to_owned();
+    let (status, _, _) = scim(
+        &h,
+        t,
+        "DELETE",
+        &format!("{base}/Users/{erin_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    h.wait_idle(&acme).await;
+    assert_eq!(mailbox_status(&h, &carol_id).await, "disabled");
+    assert_eq!(mailbox_status(&h, &dave_id).await, "disabled");
+    assert_eq!(mailbox_status(&h, &erin_id).await, "deleted");
+    let failed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE tenant_id = $1::uuid AND status = 'failed'",
+    )
+    .bind(&acme)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(failed, 0);
+
+    // Delete.
+    let (status, _, _) = scim(
+        &h,
+        t,
+        "DELETE",
+        &format!("{base}/Users/{bob_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = scim(&h, t, "GET", &format!("{base}/Users/{bob_id}"), None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    h.wait_mailbox(&bob_id, "deleted").await;
+
+    // Revoking ends the token at once, and a replay no longer shows it.
+    let version = listed["data"][0]["version"].as_i64().unwrap();
+    let (status, _) = h
+        .admin_with_version(
+            "DELETE",
+            &format!("{tokens}/{token_id}"),
+            "scim-revoke",
+            version,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = scim(&h, t, "GET", &format!("{base}/Users"), None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, replay) = h
+        .admin(
+            "POST",
+            &tokens,
+            Some("scim-token-1"),
+            Some(json!({"description": "Okta", "expiresInDays": 30})),
+        )
+        .await;
+    assert!(replay.get("token").is_none());
+    worker.abort();
+}
+
+fn urlencode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn tenant_sso_reaches_the_cell_and_login_discovery() {
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let worker = h.spawn_worker("sso-worker");
+    let acme = h.create_tenant("tenant-sso-acme", "sso-acme").await;
+    h.bind("oidc|acme-admin", &acme, "tenant_admin").await;
+    h.bind("oidc|acme-operator", &acme, "tenant_operator").await;
+    h.wait_tenant(&acme, "active").await;
+    let domain = h.create_domain(&acme, "acme-sso.example").await;
+    h.wait_for(
+        "the domain to be set up in the cell",
+        "SELECT EXISTS (SELECT 1 FROM domains WHERE id = $1::uuid AND status = 'active')",
+        &domain,
+    )
+    .await;
+    let uri = format!("/v1/tenants/{acme}/sso");
+    let applied = |generation: i64| {
+        let h = &h;
+        let acme = acme.clone();
+        async move {
+            h.wait_for(
+                "the SSO configuration to be applied",
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM tenants WHERE id = $1::uuid AND sso_applied_generation >= {generation})"
+                ),
+                &acme,
+            )
+            .await;
+        }
+    };
+
+    // Off by default; readable by operators, changed by administrators.
+    let (status, body) = h
+        .call(Some(ACME_OPERATOR), "GET", &uri, None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["config"]["enabled"], false);
+    assert_eq!(body["data"]["config"]["usernameClaim"], "email");
+    assert_eq!(body["data"]["generation"], 0);
+    assert_eq!(body["data"]["applied"], true);
+    let (_, _, found) = discover(&h, "domain=acme-sso.example").await;
+    assert_eq!(found["data"]["sso"], Value::Null);
+
+    let enable = json!({
+        "enabled": true,
+        "issuerUrl": "https://login.acme.example/tenant/v2.0",
+        "clientId": "starmail-mail",
+        "audiences": ["api://starmail"],
+    });
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, _) = h
+        .call(
+            Some(ACME_OPERATOR),
+            "PUT",
+            &uri,
+            Some("sso-op"),
+            Some(version),
+            Some(enable.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &uri,
+            Some("sso-nover"),
+            None,
+            Some(enable.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    for (key, bad) in [
+        (
+            "sso-http",
+            json!({"enabled": true, "issuerUrl": "http://login.acme.example", "clientId": "c"}),
+        ),
+        (
+            "sso-noclient",
+            json!({"enabled": true, "issuerUrl": "https://login.acme.example"}),
+        ),
+        (
+            "sso-unknown",
+            json!({"enabled": false, "issuer": "https://login.acme.example"}),
+        ),
+    ] {
+        let (status, body) = h
+            .call(
+                Some(ACME_ADMIN),
+                "PUT",
+                &uri,
+                Some(key),
+                Some(version),
+                Some(bad),
+            )
+            .await;
+        assert!(status.is_client_error(), "{key}: {status} {body}");
+    }
+
+    // A disabled draft never reaches the cell.
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &uri,
+            Some("sso-draft"),
+            Some(version),
+            Some(json!({"enabled": false, "issuerUrl": "https://login.acme.example/tenant/v2.0"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["meta"]["jobId"].is_null());
+    assert_eq!(body["data"]["generation"], 0);
+    assert_eq!(
+        body["data"]["config"]["issuerUrl"],
+        "https://login.acme.example/tenant/v2.0"
+    );
+
+    // Enabling it queues apply_sso; discovery names the provider once the
+    // cell runs it.
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &uri,
+            Some("sso-on"),
+            Some(version),
+            Some(enable.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["generation"], 1);
+    assert!(body["meta"]["jobId"].is_string());
+    let (status, replay) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &uri,
+            Some("sso-on"),
+            Some(version),
+            Some(enable.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["meta"], body["meta"]);
+    applied(1).await;
+    let (_, body) = h
+        .call(Some(ACME_ADMIN), "GET", &uri, None, None, None)
+        .await;
+    assert_eq!(body["data"]["applied"], true);
+    assert_eq!(body["data"]["applyStatus"], "applied");
+    assert_eq!(
+        body["data"]["config"]["audiences"],
+        json!(["api://starmail"])
+    );
+    let (status, _, found) = discover(&h, "email=alice%40acme-sso.example").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        found["data"]["sso"],
+        json!({"issuer": "https://login.acme.example/tenant/v2.0", "clientId": "starmail-mail"})
+    );
+    let event: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events WHERE tenant_id = $1::uuid AND action = 'tenant.sso_applied' ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&acme)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(event["generation"], 1);
+    assert_eq!(event["enabled"], true);
+    let updated: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE tenant_id = $1::uuid AND action = 'tenant.sso_updated'",
+    )
+    .bind(&acme)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(updated, 2);
+
+    // Mailbox passwords are not used under SSO.
+    let (status, mailbox) = h.create_mailbox(&acme, &domain, "alice").await;
+    assert_eq!(status, StatusCode::CREATED, "{mailbox}");
+    let alice = mailbox["data"]["id"].as_str().unwrap().to_owned();
+    h.wait_for(
+        "alice to be provisioned",
+        "SELECT EXISTS (SELECT 1 FROM mailboxes WHERE id = $1::uuid AND status = 'active')",
+        &alice,
+    )
+    .await;
+    let alice_uri = format!("/v1/tenants/{acme}/mailboxes/{alice}");
+    let version = h.version(&alice_uri).await;
+    let (status, body) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("{alice_uri}/rotate-credentials"),
+            Some("sso-rotate"),
+            Some(version),
+            Some(json!({"password": "An0ther-Secret-Passw0rd!"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "sso_enabled");
+
+    // Reconciliation runs for cells with SSO; a run that finds nothing
+    // unknown leaves no job behind.
+    assert_eq!(
+        h.worker("sso-scheduler")
+            .schedule_reconciliation()
+            .await
+            .unwrap(),
+        1
+    );
+    h.wait_idle(&acme).await;
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE tenant_id = $1::uuid AND kind = 'reconcile_accounts'",
+    )
+    .bind(&acme)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+
+    // A suspended tenant gets a change when it is resumed.
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, _) = h
+        .admin_with_version(
+            "POST",
+            &format!("/v1/tenants/{acme}/suspend"),
+            "sso-suspend",
+            version,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    h.wait_tenant(&acme, "suspended").await;
+    h.wait_idle(&acme).await;
+    assert_eq!(
+        h.worker("sso-scheduler")
+            .schedule_reconciliation()
+            .await
+            .unwrap(),
+        0
+    );
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &uri,
+            Some("sso-off"),
+            Some(version),
+            Some(json!({"enabled": false})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["meta"]["jobId"].is_null());
+    assert_eq!(body["data"]["generation"], 2);
+    assert_eq!(body["data"]["applied"], false);
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, _) = h
+        .admin_with_version(
+            "POST",
+            &format!("/v1/tenants/{acme}/resume"),
+            "sso-resume",
+            version,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    applied(2).await;
+    h.wait_tenant(&acme, "active").await;
+    let (_, _, found) = discover(&h, "domain=acme-sso.example").await;
+    assert_eq!(found["data"]["sso"], Value::Null);
+    worker.abort();
+}
+
+/// The audit actions recorded for a tenant, oldest first.
+async fn audit_actions(h: &Harness, tenant: &str) -> Vec<(String, Value)> {
+    sqlx::query_as(
+        "SELECT action, metadata FROM audit_events WHERE tenant_id = $1::uuid ORDER BY id",
+    )
+    .bind(tenant)
+    .fetch_all(&h.pool)
+    .await
+    .unwrap()
+}
+
+/// Phase 5: encrypted backups with retention, restores with a safety
+/// backup, and legal holds that stop every destructive path.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn backups_restores_and_legal_holds() {
+    use starmail_control_plane::backup::BackupStore;
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let root =
+        std::env::temp_dir().join(format!("starmail-it-backups-{}", Uuid::now_v7().simple()));
+    let store = BackupStore::new(&root);
+    let sweeper = h
+        .worker("backup-sweeper")
+        .with_backup_store(Some(store.clone()));
+    let worker = {
+        let worker = h
+            .worker("backup-worker")
+            .with_backup_store(Some(store.clone()));
+        tokio::spawn(async move {
+            let _ = worker.run().await;
+        })
+    };
+    let acme = h.create_tenant("tenant-backup-acme", "backup-acme").await;
+    h.bind("oidc|acme-admin", &acme, "tenant_admin").await;
+    h.bind("oidc|acme-operator", &acme, "tenant_operator").await;
+    h.bind("oidc|beta-auditor", &acme, "tenant_auditor").await;
+    h.wait_tenant(&acme, "active").await;
+    let domain = h.create_domain(&acme, "backup-acme.example").await;
+    h.wait_for(
+        "the domain to be active",
+        "SELECT EXISTS (SELECT 1 FROM domains WHERE id = $1::uuid AND status = 'active')",
+        &domain,
+    )
+    .await;
+    let (status, body) = h.create_mailbox(&acme, &domain, "alice").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let alice = body["data"]["id"].as_str().unwrap().to_owned();
+    h.wait_mailbox(&alice, "active").await;
+    h.wait_idle(&acme).await;
+
+    // Policy: defaults, bounds, If-Match, tenant administrators only.
+    let policy_uri = format!("/v1/tenants/{acme}/backup-policy");
+    let (status, body) = h
+        .call(Some(BETA_AUDITOR), "GET", &policy_uri, None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["policy"],
+        json!({"enabled": false, "intervalHours": 24, "retentionDays": 30})
+    );
+    assert_eq!(body["data"]["legalHold"], false);
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, _) = h
+        .call(
+            Some(ACME_OPERATOR),
+            "PUT",
+            &policy_uri,
+            Some("policy-operator"),
+            Some(version),
+            Some(json!({"retentionDays": 7})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &policy_uri,
+            Some("policy-bad"),
+            Some(version),
+            Some(json!({"intervalHours": 0})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &policy_uri,
+            Some("policy-no-version"),
+            None,
+            Some(json!({"retentionDays": 7})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &policy_uri,
+            Some("policy-7-days"),
+            Some(version),
+            Some(json!({"retentionDays": 7})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["policy"]["retentionDays"], 7);
+
+    // A manual backup: encrypted on disk, digest recorded, 7-day retention.
+    let backups_uri = format!("/v1/tenants/{acme}/backups");
+    let (status, _) = h
+        .call(
+            Some(ACME_OPERATOR),
+            "POST",
+            &backups_uri,
+            Some("backup-op"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "operators cannot take backups"
+    );
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &backups_uri,
+            Some("backup-1"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["status"], "pending");
+    assert_eq!(body["data"]["trigger"], "manual");
+    assert!(body["data"].get("sealedKey").is_none());
+    let first = body["data"]["id"].as_str().unwrap().to_owned();
+    let (status, replay) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &backups_uri,
+            Some("backup-1"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(replay["data"]["id"], first.as_str(), "idempotent replay");
+    let completed =
+        "SELECT EXISTS (SELECT 1 FROM backups WHERE id = $1::uuid AND status = 'completed')";
+    h.wait_for("the backup to complete", completed, &first)
+        .await;
+    let (status, body) = h
+        .call(
+            Some(BETA_AUDITOR),
+            "GET",
+            &format!("{backups_uri}/{first}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let backup = &body["data"];
+    assert_eq!(backup["status"], "completed");
+    assert_eq!(backup["sha256"].as_str().unwrap().len(), 64);
+    let completed_at: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(backup["completedAt"].clone()).unwrap();
+    let expires_at: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(backup["expiresAt"].clone()).unwrap();
+    assert_eq!((expires_at - completed_at).num_days(), 7);
+    let (storage_key, sealed): (String, String) =
+        sqlx::query_as("SELECT storage_key, sealed_key FROM backups WHERE id = $1::uuid")
+            .bind(&first)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    let file = std::fs::read(root.join(&storage_key)).unwrap();
+    assert!(file.starts_with(b"STARMAIL-BACKUP\x01"));
+    assert!(
+        !String::from_utf8_lossy(&file).contains("mock cell data"),
+        "the archive is encrypted"
+    );
+    assert!(sealed.starts_with("v1."));
+    assert_eq!(backup["location"], "local");
+    assert_eq!(backup["online"], false, "a stopped-cell copy");
+    assert!(
+        store
+            .stage(
+                starmail_control_plane::backup::Location::Local,
+                &storage_key,
+                backup["sha256"].as_str().unwrap()
+            )
+            .await
+            .unwrap()
+            .is_some(),
+        "the recorded digest matches the file"
+    );
+
+    // Legal holds: auditors see them, operators cannot place them.
+    let holds_uri = format!("/v1/tenants/{acme}/legal-holds");
+    let (status, _) = h
+        .call(
+            Some(ACME_OPERATOR),
+            "POST",
+            &holds_uri,
+            Some("hold-op"),
+            None,
+            Some(json!({"reason": "Litigation"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &holds_uri,
+            Some("hold-tenant"),
+            None,
+            Some(json!({"reason": "  Litigation with Initech  ", "caseReference": "CASE-42"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let tenant_hold = body["data"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(body["data"]["reason"], "Litigation with Initech");
+    assert_eq!(body["data"]["placedByPlatform"], false);
+    assert!(
+        body["meta"]["jobId"].is_string(),
+        "the cell stops purging Trash"
+    );
+    h.wait_idle(&acme).await;
+    let purge: Vec<Value> = audit_actions(&h, &acme)
+        .await
+        .into_iter()
+        .filter(|(action, _)| action == "tenant.mail_policy_applied")
+        .map(|(_, metadata)| metadata["trashPurge"].clone())
+        .collect();
+    assert_eq!(purge.last(), Some(&json!(false)), "{purge:?}");
+    let (status, body) = h
+        .call(Some(BETA_AUDITOR), "GET", &holds_uri, None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["meta"]["active"], true);
+    let (status, _) = h
+        .call(Some(ACME_OPERATOR), "GET", &holds_uri, None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "holds may be confidential");
+
+    // Every destructive path is refused while the hold is active.
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "DELETE",
+            &format!("{backups_uri}/{first}"),
+            Some("delete-held"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "legal_hold_active", "{body}");
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &format!("{backups_uri}/{first}/restore"),
+            Some("restore-held"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = h
+        .admin_with_version(
+            "DELETE",
+            &format!("/v1/tenants/{acme}"),
+            "delete-tenant-held",
+            version,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "legal_hold_active");
+    let alice_version = h
+        .version(&format!("/v1/tenants/{acme}/mailboxes/{alice}"))
+        .await;
+    let (status, body) = h
+        .admin_with_version(
+            "DELETE",
+            &format!("/v1/tenants/{acme}/mailboxes/{alice}"),
+            "delete-alice-held",
+            alice_version,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    // Nor does the backup expire.
+    sqlx::query("UPDATE backups SET expires_at = now() - interval '1 minute' WHERE id = $1::uuid")
+        .bind(&first)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(sweeper.sweep_backups().await.unwrap(), 0);
+
+    // A platform administrator's hold only a platform administrator releases.
+    let (status, body) = h
+        .admin(
+            "POST",
+            &holds_uri,
+            Some("hold-alice"),
+            Some(json!({"reason": "Regulator inquiry", "mailboxId": alice})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(
+        body["meta"]["jobId"].is_null(),
+        "already held: nothing to apply"
+    );
+    let alice_hold = body["data"]["id"].as_str().unwrap().to_owned();
+    let release = json!({"reason": "Inquiry closed"});
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &format!("{holds_uri}/{alice_hold}/release"),
+            Some("release-alice-tenant"),
+            None,
+            Some(release.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = h
+        .admin(
+            "POST",
+            &format!("{holds_uri}/{alice_hold}/release"),
+            Some("release-alice"),
+            Some(release.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["data"]["releasedAt"].is_string());
+    let (status, body) = h
+        .admin(
+            "POST",
+            &format!("{holds_uri}/{alice_hold}/release"),
+            Some("release-alice-again"),
+            Some(release.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // Releasing the last hold lets Trash be purged and backups expire.
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &format!("{holds_uri}/{tenant_hold}/release"),
+            Some("release-tenant"),
+            None,
+            Some(json!({"reason": "Case settled"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["meta"]["jobId"].is_string());
+    h.wait_idle(&acme).await;
+    let purge: Vec<Value> = audit_actions(&h, &acme)
+        .await
+        .into_iter()
+        .filter(|(action, _)| action == "tenant.mail_policy_applied")
+        .map(|(_, metadata)| metadata["trashPurge"].clone())
+        .collect();
+    assert_eq!(purge.last(), Some(&json!(true)), "{purge:?}");
+    assert_eq!(sweeper.sweep_backups().await.unwrap(), 1);
+    let (status, key, path): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT status, sealed_key, storage_key FROM backups WHERE id = $1::uuid")
+            .bind(&first)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "deleted");
+    assert_eq!(key, None, "the key is erased");
+    assert_eq!(path, None, "the file is removed");
+    assert!(!root.join(&storage_key).exists());
+
+    // Restore: needs If-Match, takes a safety backup, converges the cell.
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &backups_uri,
+            Some("backup-2"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let second = body["data"]["id"].as_str().unwrap().to_owned();
+    h.wait_for("the second backup", completed, &second).await;
+    let restore_uri = format!("{backups_uri}/{second}/restore");
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &restore_uri,
+            Some("restore-nv"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            &restore_uri,
+            Some("restore-2"),
+            Some(version),
+            Some(json!({"safetyBackup": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["meta"]["version"], version + 1);
+    h.wait_idle(&acme).await;
+    let restored = audit_actions(&h, &acme)
+        .await
+        .into_iter()
+        .find(|(action, _)| action == "tenant.restored")
+        .map(|(_, metadata)| metadata)
+        .expect("the restore is audited");
+    assert_eq!(restored["backupId"], second.as_str());
+    let safety = restored["safetyBackupId"].as_str().unwrap().to_owned();
+    assert!(restored["restoredBytes"].as_u64().unwrap() > 0);
+    let (trigger, safety_status): (String, String) =
+        sqlx::query_as("SELECT trigger, status FROM backups WHERE id = $1::uuid")
+            .bind(&safety)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (trigger.as_str(), safety_status.as_str()),
+        ("pre_restore", "completed")
+    );
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "GET",
+            &format!("{backups_uri}/{second}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["data"]["restoredAt"].is_string(), "{body}");
+    assert_eq!(h.version(&format!("/v1/tenants/{acme}")).await, version + 1);
+
+    // Deleting a backup erases its key at once; the sweep removes the file.
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "DELETE",
+            &format!("{backups_uri}/{safety}"),
+            Some("delete-safety"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["status"], "deleted");
+    assert_eq!(body["data"]["deletedBy"], "oidc|acme-admin");
+    let erased: Option<String> =
+        sqlx::query_scalar("SELECT sealed_key FROM backups WHERE id = $1::uuid")
+            .bind(&safety)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(erased, None);
+    sweeper.sweep_backups().await.unwrap();
+    let (status, body) = h
+        .call(Some(BETA_AUDITOR), "GET", &backups_uri, None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: Vec<&str> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|backup| backup["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, [second.as_str()], "deleted backups are hidden");
+    let (_, body) = h
+        .call(
+            Some(BETA_AUDITOR),
+            "GET",
+            &format!("{backups_uri}?includeDeleted=true"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(body["data"].as_array().unwrap().len(), 3);
+
+    // Schedule: due once the interval since the last backup has passed.
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &policy_uri,
+            Some("policy-scheduled"),
+            Some(version),
+            Some(json!({"enabled": true, "intervalHours": 1, "retentionDays": 7})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        sweeper.schedule_backups().await.unwrap(),
+        0,
+        "a backup is recent"
+    );
+    sqlx::query(
+        "UPDATE backups SET created_at = now() - interval '2 hours' WHERE tenant_id = $1::uuid",
+    )
+    .bind(&acme)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(sweeper.schedule_backups().await.unwrap(), 1);
+    assert_eq!(
+        sweeper.schedule_backups().await.unwrap(),
+        0,
+        "one at a time"
+    );
+    h.wait_for(
+        "the scheduled backup",
+        "SELECT EXISTS (SELECT 1 FROM backups WHERE tenant_id = $1::uuid AND trigger = 'scheduled' AND status = 'completed')",
+        &acme,
+    )
+    .await;
+
+    // Deleting the tenant erases every backup.
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, body) = h
+        .admin_with_version(
+            "DELETE",
+            &format!("/v1/tenants/{acme}"),
+            "delete-acme",
+            version,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    h.wait_tenant(&acme, "deleted").await;
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM backups WHERE tenant_id = $1::uuid AND (status <> 'deleted' OR sealed_key IS NOT NULL)",
+    )
+    .bind(&acme)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(live, 0);
+    sweeper.sweep_backups().await.unwrap();
+    let files = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .flat_map(|dir| std::fs::read_dir(dir.path()).unwrap().flatten())
+        .count();
+    assert_eq!(files, 0, "every backup file is removed");
+
+    worker.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Send a request to any router and return status, headers and body.
+async fn raw(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let body = match body {
+        Some(value) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(serde_json::to_vec(&value).unwrap())
+        }
+        None => Body::empty(),
+    };
+    let response = app
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+fn notification(alerts: Vec<Value>) -> Value {
+    json!({
+        "version": "4", "groupKey": "{}:{}", "truncatedAlerts": 0, "status": "firing",
+        "receiver": "starmail-control-plane", "groupLabels": {}, "commonLabels": {},
+        "commonAnnotations": {}, "externalURL": "http://alertmanager:9093",
+        "alerts": alerts
+    })
+}
+
+fn am_alert(status: &str, fingerprint: &str, labels: Value, ends_at: &str) -> Value {
+    json!({
+        "status": status,
+        "labels": labels,
+        "annotations": {"summary": format!("{fingerprint} summary"), "description": "details"},
+        "startsAt": "2026-12-27T10:00:00Z",
+        "endsAt": ends_at,
+        "generatorURL": "http://prometheus:9090/graph",
+        "fingerprint": fingerprint
+    })
+}
+
+/// Phase 5: Prometheus metrics of the API, the worker and its cells, and
+/// alert routing from Alertmanager to platform operators and tenants.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn metrics_and_alert_routing() {
+    use starmail_control_plane::cell_metrics::MetricsServer;
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let worker = h.worker("metrics-worker").with_private_webhooks(true);
+    let worker_metrics = worker.metrics();
+    let worker_task = tokio::spawn(async move {
+        let _ = worker.run().await;
+    });
+    let acme = h.create_tenant("tenant-metrics-acme", "metrics-acme").await;
+    let beta = h.create_tenant("tenant-metrics-beta", "metrics-beta").await;
+    h.bind("oidc|acme-operator", &acme, "tenant_operator").await;
+    h.bind("oidc|beta-auditor", &beta, "tenant_auditor").await;
+    h.wait_tenant(&acme, "active").await;
+    h.wait_tenant(&beta, "active").await;
+    let (status, body) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{acme}/webhooks"),
+            Some("metrics-acme-hook"),
+            Some(json!({"url": "http://127.0.0.1:9/hook", "eventTypes": ["alert.*"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, _) = h
+        .admin("GET", &format!("/v1/tenants/{acme}"), None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // API metrics: bearer token, text format, route templates, tenant gauges.
+    let bearer = format!("Bearer {METRICS_TOKEN}");
+    let (status, headers, _) = raw(&h.app, "GET", "/metrics", &[], None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(headers["www-authenticate"], "Bearer");
+    let (status, _, _) = raw(
+        &h.app,
+        "GET",
+        "/metrics",
+        &[("authorization", &format!("Bearer {ADMIN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "the admin token is not the metrics token"
+    );
+    let (status, headers, text) = raw(
+        &h.app,
+        "GET",
+        "/metrics",
+        &[("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        headers["content-type"],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    for expected in [
+        "starmail_build_info{version=\"",
+        "starmail_tenants{status=\"active\"} 2\n",
+        "starmail_tenants{status=\"failed\"} 0\n",
+        "starmail_http_requests_total{method=\"POST\",route=\"/v1/tenants\",status=\"201\"} 2\n",
+        "starmail_http_requests_total{method=\"GET\",route=\"/v1/tenants/{tenant_id}\",status=\"200\"} 1\n",
+        "starmail_http_request_duration_seconds_bucket{method=\"POST\",route=\"/v1/tenants\",le=\"+Inf\"} 2\n",
+        "starmail_jobs_oldest_pending_age_seconds ",
+        "starmail_webhook_deliveries_pending 0\n",
+        "starmail_metrics_scrape_error 0\n",
+        &format!(
+            "starmail_tenant_info{{tenant=\"metrics-acme\",tenant_id=\"{acme}\",status=\"active\",plan=\"business\"}} 1\n"
+        ),
+        &format!("starmail_tenant_cell_ready{{tenant=\"metrics-acme\",tenant_id=\"{acme}\"}} 1\n"),
+        &format!(
+            "starmail_tenant_storage_limit_bytes{{tenant=\"metrics-acme\",tenant_id=\"{acme}\"}} 1099511627776\n"
+        ),
+        &format!(
+            "starmail_tenant_backup_enabled{{tenant=\"metrics-beta\",tenant_id=\"{beta}\"}} 0\n"
+        ),
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    assert!(
+        !text.contains(&format!("/v1/tenants/{acme}")),
+        "no identifiers in route labels"
+    );
+
+    // Without tokens the endpoints do not exist.
+    let bare = api::router(AppState::new(
+        h.pool.clone(),
+        ADMIN.to_owned(),
+        h.secrets.clone(),
+    ));
+    let (status, _, _) = raw(
+        &bare,
+        "GET",
+        "/metrics",
+        &[("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = raw(
+        &bare,
+        "POST",
+        "/v1/alerts/alertmanager",
+        &[],
+        Some(notification(vec![])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Worker metrics, cell target discovery and the cell proxy.
+    assert!(worker_metrics.jobs.get(&["provision_tenant", "succeeded"]) >= 2);
+    let server = MetricsServer::new(
+        h.pool.clone(),
+        h.secrets.clone(),
+        Provisioner::Mock,
+        METRICS_TOKEN,
+        worker_metrics.clone(),
+        "metrics-worker",
+    )
+    .unwrap()
+    .router();
+    let auth = [
+        ("authorization", bearer.as_str()),
+        ("host", "control-plane-worker:9187"),
+    ];
+    let (status, _, _) = raw(&server, "GET", "/metrics/targets", &[("host", "x:1")], None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, text) = raw(&server, "GET", "/metrics", &auth, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        text.contains("starmail_worker_info{worker_id=\"metrics-worker\""),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "starmail_worker_jobs_total{kind=\"provision_tenant\",outcome=\"succeeded\"}"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("starmail_worker_job_duration_seconds_count{kind=\"provision_tenant\"}"),
+        "{text}"
+    );
+    let (status, _, text) = raw(&server, "GET", "/metrics/targets", &auth, None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let targets: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(targets.as_array().unwrap().len(), 2, "{targets}");
+    assert_eq!(targets[0]["targets"], json!(["control-plane-worker:9187"]));
+    assert_eq!(targets[0]["labels"]["tenant"], "metrics-acme");
+    assert_eq!(targets[0]["labels"]["tenant_id"], acme.as_str());
+    assert_eq!(
+        targets[0]["labels"]["__metrics_path__"],
+        format!("/metrics/cells/{acme}")
+    );
+    let (status, _, _) = raw(
+        &server,
+        "GET",
+        "/metrics/targets",
+        &[("authorization", &bearer), ("host", "evil\"host")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, headers, text) = raw(
+        &server,
+        "GET",
+        &format!("/metrics/cells/{acme}"),
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        headers["content-type"],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    assert!(text.contains("starmail_mock_cell_up"), "{text}");
+    let (status, _, _) = raw(
+        &server,
+        "GET",
+        &format!("/metrics/cells/{}", Uuid::now_v7()),
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(worker_metrics.cell_scrapes.get(&["ok"]), 1);
+    assert_eq!(worker_metrics.cell_scrapes.get(&["unknown"]), 1);
+
+    // Alertmanager notifications: tenant-facing, platform, invalid.
+    let am = format!("Bearer {ALERTMANAGER_TOKEN}");
+    let tenant_alert = |status: &str, ends_at: &str| {
+        am_alert(
+            status,
+            "aa01",
+            json!({"alertname": "StarMailTenantStorageSoftLimit", "severity": "warning",
+                   "audience": "tenant", "tenant_id": acme, "tenant": "metrics-acme",
+                   "instance": "control-plane-api:8088"}),
+            ends_at,
+        )
+    };
+    let platform_alert = am_alert(
+        "firing",
+        "bb02",
+        json!({"alertname": "StarMailCellScrapeFailing", "severity": "critical", "tenant_id": acme}),
+        "0001-01-01T00:00:00Z",
+    );
+    let invalid = am_alert(
+        "firing",
+        "cc03",
+        json!({"severity": "critical"}),
+        "0001-01-01T00:00:00Z",
+    );
+    let first = notification(vec![
+        tenant_alert("firing", "0001-01-01T00:00:00Z"),
+        platform_alert.clone(),
+        invalid,
+    ]);
+    let (status, _, _) = raw(
+        &h.app,
+        "POST",
+        "/v1/alerts/alertmanager",
+        &[("authorization", &bearer)],
+        Some(first.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "the metrics token is not the Alertmanager token"
+    );
+    let (status, _, text) = raw(
+        &h.app,
+        "POST",
+        "/v1/alerts/alertmanager",
+        &[("authorization", &am)],
+        Some(first.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({"received": 2, "rejected": 1, "transitions": 2})
+    );
+    // Alertmanager repeats (and HA pairs) change nothing but the count.
+    let (status, _, text) = raw(
+        &h.app,
+        "POST",
+        "/v1/alerts/alertmanager",
+        &[("authorization", &am)],
+        Some(first),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["transitions"],
+        0
+    );
+    let (status, _, _) = raw(
+        &h.app,
+        "POST",
+        "/v1/alerts/alertmanager",
+        &[("authorization", &am)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let firing: Vec<String> = audit_actions(&h, &acme)
+        .await
+        .into_iter()
+        .map(|(action, _)| action)
+        .filter(|action| action.starts_with("alert."))
+        .collect();
+    assert_eq!(
+        firing,
+        vec!["alert.firing"],
+        "only the tenant-facing alert, once"
+    );
+    let platform: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action, actor_id FROM audit_events WHERE tenant_id IS NULL AND action LIKE 'alert.%'",
+    )
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        platform,
+        vec![("alert.firing".to_owned(), "alertmanager".to_owned())]
+    );
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM webhook_deliveries WHERE tenant_id = $1::uuid AND event_type = 'alert.firing'",
+    )
+    .bind(&acme)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, 1, "the tenant's webhook gets the alert");
+
+    // Tenants see their tenant-facing alerts only, without labels.
+    let tenant_alerts = format!("/v1/tenants/{acme}/alerts");
+    let (status, body) = h
+        .call(Some(ACME_OPERATOR), "GET", &tenant_alerts, None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["meta"]["firing"], 1);
+    let data = body["data"].as_array().unwrap();
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[0]["name"], "StarMailTenantStorageSoftLimit");
+    assert_eq!(data[0]["summary"], "aa01 summary");
+    assert_eq!(data[0]["status"], "firing");
+    assert!(
+        data[0].get("labels").is_none() && data[0].get("fingerprint").is_none(),
+        "{body}"
+    );
+    let (status, _) = h
+        .call(Some(BETA_AUDITOR), "GET", &tenant_alerts, None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = h
+        .call(
+            Some(BETA_AUDITOR),
+            "GET",
+            &format!("/v1/tenants/{beta}/alerts"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"], json!([]));
+    let (status, _) = h
+        .call(
+            Some(ACME_OPERATOR),
+            "GET",
+            &format!("{tenant_alerts}?audience=platform"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Platform administrators see everything, labels included.
+    let (status, _) = h
+        .call(Some(ACME_OPERATOR), "GET", "/v1/alerts", None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = h.admin("GET", "/v1/alerts?status=firing", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["meta"]["firing"], 2);
+    let all = body["data"].as_array().unwrap();
+    let platform_row = all.iter().find(|a| a["fingerprint"] == "bb02").unwrap();
+    assert_eq!(platform_row["audience"], "platform");
+    // The tenant is named (platform administrators filter by it), but the
+    // audience keeps it out of the tenant's view, audit log and webhooks.
+    assert_eq!(platform_row["tenantId"], acme.as_str());
+    assert_eq!(platform_row["severity"], "critical");
+    assert_eq!(platform_row["labels"]["tenant_id"], acme.as_str());
+    let tenant_row = all.iter().find(|a| a["fingerprint"] == "aa01").unwrap();
+    assert_eq!(tenant_row["notifications"], 2);
+    assert_eq!(tenant_row["tenantId"], acme.as_str());
+    let (status, body) = h
+        .admin("GET", "/v1/alerts?audience=tenant", None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    let (status, _) = h
+        .admin("GET", "/v1/alerts?status=pending", None, None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, _, text) = raw(
+        &h.app,
+        "GET",
+        "/metrics",
+        &[("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert!(
+        text.contains("starmail_alerts_firing{audience=\"platform\",severity=\"critical\"} 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "starmail_tenant_alerts_firing{{tenant=\"metrics-acme\",tenant_id=\"{acme}\"}} 1\n"
+        )),
+        "{text}"
+    );
+
+    // Resolution is audited once; a late firing repeat cannot reopen it.
+    let resolved = notification(vec![tenant_alert("resolved", "2026-12-27T10:30:00Z")]);
+    let (_, _, text) = raw(
+        &h.app,
+        "POST",
+        "/v1/alerts/alertmanager",
+        &[("authorization", &am)],
+        Some(resolved.clone()),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["transitions"],
+        1,
+        "{text}"
+    );
+    let (_, _, text) = raw(
+        &h.app,
+        "POST",
+        "/v1/alerts/alertmanager",
+        &[("authorization", &am)],
+        Some(resolved),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["transitions"],
+        0,
+        "{text}"
+    );
+    let late = notification(vec![tenant_alert("firing", "0001-01-01T00:00:00Z")]);
+    let (_, _, text) = raw(
+        &h.app,
+        "POST",
+        "/v1/alerts/alertmanager",
+        &[("authorization", &am)],
+        Some(late),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["transitions"],
+        0,
+        "{text}"
+    );
+    let (_, body) = h
+        .call(
+            Some(ACME_OPERATOR),
+            "GET",
+            &format!("{tenant_alerts}?status=all"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(body["meta"]["firing"], 0, "{body}");
+    assert_eq!(body["data"][0]["status"], "resolved");
+    assert_eq!(body["data"][0]["resolvedAt"], "2026-12-27T10:30:00Z");
+    let actions: Vec<String> = audit_actions(&h, &acme)
+        .await
+        .into_iter()
+        .map(|(action, _)| action)
+        .filter(|action| action.starts_with("alert."))
+        .collect();
+    assert_eq!(actions, vec!["alert.firing", "alert.resolved"]);
+    let (status, body) = h
+        .call(
+            Some(ACME_OPERATOR),
+            "GET",
+            &format!("{tenant_alerts}?status=firing"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"], json!([]));
+
+    // An alert naming an unknown tenant stays a platform alert.
+    let ghost = notification(vec![am_alert(
+        "firing",
+        "dd04",
+        json!({"alertname": "X", "audience": "tenant", "tenant_id": Uuid::now_v7().to_string()}),
+        "0001-01-01T00:00:00Z",
+    )]);
+    let (status, _, _) = raw(
+        &h.app,
+        "POST",
+        "/v1/alerts/alertmanager",
+        &[("authorization", &am)],
+        Some(ghost),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (audience, tenant): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT audience, tenant_id FROM alerts WHERE fingerprint = 'dd04'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!((audience.as_str(), tenant), ("platform", None));
+
+    // Resolved alerts are pruned after the retention period.
+    sqlx::query(
+        "UPDATE alerts SET resolved_at = now() - interval '91 days' WHERE fingerprint = 'aa01'",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(api::prune_alerts(&h.pool).await.unwrap(), 1);
+    assert_eq!(api::prune_alerts(&h.pool).await.unwrap(), 0);
+    worker_task.abort();
+}
+
+// ------------------------------------------------- bulk import and migration
+
+/// A message in the fake IMAP source.
+#[derive(Clone)]
+struct FakeMessage {
+    uid: u32,
+    flags: &'static str,
+}
+
+struct FakeFolder {
+    name: &'static str,
+    attributes: &'static str,
+    uid_validity: u32,
+    messages: Vec<FakeMessage>,
+}
+
+fn fake_body(folder: &str, uid: u32) -> String {
+    format!(
+        "From: old@legacy.example\r\nTo: ann@import.acme.example\r\nSubject: {folder} {uid}\r\n\r\nbody of {uid}\r\n"
+    )
+}
+
+/// An in-process IMAP server (no TLS): enough of RFC 3501 for the
+/// migration client, recording every body it serves.
+struct FakeImap {
+    port: u16,
+    fetched: Arc<std::sync::Mutex<Vec<(String, u32)>>>,
+    logins: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(TABLE[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+impl FakeImap {
+    async fn start(username: &'static str, password: &'static str) -> Self {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let folders = Arc::new(vec![
+            FakeFolder {
+                name: "INBOX",
+                attributes: "\\HasNoChildren",
+                uid_validity: 11,
+                messages: vec![
+                    FakeMessage {
+                        uid: 1,
+                        flags: "\\Seen",
+                    },
+                    FakeMessage {
+                        uid: 2,
+                        flags: "\\Deleted",
+                    },
+                    FakeMessage {
+                        uid: 3,
+                        flags: "\\Flagged $Forwarded",
+                    },
+                ],
+            },
+            FakeFolder {
+                name: "Sent",
+                attributes: "\\HasNoChildren \\Sent",
+                uid_validity: 12,
+                messages: vec![FakeMessage {
+                    uid: 5,
+                    flags: "\\Seen",
+                }],
+            },
+            FakeFolder {
+                name: "Archive",
+                attributes: "\\Noselect \\HasChildren",
+                uid_validity: 13,
+                messages: vec![],
+            },
+            FakeFolder {
+                name: "Archive/2019",
+                attributes: "\\HasNoChildren",
+                uid_validity: 14,
+                messages: vec![
+                    FakeMessage { uid: 7, flags: "" },
+                    FakeMessage {
+                        uid: 8,
+                        flags: "\\Answered",
+                    },
+                ],
+            },
+            FakeFolder {
+                name: "Caf&AOk-",
+                attributes: "\\HasNoChildren",
+                uid_validity: 15,
+                messages: vec![FakeMessage { uid: 2, flags: "" }],
+            },
+            FakeFolder {
+                name: "Spam",
+                attributes: "\\HasNoChildren \\Junk",
+                uid_validity: 16,
+                messages: vec![FakeMessage { uid: 1, flags: "" }],
+            },
+            FakeFolder {
+                name: "Empty",
+                attributes: "\\HasNoChildren",
+                uid_validity: 17,
+                messages: vec![],
+            },
+        ]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fetched: Arc<std::sync::Mutex<Vec<(String, u32)>>> = Arc::default();
+        let logins: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let expected = base64_encode(format!("\0{username}\0{password}").as_bytes());
+        let (fetched_log, login_count) = (fetched.clone(), logins.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let folders = folders.clone();
+                let expected = expected.clone();
+                let fetched = fetched_log.clone();
+                let logins = login_count.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read);
+                    let mut selected: Option<usize> = None;
+                    let mut authenticated = false;
+                    let _ = write.write_all(b"* OK fake IMAP ready\r\n").await;
+                    loop {
+                        let mut line = String::new();
+                        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let line = line.trim_end();
+                        let (tag, rest) = line.split_once(' ').unwrap_or((line, ""));
+                        let upper = rest.to_ascii_uppercase();
+                        let mut out = String::new();
+                        if upper == "CAPABILITY" {
+                            out.push_str("* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n");
+                            out.push_str(&format!("{tag} OK done\r\n"));
+                        } else if upper == "AUTHENTICATE PLAIN" {
+                            let _ = write.write_all(b"+ \r\n").await;
+                            let mut credentials = String::new();
+                            let _ = lines.read_line(&mut credentials).await;
+                            if credentials.trim_end() == expected {
+                                authenticated = true;
+                                logins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                out.push_str(&format!("{tag} OK signed in\r\n"));
+                            } else {
+                                out.push_str(&format!(
+                                    "{tag} NO [AUTHENTICATIONFAILED] invalid credentials\r\n"
+                                ));
+                            }
+                        } else if !authenticated && upper != "LOGOUT" {
+                            out.push_str(&format!("{tag} BAD sign in first\r\n"));
+                        } else if upper.starts_with("LIST ") {
+                            for folder in folders.iter() {
+                                out.push_str(&format!(
+                                    "* LIST ({}) \"/\" \"{}\"\r\n",
+                                    folder.attributes, folder.name
+                                ));
+                            }
+                            out.push_str(&format!("{tag} OK listed\r\n"));
+                        } else if upper.starts_with("EXAMINE ") {
+                            let name = rest[8..].trim_matches('"');
+                            match folders.iter().position(|folder| folder.name == name) {
+                                Some(index) => {
+                                    selected = Some(index);
+                                    let folder = &folders[index];
+                                    out.push_str(&format!(
+                                        "* {} EXISTS\r\n",
+                                        folder.messages.len()
+                                    ));
+                                    out.push_str(&format!(
+                                        "* OK [UIDVALIDITY {}] UIDs valid\r\n",
+                                        folder.uid_validity
+                                    ));
+                                    out.push_str(&format!("{tag} OK [READ-ONLY] examined\r\n"));
+                                }
+                                None => out.push_str(&format!("{tag} NO no such folder\r\n")),
+                            }
+                        } else if upper.starts_with("UID FETCH ") {
+                            let folder = &folders[selected.expect("a selected folder")];
+                            let arguments = &rest[10..];
+                            let (set, items) = arguments.split_once(' ').unwrap();
+                            let wanted: Vec<u32> = if let Some(from) = set.strip_suffix(":*") {
+                                let from: u32 = from.parse().unwrap();
+                                let mut uids: Vec<u32> = folder
+                                    .messages
+                                    .iter()
+                                    .map(|message| message.uid)
+                                    .filter(|uid| *uid >= from)
+                                    .collect();
+                                // RFC 3501: n:* includes the last message.
+                                if uids.is_empty()
+                                    && let Some(last) = folder.messages.last()
+                                {
+                                    uids.push(last.uid);
+                                }
+                                uids
+                            } else {
+                                set.split(',')
+                                    .flat_map(|part| match part.split_once(':') {
+                                        Some((a, b)) => (a.parse::<u32>().unwrap()
+                                            ..=b.parse::<u32>().unwrap())
+                                            .collect::<Vec<_>>(),
+                                        None => vec![part.parse().unwrap()],
+                                    })
+                                    .collect()
+                            };
+                            let bodies = items.to_ascii_uppercase().contains("BODY.PEEK[]");
+                            for (sequence, message) in folder.messages.iter().enumerate() {
+                                if !wanted.contains(&message.uid) {
+                                    continue;
+                                }
+                                let body = fake_body(folder.name, message.uid);
+                                if bodies {
+                                    fetched
+                                        .lock()
+                                        .unwrap()
+                                        .push((folder.name.to_owned(), message.uid));
+                                    out.push_str(&format!(
+                                        "* {} FETCH (UID {} FLAGS ({}) INTERNALDATE \"17-Jul-1996 02:44:25 -0700\" BODY[] {{{}}}\r\n{})\r\n",
+                                        sequence + 1, message.uid, message.flags, body.len(), body
+                                    ));
+                                } else {
+                                    out.push_str(&format!(
+                                        "* {} FETCH (UID {} FLAGS ({}) RFC822.SIZE {})\r\n",
+                                        sequence + 1,
+                                        message.uid,
+                                        message.flags,
+                                        body.len()
+                                    ));
+                                }
+                            }
+                            // An unsolicited update from another session.
+                            out.push_str("* 1 FETCH (FLAGS (\\Seen))\r\n");
+                            out.push_str(&format!("{tag} OK fetched\r\n"));
+                        } else if upper == "LOGOUT" {
+                            let _ = write
+                                .write_all(format!("* BYE\r\n{tag} OK bye\r\n").as_bytes())
+                                .await;
+                            return;
+                        } else {
+                            out.push_str(&format!("{tag} BAD unknown command\r\n"));
+                        }
+                        if write.write_all(out.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            port,
+            fetched,
+            logins,
+        }
+    }
+}
+
+async fn send_csv(
+    h: &Harness,
+    token: &str,
+    uri: &str,
+    key: Option<&str>,
+    body: &str,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "text/csv; charset=utf-8");
+    if let Some(key) = key {
+        builder = builder.header("idempotency-key", key);
+    }
+    let response = h
+        .app
+        .clone()
+        .oneshot(builder.body(Body::from(body.to_owned())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn migration(h: &Harness, tenant: &str, id: &str) -> Value {
+    let (status, body) = h
+        .admin(
+            "GET",
+            &format!("/v1/tenants/{tenant}/migrations/{id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"].clone()
+}
+
+/// Phase 5: bulk mailbox import and export, and mail migration from an
+/// external IMAP server in resumable slices.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn bulk_import_export_and_mail_migration() {
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    // A zero slice: every migration job copies one batch, then yields.
+    let spawn = |h: &Harness| {
+        let worker = h
+            .worker("integration-bulk")
+            .with_migrations(true, Duration::ZERO);
+        tokio::spawn(async move {
+            let _ = worker.run().await;
+        })
+    };
+    let worker = spawn(&h);
+    let acme = h.create_tenant("tenant-bulk", "bulk-test").await;
+    h.create_domain(&acme, "import.acme.example").await;
+    h.wait_for(
+        "the domain to be provisioned",
+        "SELECT EXISTS (SELECT 1 FROM domains WHERE tenant_id = $1::uuid AND status = 'active')",
+        &acme,
+    )
+    .await;
+    h.bind("oidc|beta-auditor", &acme, "tenant_auditor").await;
+    let imports = format!("/v1/tenants/{acme}/mailbox-imports");
+    let password = "Imported-Passw0rd-1234";
+
+    // A JSON import with problems: every row is reported, nothing written.
+    let (status, body) = h
+        .admin(
+            "POST",
+            &imports,
+            Some("import-invalid"),
+            Some(json!({"mailboxes": [
+                {"address": "ann@import.acme.example", "password": password},
+                {"address": "ANN@import.acme.example", "password": password},
+                {"address": "bob@elsewhere.example", "password": password},
+                {"address": "carl@import.acme.example", "password": "short"},
+                {"address": "dora@import.acme.example"},
+                {"address": "not-an-address", "password": password},
+                {"address": "eve@import.acme.example", "password": password, "quotaBytes": 1024}
+            ]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "import_invalid");
+    let codes: Vec<(i64, String)> = body["error"]["details"]["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|error| {
+            (
+                error["row"].as_i64().unwrap(),
+                error["code"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        vec![
+            (2, "duplicate_address".to_owned()),
+            (3, "unknown_domain".to_owned()),
+            (4, "invalid_password".to_owned()),
+            (5, "password_required".to_owned()),
+            (6, "invalid_address".to_owned()),
+            (7, "invalid_quota".to_owned()),
+        ]
+    );
+    let count = |h: &Harness| {
+        let pool = h.pool.clone();
+        let tenant = acme.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM mailboxes WHERE tenant_id = $1::uuid AND status <> 'deleted'",
+            )
+            .bind(tenant)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(count(&h).await, 0);
+
+    // CSV: a dry run first, then the import itself.
+    let csv = format!(
+        "address,displayName,quotaBytes,password\r\nann@import.acme.example,Ann,33554432,{password}\r\nbob@import.acme.example,\"Bob, B.\",,{password}\r\ncarl@import.acme.example,'=cmd(),,{password}\r\n"
+    );
+    let (status, dry) = send_csv(&h, ADMIN, &format!("{imports}?dryRun=true"), None, &csv).await;
+    assert_eq!(status, StatusCode::OK, "{dry}");
+    assert_eq!(dry["data"]["dryRun"], true);
+    assert_eq!(dry["data"]["create"].as_array().unwrap().len(), 3);
+    assert_eq!(dry["data"]["create"][0]["row"], 2);
+    assert_eq!(count(&h).await, 0);
+    let (status, missing_key) = send_csv(&h, ADMIN, &imports, None, &csv).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{missing_key}");
+    let (status, auditor) =
+        send_csv(&h, BETA_AUDITOR, &imports, Some("import-auditor"), &csv).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{auditor}");
+    let (status, imported) = send_csv(&h, ADMIN, &imports, Some("import-csv"), &csv).await;
+    assert_eq!(status, StatusCode::CREATED, "{imported}");
+    assert_eq!(imported["data"]["created"].as_array().unwrap().len(), 3);
+    let (status, replay) = send_csv(&h, ADMIN, &imports, Some("import-csv"), &csv).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(replay, imported);
+    assert_eq!(count(&h).await, 3);
+    let import_id = imported["data"]["importId"].as_str().unwrap().to_owned();
+    let actions = audit_actions(&h, &acme).await;
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|(action, metadata)| action == "mailbox.created"
+                && metadata["importId"] == import_id.as_str())
+            .count(),
+        3
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|(action, metadata)| action == "mailbox.import_completed"
+                && metadata["created"] == 3)
+    );
+    // No password reaches the audit log or the idempotency record.
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM audit_events WHERE metadata::text LIKE $1) + (SELECT count(*) FROM idempotency_keys WHERE response_body::text LIKE $1)",
+    )
+    .bind(format!("%{password}%"))
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 0);
+
+    // Existing addresses fail the import, or are skipped on request.
+    let again = format!(
+        "address,password\nann@import.acme.example,{password}\ndora@import.acme.example,{password}\n"
+    );
+    let (status, exists) = send_csv(&h, ADMIN, &imports, Some("import-again-fail"), &again).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{exists}");
+    assert_eq!(
+        exists["error"]["details"]["errors"][0]["code"],
+        "mailbox_exists"
+    );
+    let (status, skipped) = send_csv(
+        &h,
+        ADMIN,
+        &format!("{imports}?onExisting=skip"),
+        Some("import-again-skip"),
+        &again,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{skipped}");
+    assert_eq!(skipped["data"]["created"].as_array().unwrap().len(), 1);
+    assert_eq!(skipped["data"]["skipped"][0]["reason"], "exists");
+
+    // The whole batch must fit the quota.
+    let (status, quota) = h
+        .admin(
+            "POST",
+            &imports,
+            Some("import-quota"),
+            Some(json!({"mailboxes": [
+                {"address": "huge@import.acme.example", "password": password, "quotaBytes": 1_000_000_000_000_000_i64}
+            ]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{quota}");
+    assert_eq!(quota["error"]["code"], "quota_exceeded");
+
+    // Export: CSV (formula-safe, importable again) and JSON.
+    let (status, headers, bytes) = h
+        .call_raw(BETA_AUDITOR, &format!("/v1/tenants/{acme}/mailbox-export"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/csv")
+    );
+    assert!(
+        headers["content-disposition"]
+            .to_str()
+            .unwrap()
+            .contains("bulk-test-mailboxes-")
+    );
+    let exported = String::from_utf8(bytes).unwrap();
+    let lines: Vec<&str> = exported.lines().collect();
+    assert_eq!(
+        lines[0],
+        "address,displayName,quotaBytes,status,usedBytes,createdAt"
+    );
+    assert_eq!(lines.len(), 5, "{exported}");
+    assert!(lines[1].starts_with("ann@import.acme.example,Ann,33554432,"));
+    assert!(lines[2].starts_with("bob@import.acme.example,\"Bob, B.\","));
+    assert!(lines[3].starts_with("carl@import.acme.example,'=cmd(),"));
+    assert!(!exported.contains(password));
+    let (status, round_trip) = send_csv(
+        &h,
+        ADMIN,
+        &format!("{imports}?dryRun=true&onExisting=skip"),
+        None,
+        &exported,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{round_trip}");
+    assert_eq!(round_trip["data"]["skipped"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        round_trip["meta"]["ignoredColumns"],
+        json!(["status", "usedbytes", "createdat"])
+    );
+    let (status, json_export) = h
+        .admin(
+            "GET",
+            &format!("/v1/tenants/{acme}/mailbox-export?format=json"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_export["meta"]["count"], 4);
+    assert_eq!(json_export["data"][2]["displayName"], "=cmd()");
+    assert!(
+        audit_actions(&h, &acme)
+            .await
+            .iter()
+            .any(|(action, _)| action == "mailbox.exported")
+    );
+
+    // Mail migration from the fake IMAP source.
+    h.wait_idle(&acme).await;
+    let ann = imported["data"]["created"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bob = imported["data"]["created"][1]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let source = FakeImap::start("legacy-ann", "legacy-secret").await;
+    let migrations = format!("/v1/tenants/{acme}/migrations");
+    let request = |mailbox: &str, secret: &str| {
+        json!({
+            "mailboxId": mailbox,
+            "source": {"host": "127.0.0.1", "port": source.port, "security": "none",
+                       "username": "legacy-ann", "password": secret},
+            "excludeFolders": ["Spam"]
+        })
+    };
+    let (status, denied) = h
+        .call(
+            Some(BETA_AUDITOR),
+            "POST",
+            &migrations,
+            Some("migrate-auditor"),
+            None,
+            Some(request(&ann, "legacy-secret")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let (status, created) = h
+        .admin(
+            "POST",
+            &migrations,
+            Some("migrate-ann"),
+            Some(request(&ann, "legacy-secret")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let ann_migration = created["data"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["data"]["status"], "queued");
+    assert_eq!(created["data"]["sourcePort"], source.port);
+    assert!(created["data"].get("sealedPassword").is_none());
+    assert!(created["data"].get("checkpoint").is_none());
+    assert!(!created.to_string().contains("legacy-secret"));
+    h.wait_for(
+        "the migration to succeed",
+        "SELECT EXISTS (SELECT 1 FROM mail_migrations WHERE id = $1::uuid AND status = 'succeeded')",
+        &ann_migration,
+    )
+    .await;
+    let done = migration(&h, &acme, &ann_migration).await;
+    // INBOX 2 (one deleted message skipped), Sent 1, Archive/2019 2, Café 1;
+    // Spam excluded, Archive not selectable, Empty empty.
+    assert_eq!(done["messagesImported"], 6, "{done}");
+    assert_eq!(done["messagesSkipped"], 1, "{done}");
+    assert_eq!(
+        (done["foldersTotal"].clone(), done["foldersDone"].clone()),
+        (json!(5), json!(5))
+    );
+    let expected_bytes: usize = [
+        ("INBOX", 1),
+        ("INBOX", 3),
+        ("Sent", 5),
+        ("Archive/2019", 7),
+        ("Archive/2019", 8),
+        ("Caf&AOk-", 2),
+    ]
+    .iter()
+    .map(|(folder, uid)| fake_body(folder, *uid).len())
+    .sum();
+    assert_eq!(done["bytesImported"], expected_bytes);
+    assert!(done["finishedAt"].is_string() && done["error"].is_null());
+    let mut fetched = source.fetched.lock().unwrap().clone();
+    let fetched_count = fetched.len();
+    fetched.sort();
+    fetched.dedup();
+    assert_eq!(
+        fetched.len(),
+        fetched_count,
+        "a message was fetched twice: {fetched:?}"
+    );
+    assert_eq!(fetched_count, 6);
+    assert!(!fetched.iter().any(|(folder, _)| folder == "Spam"));
+    // One batch per slice: the copy took several resumed jobs.
+    let slices: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = 'migrate_mailbox' AND resource_id = $1::uuid AND status = 'succeeded'",
+    )
+    .bind(&ann_migration)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(slices >= 5, "{slices} slices");
+    assert!(source.logins.load(std::sync::atomic::Ordering::SeqCst) >= 5);
+    let (password_left, checkpoint): (Option<String>, Value) = sqlx::query_as(
+        "SELECT sealed_password, checkpoint FROM mail_migrations WHERE id = $1::uuid",
+    )
+    .bind(&ann_migration)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(password_left.is_none());
+    assert_eq!(checkpoint["folders"]["INBOX"]["lastUid"], 3);
+    assert_eq!(checkpoint["folders"]["Caf&AOk-"]["done"], true);
+    let actions = audit_actions(&h, &acme).await;
+    assert!(
+        actions
+            .iter()
+            .any(|(action, _)| action == "mailbox.migration_requested")
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|(action, metadata)| action == "mailbox.migration_completed"
+                && metadata["messagesImported"] == 6)
+    );
+
+    // While no worker runs: one migration per mailbox, and cancellation.
+    worker.abort();
+    let _ = worker.await;
+    let (status, queued) = h
+        .admin(
+            "POST",
+            &migrations,
+            Some("migrate-bob-1"),
+            Some(request(&bob, "legacy-secret")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let queued_id = queued["data"]["id"].as_str().unwrap().to_owned();
+    let (status, conflict) = h
+        .admin(
+            "POST",
+            &migrations,
+            Some("migrate-bob-2"),
+            Some(request(&bob, "legacy-secret")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "migration_in_progress");
+    let (status, _) = h
+        .admin_with_version(
+            "POST",
+            &format!("{migrations}/{queued_id}/cancel"),
+            "cancel-bob-stale",
+            9,
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    let (status, cancelled) = h
+        .admin_with_version(
+            "POST",
+            &format!("{migrations}/{queued_id}/cancel"),
+            "cancel-bob",
+            1,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["data"]["status"], "cancelled");
+
+    // Wrong credentials fail at once; a retry with the right password
+    // resumes the same migration.
+    let (status, wrong) = h
+        .admin(
+            "POST",
+            &migrations,
+            Some("migrate-bob-3"),
+            Some(request(&bob, "not-the-password")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{wrong}");
+    let wrong_id = wrong["data"]["id"].as_str().unwrap().to_owned();
+    let worker = spawn(&h);
+    h.wait_for(
+        "the migration to fail",
+        "SELECT EXISTS (SELECT 1 FROM mail_migrations WHERE id = $1::uuid AND status = 'failed')",
+        &wrong_id,
+    )
+    .await;
+    let failed = migration(&h, &acme, &wrong_id).await;
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("refused the credentials"),
+        "{failed}"
+    );
+    assert_eq!(
+        migration(&h, &acme, &queued_id).await["status"],
+        "cancelled"
+    );
+    let failed_attempts: i32 = sqlx::query_scalar(
+        "SELECT max(attempts) FROM jobs WHERE kind = 'migrate_mailbox' AND resource_id = $1::uuid",
+    )
+    .bind(&wrong_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(failed_attempts, 1, "a refused password is not retried");
+    let (status, _, metrics) = raw(
+        &h.app,
+        "GET",
+        "/metrics",
+        &[("authorization", &format!("Bearer {METRICS_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        metrics.contains("starmail_mail_migrations{status=\"failed_last_day\"} 1\n"),
+        "{metrics}"
+    );
+    assert!(metrics.contains("starmail_mail_migrations{status=\"queued\"} 0\n"));
+    let version = failed["version"].as_i64().unwrap();
+    let (status, not_failed) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("{migrations}/{ann_migration}/retry"),
+            Some("retry-ann"),
+            Some(done["version"].as_i64().unwrap()),
+            Some(json!({"password": "legacy-secret"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{not_failed}");
+    let (status, retried) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("{migrations}/{wrong_id}/retry"),
+            Some("retry-bob"),
+            Some(version),
+            Some(json!({"password": "legacy-secret"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{retried}");
+    assert_eq!(retried["data"]["status"], "queued");
+    h.wait_for(
+        "the retried migration to succeed",
+        "SELECT EXISTS (SELECT 1 FROM mail_migrations WHERE id = $1::uuid AND status = 'succeeded')",
+        &wrong_id,
+    )
+    .await;
+    assert_eq!(migration(&h, &acme, &wrong_id).await["messagesImported"], 6);
+    let actions = audit_actions(&h, &acme).await;
+    for action in [
+        "mailbox.migration_cancelled",
+        "mailbox.migration_failed",
+        "mailbox.migration_retried",
+    ] {
+        assert!(actions.iter().any(|(name, _)| name == action), "{action}");
+    }
+
+    // Lists, filters and tenant isolation.
+    let (status, listed) = h
+        .admin("GET", &format!("{migrations}?mailboxId={bob}"), None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["data"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        listed["data"][0]["mailboxAddress"],
+        "bob@import.acme.example"
+    );
+    let other = h.create_tenant("tenant-bulk-other", "bulk-other").await;
+    let (status, _) = h
+        .admin(
+            "GET",
+            &format!("/v1/tenants/{other}/migrations/{ann_migration}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, foreign) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{other}/migrations"),
+            Some("migrate-foreign"),
+            Some(request(&ann, "legacy-secret")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{foreign}");
+    worker.abort();
+}
+
+/// An in-memory S3 bucket: objects, multipart uploads and failure
+/// injection. It checks every request is signed (SigV4 header shape) and
+/// that the declared payload hash is the body's.
+#[derive(Default)]
+struct FakeS3 {
+    objects: std::collections::HashMap<String, Vec<u8>>,
+    uploads: std::collections::HashMap<String, (String, std::collections::BTreeMap<u32, Vec<u8>>)>,
+    next_upload: u32,
+    /// Answer the next requests with 503.
+    fail_next: u32,
+    /// Requests received, as `METHOD key query`.
+    log: Vec<String>,
+}
+
+const FAKE_S3_BUCKET: &str = "starmail-it";
+const FAKE_S3_ACCESS_KEY: &str = "it-access-key";
+
+async fn fake_s3(
+    axum::extract::State(state): axum::extract::State<Arc<std::sync::Mutex<FakeS3>>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: bytes::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use sha2::Digest;
+
+    let xml_error = |status: StatusCode, code: &str| {
+        (
+            status,
+            format!("<?xml version=\"1.0\"?><Error><Code>{code}</Code></Error>"),
+        )
+            .into_response()
+    };
+    let mut fake = state.lock().unwrap();
+    let query: Vec<(String, String)> =
+        url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+            .into_owned()
+            .collect();
+    let param = |name: &str| {
+        query
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    let Some(key) = uri
+        .path()
+        .strip_prefix(&format!("/{FAKE_S3_BUCKET}/"))
+        .map(str::to_owned)
+    else {
+        return xml_error(StatusCode::NOT_FOUND, "NoSuchBucket");
+    };
+    fake.log
+        .push(format!("{method} {key} {}", uri.query().unwrap_or("")));
+    let authorization = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let declared = headers
+        .get("x-amz-content-sha256")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let signed = authorization.starts_with(&format!(
+        "AWS4-HMAC-SHA256 Credential={FAKE_S3_ACCESS_KEY}/"
+    )) && authorization.contains("/us-east-1/s3/aws4_request, SignedHeaders=")
+        && authorization.contains("host;x-amz-content-sha256;x-amz-date")
+        && headers.contains_key("x-amz-date");
+    if !signed {
+        return xml_error(StatusCode::FORBIDDEN, "SignatureDoesNotMatch");
+    }
+    if declared != hex::encode(sha2::Sha256::digest(&body)) {
+        return xml_error(StatusCode::BAD_REQUEST, "XAmzContentSHA256Mismatch");
+    }
+    if fake.fail_next > 0 {
+        fake.fail_next -= 1;
+        return xml_error(StatusCode::SERVICE_UNAVAILABLE, "SlowDown");
+    }
+    match (method.as_str(), param("uploads"), param("uploadId")) {
+        ("POST", Some(_), _) => {
+            fake.next_upload += 1;
+            // Characters that must be encoded in the query.
+            let id = format!("up/{}+x", fake.next_upload);
+            fake.uploads.insert(id.clone(), (key, Default::default()));
+            format!(
+                "<?xml version=\"1.0\"?><InitiateMultipartUploadResult><Bucket>{FAKE_S3_BUCKET}</Bucket>\
+                 <UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
+            )
+            .into_response()
+        }
+        ("PUT", _, Some(id)) => {
+            let number: u32 = param("partNumber").unwrap().parse().unwrap();
+            let Some((_, parts)) = fake.uploads.get_mut(&id) else {
+                return xml_error(StatusCode::NOT_FOUND, "NoSuchUpload");
+            };
+            parts.insert(number, body.to_vec());
+            ([("etag", format!("\"part-{number}\""))], "").into_response()
+        }
+        ("POST", _, Some(id)) => {
+            let Some((target, parts)) = fake.uploads.remove(&id) else {
+                return xml_error(StatusCode::NOT_FOUND, "NoSuchUpload");
+            };
+            let listed = String::from_utf8_lossy(&body).matches("<Part>").count();
+            if listed != parts.len() || target != key {
+                return xml_error(StatusCode::BAD_REQUEST, "InvalidPart");
+            }
+            let object: Vec<u8> = parts.into_values().flatten().collect();
+            fake.objects.insert(key, object);
+            "<CompleteMultipartUploadResult/>".into_response()
+        }
+        ("DELETE", _, Some(id)) => {
+            fake.uploads.remove(&id);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        ("PUT", None, None) => {
+            fake.objects.insert(key, body.to_vec());
+            ([("etag", "\"object\"")], "").into_response()
+        }
+        ("GET", None, None) => match fake.objects.get(&key) {
+            Some(object) => object.clone().into_response(),
+            None => xml_error(StatusCode::NOT_FOUND, "NoSuchKey"),
+        },
+        ("DELETE", None, None) => {
+            fake.objects.remove(&key);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        _ => xml_error(StatusCode::BAD_REQUEST, "InvalidRequest"),
+    }
+}
+
+async fn start_fake_s3() -> (Arc<std::sync::Mutex<FakeS3>>, String) {
+    let state = Arc::new(std::sync::Mutex::new(FakeS3::default()));
+    let app = Router::new().fallback(fake_s3).with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (state, endpoint)
+}
+
+fn fake_s3_client(endpoint: &str, access_key: &str) -> starmail_control_plane::s3::S3Client {
+    starmail_control_plane::s3::S3Client::new(starmail_control_plane::s3::S3Config {
+        endpoint: url::Url::parse(endpoint).unwrap(),
+        region: "us-east-1".to_owned(),
+        bucket: FAKE_S3_BUCKET.to_owned(),
+        prefix: "it/".to_owned(),
+        path_style: true,
+        access_key_id: access_key.to_owned(),
+        secret_access_key: "it-secret".to_owned(),
+        session_token: None,
+        // Small parts, so a small backup needs several.
+        part_bytes: 64 * 1024,
+    })
+    .unwrap()
+}
+
+fn staging_files(root: &std::path::Path) -> usize {
+    std::fs::read_dir(root)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".restore-"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Off-site backups: the store writes to an S3 bucket (single and
+/// multipart uploads, retries, aborts), restores download and verify
+/// before touching the cell, and backups written locally before the
+/// bucket was configured stay restorable.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn off_site_backups_in_s3() {
+    use starmail_control_plane::backup::{BackupStore, DataKey, Location};
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let (fake, endpoint) = start_fake_s3().await;
+    let root = std::env::temp_dir().join(format!("starmail-it-s3-{}", Uuid::now_v7().simple()));
+    let s3 = fake_s3_client(&endpoint, FAKE_S3_ACCESS_KEY);
+
+    // A bucket that refuses the credentials is reported at start.
+    let refused =
+        BackupStore::configure(None, Some(fake_s3_client(&endpoint, "wrong-key"))).unwrap();
+    assert!(refused.check_writable().await.is_err());
+    let store = BackupStore::configure(Some(root.clone()), Some(s3.clone())).unwrap();
+    store.check_writable().await.unwrap();
+    assert_eq!(store.primary(), Location::S3);
+    assert!(
+        fake.lock().unwrap().objects.is_empty(),
+        "the probe is removed"
+    );
+
+    // A backup larger than a part goes up in parts, surviving a throttled
+    // request, and appears only when complete.
+    let tenant = Uuid::now_v7();
+    let backup = Uuid::now_v7();
+    let key = DataKey::generate(&h.secrets, tenant, backup).unwrap();
+    // More than one encryption chunk (1 MiB), so parts go out before the
+    // commit.
+    let data: Vec<u8> = (0..1_100_000_u32).map(|i| (i % 251) as u8).collect();
+    fake.lock().unwrap().fail_next = 1;
+    let mut writer = store.create(&key, tenant, backup).await.unwrap();
+    for piece in data.chunks(100_000) {
+        writer.write(piece).await.unwrap();
+    }
+    {
+        let fake = fake.lock().unwrap();
+        assert!(fake.objects.is_empty(), "nothing visible before the commit");
+        assert_eq!(fake.uploads.len(), 1);
+    }
+    let stored = writer.commit().await.unwrap();
+    assert_eq!(stored.location, Location::S3);
+    let object_key = format!("it/{}", stored.storage_key);
+    {
+        let fake = fake.lock().unwrap();
+        let object = fake.objects.get(&object_key).expect("the object exists");
+        assert!(object.starts_with(b"STARMAIL-BACKUP\x01"));
+        assert_eq!(object.len() as i64, stored.size_bytes);
+        assert!(fake.uploads.is_empty());
+        let parts = fake
+            .log
+            .iter()
+            .filter(|line| line.contains("partNumber="))
+            .count();
+        assert_eq!(
+            parts,
+            (stored.size_bytes as usize).div_ceil(64 * 1024),
+            "{:?}",
+            fake.log
+        );
+    }
+
+    // Restores download into staging and check the digest first.
+    assert!(
+        store
+            .stage(Location::S3, &stored.storage_key, &"0".repeat(64))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(staging_files(&root), 0, "a mismatching download is removed");
+    fake.lock().unwrap().fail_next = 1;
+    let staged = store
+        .stage(Location::S3, &stored.storage_key, &stored.sha256)
+        .await
+        .unwrap()
+        .expect("the digest matches");
+    assert_eq!(staging_files(&root), 1);
+    let mut reader = store.open(&staged, &key, tenant, backup).await.unwrap();
+    let mut read = Vec::new();
+    while let Some(block) = reader.next_block().await.unwrap() {
+        read.extend(block);
+    }
+    assert_eq!(read, data);
+    staged.discard().await;
+    assert_eq!(staging_files(&root), 0);
+    // A bucket that stays unavailable fails the download.
+    fake.lock().unwrap().fail_next = 100;
+    assert!(
+        store
+            .stage(Location::S3, &stored.storage_key, &stored.sha256)
+            .await
+            .is_err()
+    );
+    fake.lock().unwrap().fail_next = 0;
+    assert_eq!(staging_files(&root), 0);
+
+    // An abandoned backup aborts its upload; a small one is one request.
+    let abandoned = Uuid::now_v7();
+    let abandoned_key = DataKey::generate(&h.secrets, tenant, abandoned).unwrap();
+    let mut writer = store
+        .create(&abandoned_key, tenant, abandoned)
+        .await
+        .unwrap();
+    writer.write(&data).await.unwrap();
+    assert_eq!(fake.lock().unwrap().uploads.len(), 1);
+    writer.abandon().await;
+    assert!(
+        fake.lock().unwrap().uploads.is_empty(),
+        "the upload is aborted"
+    );
+    let small = Uuid::now_v7();
+    let small_key = DataKey::generate(&h.secrets, tenant, small).unwrap();
+    let mut writer = store.create(&small_key, tenant, small).await.unwrap();
+    writer.write(b"small").await.unwrap();
+    let small_stored = writer.commit().await.unwrap();
+    assert!(
+        fake.lock()
+            .unwrap()
+            .objects
+            .contains_key(&format!("it/{}", small_stored.storage_key))
+    );
+    store
+        .remove(Location::S3, &small_stored.storage_key)
+        .await
+        .unwrap();
+    store
+        .remove(Location::S3, &small_stored.storage_key)
+        .await
+        .unwrap();
+    store
+        .remove(Location::S3, &stored.storage_key)
+        .await
+        .unwrap();
+    assert!(fake.lock().unwrap().objects.is_empty());
+
+    // Through the API and worker: a backup taken before the bucket was
+    // configured stays local and restorable; new ones go to the bucket.
+    let acme = h.create_tenant("tenant-s3-acme", "s3-acme").await;
+    let local_only = {
+        let worker = h
+            .worker("local-worker")
+            .with_backup_store(BackupStore::configure(Some(root.clone()), None));
+        tokio::spawn(async move {
+            let _ = worker.run().await;
+        })
+    };
+    h.wait_tenant(&acme, "active").await;
+    let backups_uri = format!("/v1/tenants/{acme}/backups");
+    let completed =
+        "SELECT EXISTS (SELECT 1 FROM backups WHERE id = $1::uuid AND status = 'completed')";
+    let (status, body) = h.admin("POST", &backups_uri, Some("s3-local"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(body["data"]["location"].is_null(), "no file yet");
+    assert!(body["data"]["online"].is_null());
+    let local = body["data"]["id"].as_str().unwrap().to_owned();
+    h.wait_for("the local backup", completed, &local).await;
+    h.wait_idle(&acme).await;
+    local_only.abort();
+
+    let both = BackupStore::configure(Some(root.clone()), Some(s3.clone()));
+    let sweeper = h.worker("s3-sweeper").with_backup_store(both.clone());
+    let worker = {
+        let worker = h.worker("s3-worker").with_backup_store(both);
+        tokio::spawn(async move {
+            let _ = worker.run().await;
+        })
+    };
+    let (status, body) = h.admin("POST", &backups_uri, Some("s3-remote"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let remote = body["data"]["id"].as_str().unwrap().to_owned();
+    h.wait_for("the S3 backup", completed, &remote).await;
+    let (status, body) = h.admin("GET", &backups_uri, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let location = |id: &str| {
+        body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|backup| backup["id"] == id)
+            .map(|backup| backup["location"].clone())
+            .unwrap()
+    };
+    assert_eq!(location(&local), "local");
+    assert_eq!(location(&remote), "s3");
+    let (remote_key,): (String,) =
+        sqlx::query_as("SELECT storage_key FROM backups WHERE id = $1::uuid")
+            .bind(&remote)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert!(
+        fake.lock()
+            .unwrap()
+            .objects
+            .contains_key(&format!("it/{remote_key}"))
+    );
+    assert!(!root.join(&remote_key).exists(), "not written locally");
+
+    // Restore from each; the safety backups go to the bucket.
+    for (id, label) in [(&local, "local"), (&remote, "s3")] {
+        let version = h.version(&format!("/v1/tenants/{acme}")).await;
+        let (status, body) = h
+            .admin_with_version(
+                "POST",
+                &format!("{backups_uri}/{id}/restore"),
+                &format!("s3-restore-{label}"),
+                version,
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        h.wait_idle(&acme).await;
+        let restored = audit_actions(&h, &acme)
+            .await
+            .into_iter()
+            .rev()
+            .find(|(action, metadata)| {
+                action == "tenant.restored" && metadata["backupId"] == id.as_str()
+            })
+            .map(|(_, metadata)| metadata)
+            .unwrap_or_else(|| panic!("the {label} restore is audited"));
+        assert!(restored["restoredBytes"].as_u64().unwrap() > 0);
+        let safety = restored["safetyBackupId"].as_str().unwrap().to_owned();
+        let (location,): (Option<String>,) =
+            sqlx::query_as("SELECT location FROM backups WHERE id = $1::uuid")
+                .bind(&safety)
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+        assert_eq!(location.as_deref(), Some("s3"));
+    }
+    assert_eq!(staging_files(&root), 0, "staged downloads are removed");
+
+    // A damaged object is refused before the cell is touched.
+    let (sha,): (String,) = sqlx::query_as("SELECT sha256 FROM backups WHERE id = $1::uuid")
+        .bind(&remote)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    let damaged = {
+        let mut fake = fake.lock().unwrap();
+        let object = fake.objects.get_mut(&format!("it/{remote_key}")).unwrap();
+        let last = object.len() - 1;
+        object[last] ^= 1;
+        object.clone()
+    };
+    assert_ne!(
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&damaged)),
+        sha
+    );
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, body) = h
+        .admin_with_version(
+            "POST",
+            &format!("{backups_uri}/{remote}/restore"),
+            "s3-restore-damaged",
+            version,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    h.wait_for(
+        "the damaged restore to fail",
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE tenant_id = $1::uuid AND kind = 'restore_tenant' AND status = 'failed')",
+        &acme,
+    )
+    .await;
+    assert_eq!(staging_files(&root), 0);
+
+    // Deleting erases the key; the sweep deletes the object.
+    let (status, body) = h
+        .admin(
+            "DELETE",
+            &format!("{backups_uri}/{remote}"),
+            Some("s3-delete"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    sweeper.sweep_backups().await.unwrap();
+    assert!(
+        !fake
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&format!("it/{remote_key}"))
+    );
+    let (path,): (Option<String>,) =
+        sqlx::query_as("SELECT storage_key FROM backups WHERE id = $1::uuid")
+            .bind(&remote)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(path, None);
+
+    worker.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Inbound mail: the route table the mail edge reads, and the DNS records a
+/// tenant publishes so its domains reach it (with the cell's DKIM keys).
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn mail_routes_and_dns_records() {
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let worker = h.spawn_worker("mail-routing");
+    let acme = h.create_tenant("tenant-routing-acme", "routing-acme").await;
+    let beta = h.create_tenant("tenant-routing-beta", "routing-beta").await;
+    h.wait_tenant(&acme, "active").await;
+    h.wait_tenant(&beta, "active").await;
+    let domain = h.create_domain(&acme, "acme-routing.example").await;
+    let beta_domain = h.create_domain(&beta, "beta-routing.example").await;
+    for id in [&domain, &beta_domain] {
+        h.wait_for(
+            "the domain to be set up in the cell",
+            "SELECT EXISTS (SELECT 1 FROM domains WHERE id = $1::uuid AND status = 'active')",
+            id,
+        )
+        .await;
+    }
+
+    // The records: verification, MX and SPF towards the mail host, the
+    // cell's DKIM key, DMARC.
+    let uri = format!("/v1/tenants/{acme}/domains/{domain}/dns-records");
+    let (status, body) = h.admin("GET", &uri, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let records = body["data"].as_array().unwrap();
+    let purposes: Vec<&str> = records
+        .iter()
+        .map(|r| r["purpose"].as_str().unwrap())
+        .collect();
+    assert_eq!(purposes, ["verification", "mx", "spf", "dkim", "dmarc"]);
+    assert_eq!(records[1]["type"], "MX");
+    assert_eq!(records[1]["name"], "acme-routing.example");
+    assert_eq!(records[1]["value"], "mx.starmail.test");
+    assert_eq!(records[1]["priority"], 10);
+    assert_eq!(records[2]["value"], "v=spf1 mx -all");
+    assert_eq!(records[3]["name"], "mock._domainkey.acme-routing.example");
+    assert!(records[3]["value"].as_str().unwrap().starts_with("v=DKIM1"));
+    assert_eq!(records[4]["name"], "_dmarc.acme-routing.example");
+    assert!(records.iter().all(|r| r.get("status").is_none()));
+    assert_eq!(body["meta"]["mailHostname"], "mx.starmail.test");
+    assert!(body["meta"]["dkimObservedAt"].is_string());
+    assert!(body["meta"]["checkedAt"].is_null());
+    // Development accepts every domain: nothing is looked up.
+    let (status, body) = h
+        .admin("GET", &format!("{uri}?check=true"), None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["status"] == "unchecked")
+    );
+    assert!(body["meta"]["checkedAt"].is_string());
+    let (status, _) = h
+        .admin("GET", &format!("{uri}?check=maybe"), None, None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Another tenant's domain id, and an actor without a role in the tenant.
+    let (status, _) = h
+        .admin(
+            "GET",
+            &format!("/v1/tenants/{acme}/domains/{beta_domain}/dns-records"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = h
+        .call(Some(ACME_ADMIN), "GET", &uri, None, None, None)
+        .await;
+    assert!(
+        matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+        "{status}"
+    );
+    h.bind("oidc|beta-auditor", &beta, "tenant_auditor").await;
+    let (status, _) = h
+        .call(Some(BETA_AUDITOR), "GET", &uri, None, None, None)
+        .await;
+    assert!(
+        matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+        "{status}"
+    );
+    let (status, _) = h
+        .call(
+            Some(BETA_AUDITOR),
+            "GET",
+            &format!("/v1/tenants/{beta}/domains/{beta_domain}/dns-records"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The route table needs the edge token.
+    let routes_uri = "/internal/v1/mail-routes";
+    let (status, _, _) = raw(&h.app, "GET", routes_uri, &[], None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = raw(
+        &h.app,
+        "GET",
+        routes_uri,
+        &[("authorization", &format!("Bearer {ADMIN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let edge = format!("Bearer {EDGE_TOKEN}");
+    let routes =
+        |body: &str| -> Value { serde_json::from_str::<Value>(body).unwrap()["data"].clone() };
+    let (status, _, body) = raw(&h.app, "GET", routes_uri, &[("authorization", &edge)], None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let table = routes(&body);
+    let acme_cell = Uuid::parse_str(&acme).unwrap().simple().to_string();
+    assert_eq!(
+        table,
+        json!([
+            {"domain": "acme-routing.example", "action": "deliver", "upstream": format!("stalwart-{acme_cell}:25")},
+            {"domain": "beta-routing.example", "action": "deliver",
+             "upstream": format!("stalwart-{}:25", Uuid::parse_str(&beta).unwrap().simple())},
+        ])
+    );
+
+    // A domain not yet in the cell is not routed; a suspended tenant's
+    // domains are deferred, so senders retry.
+    h.create_domain(&acme, "pending-routing.example").await;
+    h.wait_idle(&acme).await;
+    sqlx::query("UPDATE domains SET status = 'verified' WHERE name = 'pending-routing.example'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let version = h.version(&format!("/v1/tenants/{acme}")).await;
+    let (status, _) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("/v1/tenants/{acme}/suspend"),
+            Some("routing-suspend"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    h.wait_tenant(&acme, "suspended").await;
+    let (_, _, body) = raw(&h.app, "GET", routes_uri, &[("authorization", &edge)], None).await;
+    let table = routes(&body);
+    assert_eq!(table.as_array().unwrap().len(), 2, "{table}");
+    assert_eq!(
+        table[0],
+        json!({"domain": "acme-routing.example", "action": "defer"})
+    );
+    assert_eq!(table[1]["action"], "deliver");
+    worker.abort();
+}

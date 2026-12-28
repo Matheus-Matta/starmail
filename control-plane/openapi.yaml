@@ -1,0 +1,1911 @@
+openapi: 3.1.0
+info:
+  title: StarMail Control Plane API
+  version: 0.8.0
+  description: |
+    Original StarMail tenant control-plane API.
+
+    * Every mutation requires an `Idempotency-Key`. Replaying a key with the
+      same request returns the original response; reusing it with a different
+      request returns `409 idempotency_key_reused`.
+    * Mutations of existing resources require `If-Match: "<version>"`
+      (optimistic concurrency). A missing header returns `428`, a stale
+      version returns `412` with `details.currentVersion`. Single-resource
+      `GET` responses carry the version as an `ETag`.
+    * Handlers record desired state and enqueue jobs; the worker converges the
+      tenant cell. Responses that start work include `meta.jobId`.
+    * Objects of another tenant are reported as `404`, never `403`, when
+      addressed through a tenant the caller can access.
+    * Webhooks: every request carries `StarMail-Webhook-Id` (the delivery),
+      `StarMail-Event-Id`, `StarMail-Event-Type`, `StarMail-Timestamp` (Unix
+      seconds) and `StarMail-Signature: v1=<hex>`, the HMAC-SHA-256 under the
+      endpoint secret of `"<timestamp>.<raw body>"`. Verify it in constant
+      time, reject stale timestamps, and deduplicate on the event id: a
+      delivery may arrive more than once and in any order. The body is the
+      audit event (`id`, `type`, `tenantId`, `occurredAt`, `actorId`,
+      `resource`, `data`). Any 2xx answer is success; anything else is
+      retried with backoff from 30 s to 6 h, 14 attempts in about a day.
+servers:
+  - url: http://localhost:8088
+security:
+  - bearerAuth: []
+paths:
+  /health/live:
+    get:
+      security: []
+      responses:
+        '200': { description: Process is alive }
+  /health/ready:
+    get:
+      security: []
+      responses:
+        '200': { description: Process and database are ready }
+        '503': { description: Database is unavailable }
+  /metrics:
+    get:
+      summary: Prometheus metrics of the control plane
+      description: >-
+        Text exposition format 0.0.4. Requests by route template, the job and
+        webhook queues, firing alerts, and per-tenant gauges (labels `tenant`
+        and `tenant_id`): storage, mailboxes, cell readiness, backups, legal
+        holds. Needs `STARMAIL_METRICS_TOKEN`; without one configured the
+        endpoint does not exist. The worker serves its own metrics, the cell
+        target list and the cell metrics proxy on `STARMAIL_METRICS_BIND`.
+      security:
+        - metricsToken: []
+      responses:
+        '200':
+          description: Metrics
+          content:
+            text/plain: { schema: { type: string } }
+        '401': { description: Missing or wrong metrics token }
+        '404': { description: Metrics are not enabled }
+  /internal/v1/mail-routes:
+    get:
+      summary: Inbound mail routes, read by the mail edge
+      description: >-
+        Every active domain of an active or suspended tenant with where the
+        mail edge hands its mail: `deliver` to the cell's SMTP address on the
+        tenant network, or `defer` (tenant suspended, cell not ready) so
+        senders retry. Needs `STARMAIL_EDGE_TOKEN`; without one configured
+        the endpoint does not exist.
+      security:
+        - edgeToken: []
+      responses:
+        '200':
+          description: Routes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [domain, action]
+                      properties:
+                        domain: { type: string }
+                        action: { type: string, enum: [deliver, defer] }
+                        upstream: { type: string, description: 'host:port, with action deliver' }
+        '401': { description: Missing or wrong edge token }
+        '404': { description: The mail edge is not enabled }
+  /v1/alerts:
+    get:
+      summary: Every alert received from Alertmanager (platform administrators)
+      description: Firing alerts first, then newest first. `meta.firing` counts the firing ones listed.
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [firing, resolved, all], default: all } }
+        - { name: tenantId, in: query, schema: { type: string, format: uuid } }
+        - { name: audience, in: query, schema: { type: string, enum: [platform, tenant] } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+      responses:
+        '200':
+          description: Alerts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Alert' } }
+        '403': { description: Not a platform administrator }
+  /v1/alerts/alertmanager:
+    post:
+      summary: Alertmanager webhook receiver
+      description: >-
+        Alertmanager webhook payload, version 4, with
+        `STARMAIL_ALERTMANAGER_TOKEN` as bearer token (404 when none is
+        configured). One row per alert occurrence (fingerprint and
+        `startsAt`); only transitions are audited (`alert.firing`,
+        `alert.resolved`), so repeats and highly available Alertmanager
+        pairs are harmless and no Idempotency-Key is needed. An alert with
+        label `audience="tenant"` and the `tenant_id` of a live tenant is
+        shown to that tenant and audited under it, which sends it to the
+        tenant's webhooks; any other alert is for platform operators only.
+        Labels used: `alertname` (required), `severity` (critical, warning,
+        info; anything else is warning), `audience`, `tenant_id`;
+        annotations `summary` and `description`.
+      security:
+        - alertmanagerToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                alerts:
+                  type: array
+                  maxItems: 1000
+                  items:
+                    type: object
+                    required: [status, labels, startsAt, fingerprint]
+                    properties:
+                      status: { type: string, enum: [firing, resolved] }
+                      labels: { type: object, additionalProperties: { type: string } }
+                      annotations: { type: object, additionalProperties: { type: string } }
+                      startsAt: { type: string, format: date-time }
+                      endsAt: { type: string, format: date-time }
+                      fingerprint: { type: string }
+      responses:
+        '200':
+          description: '`received`, `rejected` (invalid alerts, skipped) and `transitions` (audited changes)'
+        '400': { description: Not an Alertmanager notification, or more than 1000 alerts }
+        '401': { description: Missing or wrong token }
+        '404': { description: The receiver is not enabled }
+  /v1/tenants/{tenantId}/alerts:
+    get:
+      summary: The tenant's alerts
+      description: >-
+        Requires `read_tenant`. Only tenant-facing alerts, without labels or
+        fingerprint, which may name platform internals. Firing first.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: status, in: query, schema: { type: string, enum: [firing, resolved, all], default: all } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+      responses:
+        '200':
+          description: Alerts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/TenantAlert' } }
+  /v1/tenants:
+    get:
+      description: Platform administrators see every tenant; other actors see tenants they hold a role in.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200':
+          description: Tenant list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Tenant' } }
+    post:
+      description: Platform administrators only. Applies the plan's default quota and enqueues cell provisioning.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateTenant' }
+      responses:
+        '201': { description: Tenant accepted for provisioning }
+        '409': { description: Slug exists or idempotency key was reused }
+  /v1/tenants/{tenantId}:
+    get:
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200': { description: Tenant (ETag carries the version) }
+        '404': { description: Tenant not found }
+    delete:
+      description: |
+        Platform administrators only. Cancels pending jobs, then the worker
+        destroys the cell container, network and volumes, erases the sealed
+        tenant secrets, releases the tenant's domain names, revokes tenant
+        role bindings and tombstones the tenant as `deleted`.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '202': { description: Deletion accepted }
+        '409': { description: Tenant already deleting or deleted }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+  /v1/tenants/{tenantId}/suspend:
+    post:
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '202': { description: Suspension accepted; the cell container is stopped }
+        '409': { description: Tenant state does not allow suspension }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+  /v1/tenants/{tenantId}/resume:
+    post:
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '202': { description: Resume accepted; the cell is reconciled and restarted }
+        '409': { description: Only suspended or failed tenants can be resumed }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+  /v1/tenants/{tenantId}/rotate-credentials:
+    post:
+      description: Rotates the cell administrator credential used by the control plane. The cell container is recreated with the new secret; volumes are preserved.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '202': { description: Rotation accepted }
+        '409': { description: Tenant is not active }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+  /v1/tenants/{tenantId}/cell:
+    get:
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200': { description: Tenant data-plane cell }
+        '403': { description: Missing tenant permission }
+        '404': { description: Cell not provisioned }
+  /v1/tenants/{tenantId}/quota:
+    get:
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Tenant quota (ETag carries the version)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/TenantQuota' }
+    put:
+      description: Platform administrators only. Lowering a limit below current allocation is allowed and reported as `meta.overAllocated`; it blocks further provisioning.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateQuota' }
+      responses:
+        '200': { description: Quota updated }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+  /v1/tenants/{tenantId}/branding:
+    put:
+      summary: Replace the tenant's branding
+      description: >-
+        Requires `manage_branding` (tenant administrators). Blank fields are
+        removed; an empty object clears the branding. Bumps the tenant
+        version, so the ETag of the tenant is the If-Match value.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Branding' }
+      responses:
+        '200': { description: Updated tenant (ETag carries the new version) }
+        '400': { description: 'Invalid colour, logo URL or support address' }
+        '409': { description: The tenant is being deleted }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+  /v1/tenants/{tenantId}/mail-policy:
+    get:
+      summary: Read the tenant's mail policy
+      description: >-
+        Requires `read_tenant`. The ETag carries the tenant version, which is
+        the If-Match value for PUT. `applied` is true once the cell runs
+        generation `generation`.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Effective policy, the tenant's overrides and the plan's bounds
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/MailPolicyState' }
+    put:
+      summary: Replace the tenant's mail policy overrides
+      description: >-
+        Requires `manage_policy` (tenant administrators). Fields left out
+        follow the plan default; an empty object resets the policy. Every
+        value must lie between `minimum` and the plan's `limits`. Bumps the
+        tenant version and, for an active or provisioning tenant, enqueues an
+        `apply_mail_policy` job (`meta.jobId`) that hot-reloads the cell; a
+        suspended tenant gets the policy when it is resumed.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MailPolicyOverrides' }
+      responses:
+        '200': { description: 'Updated policy state; `meta` carries `jobId` and `version`' }
+        '400': { description: '`mail_policy_out_of_range` with `details.field`, `details.min` and `details.max`' }
+        '409': { description: The tenant is being deleted }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+  /v1/tenants/{tenantId}/backup-policy:
+    get:
+      summary: Read the tenant's backup schedule and retention
+      description: >-
+        Requires `read_tenant`. The ETag carries the tenant version, which is
+        the If-Match value for PUT. `legalHold` is true while a legal hold
+        keeps backups past their expiry.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Policy, its bounds and the legal-hold state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/BackupPolicyState' }
+    put:
+      summary: Replace the tenant's backup schedule and retention
+      description: >-
+        Requires `manage_backups`. Fields left out take the defaults (no
+        schedule, every 24 hours, kept 30 days). The retention also moves the
+        expiry of the backups already taken. Bumps the tenant version.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BackupPolicy' }
+      responses:
+        '200': { description: 'Updated policy state; `meta.version` is the new tenant version' }
+        '400': { description: '`backup_policy_out_of_range` with `details.field`, `details.min` and `details.max`' }
+        '409': { description: The tenant is being deleted }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+  /v1/tenants/{tenantId}/backups:
+    get:
+      summary: List the tenant's backups, newest first
+      description: >-
+        Requires `read_tenant`. Deleted backups are left out unless
+        `includeDeleted=true` (their record stays for the audit trail).
+        `meta.legalHold` is true while a legal hold is active.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: includeDeleted, in: query, schema: { type: boolean, default: false } }
+      responses:
+        '200':
+          description: Backups
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Backup' } }
+    post:
+      summary: Take a backup now
+      description: >-
+        Requires `manage_backups`. The tenant must be active or suspended
+        with a provisioned cell, and no backup or restore of it may be
+        running. Enqueues `backup_tenant` (`meta.jobId`): the worker stops
+        the cell, copies its data volume, starts it again, and writes the
+        archive encrypted under a fresh key to `STARMAIL_BACKUP_DIR`.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202': { description: 'The pending backup; `meta.jobId`' }
+        '409': { description: '`invalid_tenant_state`, `cell_not_ready`, `backup_in_progress` or `restore_in_progress`' }
+  /v1/tenants/{tenantId}/backups/{backupId}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - { name: backupId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: Read a backup
+      description: Requires `read_tenant`.
+      responses:
+        '200':
+          description: The backup
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Backup' }
+        '404': { description: No such backup in this tenant }
+    delete:
+      summary: Delete a backup
+      description: >-
+        Requires `manage_backups`. Only completed or failed backups. The
+        backup's key is erased in the same transaction (cryptographic
+        erasure); the worker removes the file at its next retention sweep.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200': { description: The deleted backup }
+        '409': { description: '`legal_hold_active`, `backup_deleted` or `backup_in_progress`' }
+  /v1/tenants/{tenantId}/backups/{backupId}/restore:
+    post:
+      summary: Restore a backup over the tenant's current data
+      description: >-
+        Requires `manage_backups` and the tenant's version (If-Match), as
+        everything since the backup is lost. The tenant must be active and
+        no legal hold may be active. Enqueues `restore_tenant`: unless
+        `safetyBackup` is false, the worker first takes a `pre_restore`
+        backup; then it checks the file's digest, replaces the cell's data,
+        applies the current configuration (mail policy, SSO, webmail origin)
+        and brings the accounts in line with the control plane. Mailboxes
+        missing from the backup are created again with a random password
+        (`recreatedMailboxes` in the `tenant.restored` audit event); unknown
+        accounts are disabled (`disabledAccounts`). Passwords changed since
+        the backup go back to their earlier value.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: backupId, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                safetyBackup: { type: boolean, default: true }
+      responses:
+        '202': { description: 'The backup; `meta.jobId` and `meta.version`' }
+        '409': { description: '`legal_hold_active`, `invalid_tenant_state`, `backup_not_restorable`, `cell_not_ready`, `backup_in_progress` or `restore_in_progress`' }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+  /v1/tenants/{tenantId}/legal-holds:
+    get:
+      summary: List the tenant's legal holds, newest first
+      description: >-
+        Requires `view_audit`. Released holds stay listed unless
+        `active=true`. `meta.active` is true while any hold is active.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: active, in: query, schema: { type: boolean, default: false } }
+      responses:
+        '200':
+          description: Legal holds
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/LegalHold' } }
+    post:
+      summary: Place a legal hold
+      description: >-
+        Requires `manage_legal_holds`. Without `mailboxId` the hold covers
+        the whole tenant. While any hold is active the tenant cannot be
+        deleted, no backup is deleted, expires or is restored, and the cell
+        stops purging Trash (the first hold enqueues `apply_mail_policy`,
+        `meta.jobId`). A mailbox hold, or a tenant hold, also refuses
+        deleting the mailbox, through the API and SCIM.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+                caseReference: { type: string, minLength: 1, maxLength: 120 }
+                mailboxId: { type: string, format: uuid }
+      responses:
+        '201': { description: 'The hold; `meta.jobId` when the cell is told to stop purging Trash' }
+        '404': { description: No such mailbox in this tenant }
+        '409': { description: The tenant or mailbox is being deleted }
+  /v1/tenants/{tenantId}/legal-holds/{holdId}/release:
+    post:
+      summary: Release a legal hold
+      description: >-
+        Requires `manage_legal_holds`. A hold placed by a platform
+        administrator can only be released by one. Releasing the last active
+        hold enqueues `apply_mail_policy` so the cell purges Trash again.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: holdId, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        '200': { description: 'The released hold; `meta.jobId` when the cell purges Trash again' }
+        '403': { description: The hold was placed by a platform administrator }
+        '409': { description: '`legal_hold_released`' }
+  /v1/tenants/{tenantId}/sso:
+    get:
+      summary: Read the tenant's single sign-on configuration
+      description: >-
+        Requires `read_tenant`. The ETag carries the tenant version, which is
+        the If-Match value for PUT. `applied` is true once the cell runs
+        generation `generation`; while it is not, `applyStatus` is the state
+        of the latest `apply_sso` job and `lastError` why it failed.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Configuration and apply state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/SsoState' }
+    put:
+      summary: Replace the tenant's single sign-on configuration
+      description: >-
+        Requires `manage_sso` (tenant administrators). With `enabled`, the
+        cell gets the provider as its OIDC directory: it accepts the
+        provider's JWT access tokens (signature from the provider's JWKS,
+        issuer, expiry, and an audience among `clientId` and `audiences`) as
+        bearer credentials for the account whose address is in
+        `usernameClaim`, and mailbox passwords stop working for sign-in (app
+        passwords still do). A disabled configuration may be an incomplete
+        draft and is not sent to the cell unless SSO was on. A change that
+        reaches the cell bumps `generation` and, for an active or
+        provisioning tenant, enqueues `apply_sso` (`meta.jobId`); a
+        suspended tenant gets it when resumed. If the cell cannot load the
+        provider's metadata, it keeps its previous configuration and the job
+        fails (`lastError`). While SSO is on, the worker disables cell
+        accounts that are not mailboxes of the control plane (the cell
+        creates one for any address of its domains the provider vouches
+        for), auditing `cell.unknown_account_disabled`.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SsoConfig' }
+      responses:
+        '200': { description: 'Updated state; `meta` carries `jobId` (null when nothing reaches the cell) and `version`' }
+        '400': { description: '`invalid_sso` with `details.field`' }
+        '409': { description: The tenant is being deleted }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+  /v1/tenants/{tenantId}/break-glass:
+    post:
+      summary: Open time-bound break-glass access to a tenant
+      description: >-
+        Only actors holding `platform_support`, for themselves. Creates a
+        `break_glass` role binding that grants its tenant role until
+        `expiresAt` (5-240 minutes). The reason is recorded in the tenant's
+        audit log, every audit event the actor causes in the tenant while it
+        lasts carries `metadata.breakGlassBindingId`, and the binding is listed
+        in the tenant's role bindings. End it early with
+        `DELETE /v1/role-bindings/{bindingId}` (holder, tenant admin or
+        platform admin); on expiry the worker removes it and records
+        `break_glass.expired`.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OpenBreakGlass' }
+      responses:
+        '201':
+          description: Break-glass binding created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/RoleBinding' }
+        '400': { description: Invalid role, duration or reason }
+        '403': { description: The actor does not hold platform_support }
+        '409': { description: 'A session is already open (`break_glass_active`), the actor already holds the role, or the tenant is being deleted' }
+  /v1/tenants/{tenantId}/webhooks:
+    get:
+      summary: List the tenant's webhook endpoints
+      description: Requires `view_audit`. Each endpoint carries `deliveryStats`.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200': { description: Webhook endpoints }
+    post:
+      summary: Register a webhook endpoint
+      description: >-
+        Requires `manage_webhooks` (tenant administrators). At most 10 per
+        tenant. The URL must be https and resolve only to public addresses
+        (checked again when connecting; redirects are not followed). The
+        response is the only time the signing `secret` is shown, besides a
+        rotation; an idempotent replay shows it again unless it was rotated.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebhookRequest' }
+      responses:
+        '201':
+          description: Endpoint created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WebhookWithSecret' }
+        '400': { description: Invalid URL, event pattern or description }
+        '409': { description: 'Ten endpoints already exist (`webhook_limit_reached`), or the tenant is being deleted' }
+  /v1/tenants/{tenantId}/webhooks/{webhookId}:
+    get:
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/WebhookId'
+      responses:
+        '200':
+          description: The endpoint (ETag carries its version)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Webhook' }
+    put:
+      summary: Replace an endpoint's URL, description, events and enabled flag
+      description: >-
+        A disabled endpoint receives no new events; deliveries already queued
+        wait until it is enabled again.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/WebhookId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebhookRequest' }
+      responses:
+        '200': { description: Updated endpoint }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+    delete:
+      summary: Delete an endpoint and its delivery history
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/WebhookId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200': { description: Deleted }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+  /v1/tenants/{tenantId}/webhooks/{webhookId}/rotate-secret:
+    post:
+      summary: Replace the signing secret
+      description: Deliveries sent after this are signed with the new secret only.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/WebhookId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: The endpoint and its new secret
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WebhookWithSecret' }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+  /v1/tenants/{tenantId}/webhooks/{webhookId}/test:
+    post:
+      summary: Send a `webhook.test` event to this endpoint only
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/WebhookId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202': { description: Delivery queued }
+        '409': { description: The endpoint is disabled }
+  /v1/tenants/{tenantId}/webhooks/{webhookId}/deliveries:
+    get:
+      summary: Recent deliveries to an endpoint, newest first
+      description: Finished deliveries are kept for 30 days. Response bodies are never stored.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/WebhookId'
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: Deliveries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/WebhookDelivery' }
+  /v1/tenants/{tenantId}/webhooks/{webhookId}/deliveries/{deliveryId}/retry:
+    post:
+      summary: Send a failed delivery again with a fresh attempt budget
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/WebhookId'
+        - { name: deliveryId, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202': { description: Delivery queued again }
+        '409': { description: 'The delivery has not failed (`delivery_not_failed`)' }
+  /v1/tenants/{tenantId}/audit-export:
+    get:
+      summary: Export the tenant's audit log, signed
+      description: >-
+        Requires `view_audit`. Newline-delimited JSON, oldest event first: a
+        `header` line, one `event` line per audit event, a `footer` line
+        (`eventCount`, `complete`, `next`) and a `signature` line. `sha256` is
+        the hex digest of every byte before the signature line; `signature`
+        is the unpadded base64url Ed25519 signature of
+        `"starmail.audit-export.v1\n"` followed by the 32 raw digest bytes,
+        verifiable with the key from `/v1/audit-export/keys` or offline with
+        `starmail-control-plane verify-audit-export <file> <key>`. When
+        `complete` is false, request the next page with `after=<next>`. Each
+        export is recorded as `audit.exported`.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: after, in: query, schema: { type: string, format: uuid }, description: Continue after this event (the previous page's `next`) }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 5000, default: 5000 } }
+      responses:
+        '200':
+          description: Signed export
+          content:
+            application/x-ndjson:
+              schema: { type: string }
+        '400': { description: '`after` is not an event of this tenant, or the limit is out of range' }
+  /v1/login-discovery:
+    get:
+      summary: Find the cell an address signs in at
+      description: >-
+        Public, without authentication, for sign-in pages and mail clients.
+        Answers for domains that are verified and set up in the cell
+        (`active`), of active tenants whose cell is ready; everything else,
+        including suspended tenants and pending domains, gets the same 404.
+        The server URL comes from `STARMAIL_CELL_PUBLIC_URL` (or, in
+        development, the cell's published port). Cacheable for 60 seconds.
+      security: []
+      parameters:
+        - name: domain
+          in: query
+          schema: { type: string }
+          description: The domain, in ASCII (punycode) form. Give this or `email`.
+        - name: email
+          in: query
+          schema: { type: string, maxLength: 320 }
+          description: A whole address; only its domain is used.
+      responses:
+        '200':
+          description: The tenant's cell
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/LoginDiscovery' }
+        '400': { description: 'Neither or both of `domain` and `email`, or not a domain' }
+        '404': { description: No active tenant signs in with this domain }
+  /v1/tenants/{tenantId}/scim-tokens:
+    get:
+      summary: List the tenant's SCIM tokens
+      description: Requires `manage_scim`. Tokens themselves are never listed; `meta.scimBaseUrl` is the base URL to give the identity provider.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Tokens, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/ScimToken' } }
+    post:
+      summary: Create a SCIM token
+      description: >-
+        Requires `manage_scim` (tenant administrators). The response's
+        top-level `token` is shown now and again only on a replay of the same
+        Idempotency-Key while the token is live; it is derived, never
+        stored. At most 5 live tokens per tenant.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [description]
+              properties:
+                description: { type: string, minLength: 1, maxLength: 120 }
+                expiresInDays: { type: integer, minimum: 1, maximum: 730, default: 365 }
+      responses:
+        '201': { description: 'The token metadata, `token` and `meta.scimBaseUrl`' }
+        '400': { description: Invalid description or expiry }
+        '409': { description: Five live tokens already, or the tenant is being deleted }
+  /v1/tenants/{tenantId}/scim-tokens/{tokenId}:
+    delete:
+      summary: Revoke a SCIM token
+      description: Requires `manage_scim`. Takes effect on the next SCIM request.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - name: tokenId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200': { description: The revoked token }
+        '409': { description: Already revoked }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+  /scim/v2/tenants/{tenantId}/Users:
+    get:
+      summary: SCIM 2.0 user search (RFC 7644 3.4.2)
+      description: >-
+        Authenticated with a tenant SCIM token (`scimToken`). Bodies are
+        `application/scim+json`. Filters: one `eq` on `userName`,
+        `externalId`, `id`, `emails.value` (or `emails[type eq "work"].value`),
+        `displayName` or `active`; `startIndex` and `count` (at most 200).
+        The same base also serves `ServiceProviderConfig`, `ResourceTypes`
+        and `Schemas`.
+      security:
+        - scimToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: filter, in: query, schema: { type: string } }
+        - { name: startIndex, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: count, in: query, schema: { type: integer, minimum: 0, maximum: 200 } }
+      responses:
+        '200': { description: A ListResponse of User resources }
+        '400': { description: '`invalidFilter`' }
+        '401': { description: Missing, unknown, revoked or expired token, or a token of another tenant }
+    post:
+      summary: SCIM 2.0 create user (a mailbox)
+      description: >-
+        `userName` is the mailbox address, on a verified domain of the
+        tenant. `password` is optional: without one the mailbox gets a random
+        password (for single sign-on). `active: false` creates it disabled.
+        Mailboxes are provisioned in the cell asynchronously, in order with
+        later changes.
+      security:
+        - scimToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '201': { description: The User, with Location and ETag }
+        '400': { description: '`invalidValue` (address, domain, password, lengths)' }
+        '409': { description: '`uniqueness`: userName or externalId taken' }
+        '422': { description: The tenant quota would be exceeded }
+  /scim/v2/tenants/{tenantId}/Users/{userId}:
+    get:
+      summary: SCIM 2.0 read user
+      security:
+        - scimToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: The User }
+        '404': { description: No such user in this tenant }
+    put:
+      summary: SCIM 2.0 replace user
+      description: >-
+        Attributes left out are cleared, except `active` and `password`.
+        `userName` cannot change (`mutability`). If-Match with the ETag is
+        honoured when sent (412 on mismatch).
+      security:
+        - scimToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: The User }
+    patch:
+      summary: SCIM 2.0 modify user (PatchOp)
+      description: >-
+        add, replace and remove on `active`, `displayName`, `externalId`,
+        `name.*` and `password`, with or without a path; string booleans
+        ("True"/"False") are accepted. Attributes the service does not keep
+        are ignored.
+      security:
+        - scimToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: The User }
+    delete:
+      summary: SCIM 2.0 delete user (deletes the mailbox)
+      security:
+        - scimToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Deletion queued }
+  /v1/audit-export/keys:
+    get:
+      summary: Public keys that verify audit exports (JWK set)
+      security: []
+      responses:
+        '200':
+          description: >-
+            `{"keys": [{"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "kid", "x"}]}`;
+            `kid` matches the export's `keyId`. The key is derived from the
+            master key and changes only when the master key does.
+  /v1/tenants/{tenantId}/usage:
+    get:
+      description: Allocation is counted from control-plane records; used storage comes from periodic, content-free data-plane sampling.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200': { description: Tenant usage and limits }
+  /v1/tenants/{tenantId}/domains:
+    get:
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200': { description: Domains owned by this tenant }
+    post:
+      description: Publishes a TXT challenge (`meta.dnsRecord`). The worker polls DNS, marks the domain verified and provisions it in the cell.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateDomain' }
+      responses:
+        '201': { description: Domain accepted for verification }
+        '409': { description: Domain exists or tenant is not active }
+        '422': { $ref: '#/components/responses/QuotaExceeded' }
+  /v1/tenants/{tenantId}/domains/{domainId}:
+    get:
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/DomainId'
+      responses:
+        '200': { description: Domain with its DNS challenge record }
+        '404': { description: Domain not found in this tenant }
+  /v1/tenants/{tenantId}/domains/{domainId}/verify:
+    post:
+      description: Re-queues verification for a pending or failed domain, or pulls a backed-off check forward.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/DomainId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202': { description: Verification queued }
+        '409': { description: Domain already verified or tenant not active }
+  /v1/tenants/{tenantId}/domains/{domainId}/dns-records:
+    get:
+      summary: DNS records the domain needs
+      description: >-
+        Ownership verification, MX and SPF (towards the mail edge,
+        `STARMAIL_MAIL_HOSTNAME`; omitted when it is not configured), the DKIM
+        keys the tenant's cell signs with, and DMARC. With `check=true` each
+        record carries what DNS answers now; `unchecked` in development
+        (`STARMAIL_DOMAIN_VERIFICATION=accept-all`). DKIM keys appear once the
+        cell has created them (`meta.dkimObservedAt`).
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/DomainId'
+        - { name: check, in: query, schema: { type: boolean, default: false } }
+      responses:
+        '200':
+          description: Records
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/DnsRecord' }
+                  meta:
+                    type: object
+                    properties:
+                      mailHostname: { type: string, nullable: true }
+                      dkimObservedAt: { type: string, format: date-time, nullable: true }
+                      checkedAt: { type: string, format: date-time, nullable: true }
+        '404': { description: Domain not found in this tenant }
+  /v1/tenants/{tenantId}/mailboxes:
+    get:
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Mailboxes of this tenant (deleted mailboxes are excluded)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Mailbox' } }
+    post:
+      description: |
+        Creates a mailbox on a verified domain of the same tenant. The password
+        is sealed, bound to the tenant and stored only in the job payload until
+        applied; it is never returned or cached.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateMailbox' }
+      responses:
+        '201': { description: Mailbox accepted for provisioning }
+        '404': { description: Domain not found in this tenant }
+        '409': { description: Address exists, domain not verified or tenant not active }
+        '422': { $ref: '#/components/responses/QuotaExceeded' }
+  /v1/tenants/{tenantId}/mailboxes/{mailboxId}:
+    get:
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/MailboxId'
+      responses:
+        '200': { description: Mailbox (ETag carries the version) }
+        '404': { description: Mailbox not found in this tenant }
+    delete:
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/MailboxId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '202': { description: Deletion accepted; the account is destroyed in the cell }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+  /v1/tenants/{tenantId}/mailboxes/{mailboxId}/disable:
+    post:
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/MailboxId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '202': { description: Disable accepted; authentication is revoked in the cell }
+        '409': { description: Mailbox is not active }
+  /v1/tenants/{tenantId}/mailboxes/{mailboxId}/enable:
+    post:
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/MailboxId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '202': { description: Enable accepted }
+        '409': { description: Mailbox is not disabled }
+  /v1/tenants/{tenantId}/mailboxes/{mailboxId}/rotate-credentials:
+    post:
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/MailboxId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [password]
+              properties:
+                password: { type: string, minLength: 12, maxLength: 256, writeOnly: true }
+      responses:
+        '202': { description: Credential rotation accepted }
+        '409': { description: '`sso_enabled`: the tenant signs in through single sign-on, so mailbox passwords are not used' }
+  /v1/tenants/{tenantId}/mailbox-imports:
+    post:
+      summary: Import mailboxes in bulk (CSV or JSON)
+      description: >-
+        Requires `manage_mailboxes`. All or nothing: every row is checked
+        (an address on one of the tenant's verified domains, no duplicates,
+        the password policy, or no password when the tenant uses single
+        sign-on) and the whole batch must fit the tenant quota before
+        anything is written. Up to 1,000 rows. A CSV body has a header row
+        naming its columns (`address` required; `displayName`, `quotaBytes`,
+        `password`); other columns, such as an export's, are ignored and
+        listed in `meta.ignoredColumns`. With CSV, `dryRun` and `onExisting`
+        are query parameters; with JSON, body fields. A dry run returns the
+        verdict without writing and needs no idempotency key. Each created
+        mailbox gets its provisioning job and a `mailbox.created` audit
+        event carrying the `importId`, plus one `mailbox.import_completed`.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: Idempotency-Key, in: header, required: false, description: 'Required unless dryRun', schema: { type: string, maxLength: 128 } }
+        - { name: dryRun, in: query, description: 'CSV only', schema: { type: boolean, default: false } }
+        - { name: onExisting, in: query, description: 'CSV only: fail (default) or skip addresses that already exist in this tenant', schema: { type: string, enum: [fail, skip] } }
+      requestBody:
+        required: true
+        content:
+          text/csv:
+            schema: { type: string }
+            example: "address,displayName,quotaBytes,password\r\nann@example.com,Ann,1073741824,correct-horse-battery\r\n"
+          application/json:
+            schema: { $ref: '#/components/schemas/MailboxImport' }
+      responses:
+        '200': { description: 'Dry run: `data.create`, `data.skipped`; `meta.toCreate`, `meta.storageBytes`', content: { application/json: { schema: { $ref: '#/components/schemas/MailboxImportResult' } } } }
+        '201': { description: 'Imported: `data.importId`, `data.created` (with job ids), `data.skipped`', content: { application/json: { schema: { $ref: '#/components/schemas/MailboxImportResult' } } } }
+        '400': { description: '`invalid_import` (body, columns, more than 1,000 rows) or `unsupported_media_type`' }
+        '422': { description: '`import_invalid` with `details.errors[]` (row, field, code, message; at most 100) and `details.errorCount`, or `quota_exceeded`' }
+  /v1/tenants/{tenantId}/mailbox-export:
+    get:
+      summary: Export the tenant's mailboxes
+      description: >-
+        Requires `read_tenant`; audited as `mailbox.exported`. CSV (default)
+        with the import's columns first (`address,displayName,quotaBytes`)
+        and read-only ones after (`status,usedBytes,createdAt`), so an
+        edited export imports again. Fields a spreadsheet would run as a
+        formula are prefixed with `'`, which the import removes. Passwords
+        are never exported.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: format, in: query, schema: { type: string, enum: [csv, json], default: csv } }
+      responses:
+        '200':
+          description: The mailboxes, by address
+          content:
+            text/csv: { schema: { type: string } }
+            application/json: { schema: { type: object, properties: { data: { type: array, items: { type: object } }, meta: { type: object } } } }
+  /v1/tenants/{tenantId}/migrations:
+    get:
+      summary: List mail migrations, newest first
+      description: Requires `read_tenant`. At most 200.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - { name: mailboxId, in: query, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Migrations
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/MailMigration' } } } }
+    post:
+      summary: Copy an external IMAP account into a mailbox
+      description: >-
+        Requires `manage_mailboxes`. The worker reads the source with IMAP
+        (read-only: EXAMINE and BODY.PEEK, so nothing changes there) and
+        imports into the cell with JMAP as the user, keeping folders (with
+        special-use folders mapped to their roles), flags and received
+        dates. Deleted (`\Deleted`) messages and messages over 50 MiB are
+        skipped and counted. It runs in slices (`STARMAIL_MIGRATION_SLICE_SECS`)
+        with a checkpoint per folder after every batch, so a restart
+        resumes without copying again. The source must be a public address
+        and use TLS or STARTTLS with a certificate that verifies
+        (`STARMAIL_MIGRATION_ALLOW_INSECURE` lifts this in development).
+        The password is sealed, never returned, and erased when the
+        migration ends. One migration per mailbox at a time. Audited as
+        `mailbox.migration_requested`, then `mailbox.migration_completed`
+        or `mailbox.migration_failed`.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateMailMigration' }
+      responses:
+        '202': { description: 'The queued migration; `meta.jobId`' }
+        '400': { description: '`invalid_source_host`, `source_not_public`, `invalid_source_security`, `invalid_source_port`, `invalid_source_username`, `invalid_source_password` or `invalid_exclude_folders`' }
+        '404': { description: No such mailbox in this tenant }
+        '409': { description: '`migration_in_progress`, `invalid_mailbox_state` or `tenant_not_active`' }
+  /v1/tenants/{tenantId}/migrations/{migrationId}:
+    get:
+      summary: Read a migration and its progress
+      description: Requires `read_tenant`. Carries an ETag with the version.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/MigrationId'
+      responses:
+        '200': { description: The migration, content: { application/json: { schema: { type: object, properties: { data: { $ref: '#/components/schemas/MailMigration' } } } } } }
+        '404': { description: No such migration in this tenant }
+  /v1/tenants/{tenantId}/migrations/{migrationId}/cancel:
+    post:
+      summary: Cancel a queued or running migration
+      description: >-
+        Requires `manage_mailboxes`. The worker stops at its next batch;
+        messages already copied stay. The source password is erased.
+        Audited as `mailbox.migration_cancelled`.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/MigrationId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200': { description: The cancelled migration }
+        '409': { description: '`invalid_migration_state`' }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+  /v1/tenants/{tenantId}/migrations/{migrationId}/retry:
+    post:
+      summary: Retry a failed migration from its checkpoint
+      description: >-
+        Requires `manage_mailboxes`. The source password is given again
+        (it was erased when the migration failed). Copied folders and
+        messages are not copied again. Audited as `mailbox.migration_retried`.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/MigrationId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [password], properties: { password: { type: string, minLength: 1, maxLength: 1024, writeOnly: true } } }
+      responses:
+        '202': { description: 'The queued migration; `meta.jobId`' }
+        '409': { description: '`invalid_migration_state`, `invalid_mailbox_state` or `migration_in_progress`' }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+  /v1/jobs:
+    get:
+      parameters:
+        - { name: tenantId, in: query, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Recent jobs }
+  /v1/me:
+    get:
+      summary: The authenticated actor, its tenant roles and permissions
+      description: >-
+        Informational only, for choosing which controls to show. Every other
+        request is still authorized on its own.
+      responses:
+        '200':
+          description: Current actor
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Me' }
+        '401': { description: Missing or invalid bearer token }
+  /v1/audit-events:
+    get:
+      parameters:
+        - { name: tenantId, in: query, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Recent immutable audit events }
+  /v1/role-bindings:
+    get:
+      parameters:
+        - { name: tenantId, in: query, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Role bindings visible to the actor }
+        '403': { description: Access management permission required }
+    post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateRoleBinding' }
+      description: >-
+        Tenant roles may be granted by actors with access management on that
+        tenant (tenant admins); platform_admin and platform_support only by a
+        platform administrator. Break-glass bindings are opened through
+        `/v1/tenants/{tenantId}/break-glass`, never here.
+      responses:
+        '201': { description: Role binding created }
+        '403': { description: Access management on the tenant, or platform administrator, required }
+        '409': { description: The binding already exists }
+  /v1/role-bindings/{bindingId}:
+    delete:
+      summary: Remove a role binding
+      description: >-
+        A binding the actor may not manage answers 404. Actors cannot remove
+        their own bindings, except a break-glass binding, which its holder may
+        end early (audited as `break_glass.closed`).
+      parameters:
+        - { name: bindingId, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200': { description: Role binding removed }
+        '404': { description: No such binding the actor may manage }
+        '409': { description: Actors cannot remove their own role bindings }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+    edgeToken:
+      type: http
+      scheme: bearer
+      description: '`STARMAIL_EDGE_TOKEN`, for the mail edge.'
+    metricsToken:
+      type: http
+      scheme: bearer
+      description: '`STARMAIL_METRICS_TOKEN`, for Prometheus.'
+    alertmanagerToken:
+      type: http
+      scheme: bearer
+      description: '`STARMAIL_ALERTMANAGER_TOKEN`, for Alertmanager.'
+    scimToken:
+      type: http
+      scheme: bearer
+      description: A tenant SCIM token (`scim_...`), valid only on that tenant's SCIM base URL.
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._:-]+$' }
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: Quoted current resource version, for example `"3"`.
+      schema: { type: string }
+    TenantId:
+      name: tenantId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    DomainId:
+      name: domainId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    MailboxId:
+      name: mailboxId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    MigrationId:
+      name: migrationId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    WebhookId:
+      name: webhookId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  responses:
+    VersionMismatch:
+      description: The resource version changed; `error.details.currentVersion` holds the current one.
+    PreconditionRequired:
+      description: If-Match is required for this mutation.
+    QuotaExceeded:
+      description: A hard tenant quota would be exceeded (`error.code = quota_exceeded`).
+  schemas:
+    Tenant:
+      type: object
+      required: [id, slug, displayName, status, plan, branding, version, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string }
+        displayName: { type: string }
+        status: { type: string, enum: [provisioning, active, suspended, deleting, deleted, failed] }
+        plan: { type: string, enum: [standard, business, enterprise] }
+        branding: { $ref: '#/components/schemas/Branding' }
+        version: { type: integer, format: int64 }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    CreateTenant:
+      type: object
+      additionalProperties: false
+      required: [slug, displayName]
+      properties:
+        slug: { type: string, minLength: 3, maxLength: 63 }
+        displayName: { type: string, minLength: 1, maxLength: 120 }
+        plan: { type: string, enum: [standard, business, enterprise], default: standard }
+    DnsRecord:
+      type: object
+      required: [purpose, type, name, value]
+      properties:
+        purpose: { type: string, enum: [verification, mx, spf, dkim, dmarc] }
+        type: { type: string, enum: [TXT, MX] }
+        name: { type: string, description: Fully qualified, without the trailing dot }
+        value: { type: string }
+        priority: { type: integer, description: MX only }
+        status:
+          type: string
+          enum: [ok, missing, mismatch, error, unchecked]
+          description: 'With check=true: ok, missing (no record of this kind), mismatch (a different one), error (lookup failed)'
+    CreateDomain:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, description: ASCII domain name; IDNs must use Punycode }
+    Mailbox:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenantId: { type: string, format: uuid }
+        domainId: { type: string, format: uuid }
+        localPart: { type: string }
+        address: { type: string, format: email }
+        displayName: { type: [string, 'null'] }
+        status: { type: string, enum: [provisioning, active, disabled, deleting, deleted, failed] }
+        quotaBytes: { type: integer, format: int64 }
+        usedBytes: { type: [integer, 'null'], format: int64 }
+        usageObservedAt: { type: [string, 'null'], format: date-time }
+        version: { type: integer, format: int64 }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    CreateMailbox:
+      type: object
+      additionalProperties: false
+      required: [domainId, localPart, password]
+      properties:
+        domainId: { type: string, format: uuid }
+        localPart: { type: string, pattern: '^[a-z0-9._-]{1,64}$' }
+        displayName: { type: string, maxLength: 120 }
+        password: { type: string, minLength: 12, maxLength: 256, writeOnly: true }
+        quotaBytes: { type: integer, format: int64, minimum: 16777216, description: Defaults to the tenant's defaultMailboxQuotaBytes }
+    TenantQuota:
+      type: object
+      properties:
+        tenantId: { type: string, format: uuid }
+        maxDomains: { type: integer }
+        maxMailboxes: { type: integer }
+        maxStorageBytes: { type: integer, format: int64 }
+        defaultMailboxQuotaBytes: { type: integer, format: int64 }
+        softLimitPercent: { type: integer, minimum: 1, maximum: 100 }
+        version: { type: integer, format: int64 }
+        updatedAt: { type: string, format: date-time }
+    UpdateQuota:
+      type: object
+      additionalProperties: false
+      required: [maxDomains, maxMailboxes, maxStorageBytes, defaultMailboxQuotaBytes]
+      properties:
+        maxDomains: { type: integer, minimum: 0 }
+        maxMailboxes: { type: integer, minimum: 0 }
+        maxStorageBytes: { type: integer, format: int64, minimum: 0 }
+        defaultMailboxQuotaBytes: { type: integer, format: int64, minimum: 16777216 }
+        softLimitPercent: { type: integer, minimum: 1, maximum: 100, default: 80 }
+    MailPolicy:
+      type: object
+      properties:
+        maxMessageBytes: { type: integer, format: int64, description: Largest accepted message }
+        maxRecipients: { type: integer, description: Recipients per message }
+        sendRatePerHour: { type: integer, description: Messages each authenticated user may submit per hour }
+        trashRetentionDays: { type: integer, description: Days before Trash is emptied }
+    MailPolicyOverrides:
+      type: object
+      additionalProperties: false
+      properties:
+        maxMessageBytes: { type: integer, format: int64 }
+        maxRecipients: { type: integer }
+        sendRatePerHour: { type: integer }
+        trashRetentionDays: { type: integer }
+    BackupPolicy:
+      type: object
+      additionalProperties: false
+      properties:
+        enabled: { type: boolean, default: false, description: Take scheduled backups }
+        intervalHours: { type: integer, minimum: 1, maximum: 168, default: 24 }
+        retentionDays: { type: integer, minimum: 1, maximum: 3650, default: 30, description: 'Counted from each backup''s completion' }
+    BackupPolicyState:
+      type: object
+      properties:
+        policy: { $ref: '#/components/schemas/BackupPolicy' }
+        limits:
+          type: object
+          properties:
+            intervalHours: { type: object, properties: { min: { type: integer }, max: { type: integer } } }
+            retentionDays: { type: object, properties: { min: { type: integer }, max: { type: integer } } }
+        legalHold: { type: boolean }
+    Backup:
+      type: object
+      description: A backup's record; its key and file path are never shown.
+      properties:
+        id: { type: string, format: uuid }
+        tenantId: { type: string, format: uuid }
+        trigger: { type: string, enum: [manual, scheduled, pre_restore] }
+        status: { type: string, enum: [pending, running, completed, failed, deleted] }
+        requestedBy: { type: string }
+        location:
+          type: string
+          nullable: true
+          enum: [local, s3, null]
+          description: >-
+            Where the file is kept: `local` (the worker's backup directory) or
+            `s3` (the off-site bucket). Null until the file is written.
+        online:
+          type: boolean
+          nullable: true
+          description: >-
+            True when taken while the cell kept serving (a Stalwart store
+            backup); false for a copy made with the cell stopped. Null until
+            the file is written.
+        sizeBytes: { type: integer, nullable: true, description: Size of the encrypted file }
+        plaintextBytes: { type: integer, nullable: true, description: Size of the archive inside }
+        sha256: { type: string, nullable: true, description: Digest of the encrypted file, checked before a restore }
+        image: { type: string, nullable: true, description: The cell image the data came from }
+        error: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        startedAt: { type: string, format: date-time, nullable: true }
+        completedAt: { type: string, format: date-time, nullable: true }
+        expiresAt: { type: string, format: date-time, nullable: true }
+        deletedAt: { type: string, format: date-time, nullable: true }
+        deletedBy: { type: string, nullable: true }
+        restoredAt: { type: string, format: date-time, nullable: true }
+    MailboxImport:
+      type: object
+      additionalProperties: false
+      required: [mailboxes]
+      properties:
+        dryRun: { type: boolean, default: false }
+        onExisting: { type: string, enum: [fail, skip], default: fail }
+        mailboxes:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          items:
+            type: object
+            additionalProperties: false
+            required: [address]
+            properties:
+              address: { type: string, format: email }
+              displayName: { type: string, maxLength: 120 }
+              quotaBytes: { type: integer, format: int64, minimum: 16777216 }
+              password: { type: string, minLength: 12, maxLength: 256, writeOnly: true, description: Required unless the tenant uses single sign-on (then refused) }
+    MailboxImportResult:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            dryRun: { type: boolean }
+            importId: { type: string, format: uuid }
+            create: { type: array, items: { type: object, properties: { row: { type: integer }, address: { type: string } } } }
+            created: { type: array, items: { type: object, properties: { row: { type: integer }, id: { type: string, format: uuid }, address: { type: string }, jobId: { type: string, format: uuid } } } }
+            skipped: { type: array, items: { type: object, properties: { row: { type: integer }, address: { type: string }, reason: { type: string, enum: [exists] } } } }
+        meta:
+          type: object
+          properties:
+            toCreate: { type: integer }
+            skipped: { type: integer }
+            storageBytes: { type: integer, format: int64 }
+            ignoredColumns: { type: array, items: { type: string } }
+    CreateMailMigration:
+      type: object
+      additionalProperties: false
+      required: [mailboxId, source]
+      properties:
+        mailboxId: { type: string, format: uuid }
+        source:
+          type: object
+          additionalProperties: false
+          required: [host, username, password]
+          properties:
+            host: { type: string, description: A public host name or address }
+            port: { type: integer, minimum: 1, maximum: 65535, description: 'Default 993 with tls, 143 with starttls' }
+            security: { type: string, enum: [tls, starttls], default: tls, description: '`none` only with STARMAIL_MIGRATION_ALLOW_INSECURE' }
+            username: { type: string, minLength: 1, maxLength: 256 }
+            password: { type: string, minLength: 1, maxLength: 1024, writeOnly: true }
+        excludeFolders:
+          type: array
+          maxItems: 100
+          items: { type: string, maxLength: 255 }
+          description: Folder paths (`Spam`, `Archive/2019`) to skip, with their subfolders; case-insensitive
+    MailMigration:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenantId: { type: string, format: uuid }
+        mailboxId: { type: string, format: uuid }
+        mailboxAddress: { type: string }
+        status: { type: string, enum: [queued, running, succeeded, failed, cancelled] }
+        sourceHost: { type: string }
+        sourcePort: { type: integer }
+        sourceSecurity: { type: string, enum: [tls, starttls, none] }
+        sourceUsername: { type: string }
+        excludeFolders: { type: array, items: { type: string } }
+        foldersTotal: { type: integer }
+        foldersDone: { type: integer }
+        messagesImported: { type: integer, format: int64 }
+        messagesSkipped: { type: integer, format: int64 }
+        bytesImported: { type: integer, format: int64 }
+        error: { type: string, nullable: true }
+        requestedBy: { type: string }
+        version: { type: integer, format: int64 }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        startedAt: { type: string, format: date-time, nullable: true }
+        finishedAt: { type: string, format: date-time, nullable: true }
+    TenantAlert:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, description: The alert rule (alertname) }
+        severity: { type: string, enum: [critical, warning, info] }
+        status: { type: string, enum: [firing, resolved] }
+        summary: { type: string, nullable: true }
+        description: { type: string, nullable: true }
+        startsAt: { type: string, format: date-time }
+        resolvedAt: { type: string, format: date-time, nullable: true }
+    Alert:
+      allOf:
+        - $ref: '#/components/schemas/TenantAlert'
+        - type: object
+          properties:
+            tenantId: { type: string, format: uuid, nullable: true, description: The live tenant its tenant_id label names }
+            audience: { type: string, enum: [platform, tenant] }
+            labels: { type: object, additionalProperties: { type: string } }
+            fingerprint: { type: string }
+            endsAt: { type: string, format: date-time, nullable: true }
+            notifications: { type: integer, description: Notifications received for this occurrence }
+            lastReceivedAt: { type: string, format: date-time }
+    LegalHold:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenantId: { type: string, format: uuid }
+        mailboxId: { type: string, format: uuid, nullable: true, description: Null for a hold of the whole tenant }
+        reason: { type: string }
+        caseReference: { type: string, nullable: true }
+        placedBy: { type: string }
+        placedByPlatform: { type: boolean }
+        placedAt: { type: string, format: date-time }
+        releasedBy: { type: string, nullable: true }
+        releasedAt: { type: string, format: date-time, nullable: true }
+        releaseReason: { type: string, nullable: true }
+    MailPolicyState:
+      type: object
+      properties:
+        effective: { $ref: '#/components/schemas/MailPolicy' }
+        overrides: { $ref: '#/components/schemas/MailPolicyOverrides' }
+        defaults: { $ref: '#/components/schemas/MailPolicy' }
+        limits: { $ref: '#/components/schemas/MailPolicy' }
+        minimum: { $ref: '#/components/schemas/MailPolicy' }
+        generation: { type: integer, format: int64 }
+        appliedGeneration: { type: integer, format: int64 }
+        applied: { type: boolean }
+    SsoConfig:
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      properties:
+        enabled: { type: boolean }
+        issuerUrl:
+          type: [string, 'null']
+          maxLength: 512
+          description: >-
+            Issuer identifier exactly as the provider's metadata states it;
+            https (http only with STARMAIL_SSO_ALLOW_HTTP_ISSUER in
+            development), no credentials, query or fragment. Required to
+            enable.
+        clientId:
+          type: [string, 'null']
+          maxLength: 255
+          description: Client of StarMail's mail apps at the provider; published by login discovery and accepted as a token audience. Required to enable.
+        audiences:
+          type: array
+          maxItems: 10
+          items: { type: string, maxLength: 255 }
+          description: Further accepted token audiences.
+        usernameClaim: { type: string, default: email, maxLength: 64, description: Claim holding the user's address }
+        requireScopes:
+          type: boolean
+          default: false
+          description: >-
+            Accept only tokens that carry the urn:ietf:params:oauth:scope
+            mail, contacts, calendars or files scopes; otherwise a token
+            without them is granted those four.
+    SsoState:
+      type: object
+      properties:
+        config: { $ref: '#/components/schemas/SsoConfig' }
+        generation: { type: integer, format: int64 }
+        appliedGeneration: { type: integer, format: int64 }
+        applied: { type: boolean }
+        applyStatus: { type: [string, 'null'], description: '`applied`, or the status of the latest apply_sso job' }
+        lastError: { type: [string, 'null'] }
+    ScimToken:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenantId: { type: string, format: uuid }
+        description: { type: string }
+        createdBy: { type: string }
+        expiresAt: { type: string, format: date-time }
+        lastUsedAt: { type: [string, 'null'], format: date-time }
+        revokedAt: { type: [string, 'null'], format: date-time }
+        version: { type: integer, format: int64 }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    LoginDiscovery:
+      type: object
+      properties:
+        domain: { type: string }
+        serverUrl: { type: string, format: uri, description: Base URL of the cell (origin only) }
+        sessionUrl: { type: string, format: uri, description: 'The JMAP session resource, `serverUrl` + `/.well-known/jmap`' }
+        tenant:
+          type: object
+          properties:
+            displayName: { type: string }
+        branding: { $ref: '#/components/schemas/Branding' }
+        sso:
+          type: [object, 'null']
+          description: The tenant's OpenID provider, when the cell runs single sign-on; null otherwise.
+          properties:
+            issuer: { type: string }
+            clientId: { type: string }
+    Me:
+      type: object
+      required: [actorId, platformAdmin, platformSupport, tenants]
+      properties:
+        actorId: { type: string }
+        platformAdmin: { type: boolean }
+        platformSupport:
+          type: boolean
+          description: May list tenants and open break-glass access; grants nothing inside a tenant by itself.
+        tenants:
+          type: array
+          items:
+            type: object
+            required: [tenantId, roles, permissions, breakGlass]
+            properties:
+              tenantId: { type: string, format: uuid }
+              roles:
+                type: array
+                items: { type: string, enum: [tenant_admin, tenant_operator, tenant_auditor] }
+              permissions:
+                type: array
+                items:
+                  type: string
+                  enum: [read_tenant, manage_domains, manage_lifecycle, view_jobs, view_audit, manage_access, manage_mailboxes, view_usage, manage_branding, manage_webhooks, manage_policy, manage_scim, manage_sso, manage_backups, manage_legal_holds]
+              breakGlass:
+                description: The open break-glass session on this tenant, if any.
+                oneOf:
+                  - type: 'null'
+                  - type: object
+                    properties:
+                      bindingId: { type: string, format: uuid }
+                      role: { type: string }
+                      expiresAt: { type: string, format: date-time }
+    CreateRoleBinding:
+      type: object
+      additionalProperties: false
+      required: [actorId, role]
+      properties:
+        actorId: { type: string, minLength: 1, maxLength: 255 }
+        tenantId: { type: string, format: uuid }
+        role:
+          type: string
+          enum: [platform_admin, platform_support, tenant_admin, tenant_operator, tenant_auditor]
+    RoleBinding:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        actorId: { type: string }
+        tenantId: { type: [string, 'null'], format: uuid }
+        role: { type: string, enum: [platform_admin, platform_support, tenant_admin, tenant_operator, tenant_auditor] }
+        kind: { type: string, enum: [standard, break_glass] }
+        expiresAt: { type: [string, 'null'], format: date-time }
+        reason: { type: [string, 'null'] }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+    OpenBreakGlass:
+      type: object
+      additionalProperties: false
+      required: [role, durationMinutes, reason]
+      properties:
+        role: { type: string, enum: [tenant_admin, tenant_operator, tenant_auditor] }
+        durationMinutes: { type: integer, minimum: 5, maximum: 240 }
+        reason: { type: string, minLength: 10, maxLength: 500, description: Shown to the tenant in its audit log }
+    Branding:
+      type: object
+      additionalProperties: false
+      properties:
+        primaryColor: { type: string, pattern: '^#[0-9a-f]{6}$' }
+        logoUrl: { type: string, format: uri, maxLength: 2048, description: https only }
+        supportEmail: { type: string, format: email, maxLength: 254 }
+    WebhookRequest:
+      type: object
+      additionalProperties: false
+      required: [url, eventTypes]
+      properties:
+        url: { type: string, format: uri, maxLength: 2048, description: 'https, public host, no credentials or fragment' }
+        description: { type: [string, 'null'], maxLength: 200 }
+        eventTypes:
+          type: array
+          minItems: 1
+          maxItems: 32
+          description: '`*`, an audit action such as `mailbox.created`, or a prefix such as `mailbox.*`'
+          items: { type: string, pattern: '^(\*|[a-z][a-z_]*(\.[a-z][a-z_]*)*(\.\*)?)$' }
+        enabled: { type: boolean, default: true }
+    Webhook:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenantId: { type: string, format: uuid }
+        url: { type: string }
+        description: { type: [string, 'null'] }
+        eventTypes: { type: array, items: { type: string } }
+        enabled: { type: boolean }
+        secretGeneration: { type: integer }
+        version: { type: integer }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        deliveryStats:
+          type: object
+          description: Only in lists.
+          properties:
+            pending: { type: integer }
+            failed: { type: integer }
+            lastDeliveredAt: { type: [string, 'null'], format: date-time }
+    WebhookWithSecret:
+      type: object
+      properties:
+        data: { $ref: '#/components/schemas/Webhook' }
+        secret: { type: string, description: '`whsec_` and 64 hex digits; the HMAC key is this whole string' }
+    WebhookDelivery:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        endpointId: { type: string, format: uuid }
+        eventId: { type: string, format: uuid }
+        eventType: { type: string }
+        status: { type: string, enum: [pending, delivered, failed] }
+        attempts: { type: integer }
+        nextAttemptAt: { type: string, format: date-time }
+        lastStatusCode: { type: [integer, 'null'] }
+        lastError: { type: [string, 'null'] }
+        deliveredAt: { type: [string, 'null'], format: date-time }
+        createdAt: { type: string, format: date-time }

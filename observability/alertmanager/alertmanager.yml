@@ -1,0 +1,67 @@
+# StarMail alert routing (development stack).
+#
+# 1. Every alert goes to the control plane, which keeps it (console), audits
+#    it and, for audience="tenant" alerts, shows it to the tenant and sends
+#    it to the tenant's webhooks (alert.firing / alert.resolved).
+# 2. Critical alerts page the platform on-call, whatever their audience: a
+#    tenant's cell being down is the platform's problem too.
+# 3. Other platform alerts go to the platform team; other tenant alerts
+#    (storage, backups) only reach the tenant.
+#
+# The platform receivers have no integration here: add PagerDuty, Opsgenie,
+# email or chat in production. Replace the bearer token with
+# `credentials_file` pointing at a mounted secret that holds the value of
+# STARMAIL_ALERTMANAGER_TOKEN.
+#
+# Check:  amtool check-config alertmanager.yml
+#         amtool config routes test --config.file=alertmanager.yml severity=critical audience=tenant
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: platform-team
+  group_by: [alertname, tenant_id]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - receiver: starmail-control-plane
+      matchers: ['alertname=~".+"']
+      group_wait: 10s
+      group_interval: 1m
+      repeat_interval: 1h
+      continue: true
+    - receiver: platform-oncall
+      matchers: [severity="critical"]
+      repeat_interval: 1h
+    - receiver: tenant-only
+      matchers: [audience="tenant"]
+    # The root receiver is not used once a route matched (the control
+    # plane's always does), so the platform team has its own catch-all.
+    - receiver: platform-team
+
+inhibit_rules:
+  # A reached quota says more than the warning before it.
+  - source_matchers: [alertname="StarMailTenantStorageQuotaReached"]
+    target_matchers: [alertname="StarMailTenantStorageSoftLimit"]
+    equal: [tenant_id]
+  # Cell metrics are fetched through the worker.
+  - source_matchers: [alertname="StarMailWorkerDown"]
+    target_matchers: [alertname="StarMailCellScrapeFailing"]
+  # A stalled queue is already lagging.
+  - source_matchers: [alertname="StarMailJobQueueStalled"]
+    target_matchers: [alertname="StarMailJobQueueLag"]
+
+receivers:
+  - name: starmail-control-plane
+    webhook_configs:
+      - url: http://control-plane-api:8088/v1/alerts/alertmanager
+        send_resolved: true
+        max_alerts: 1000
+        http_config:
+          authorization:
+            credentials: dev-alertmanager-token-change-me-0000000000000
+  - name: platform-oncall
+  - name: platform-team
+  - name: tenant-only

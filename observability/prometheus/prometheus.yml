@@ -1,0 +1,59 @@
+# StarMail Prometheus configuration (development stack, profile
+# "observability" of compose.control-plane.yml).
+#
+# Three jobs, all behind STARMAIL_METRICS_TOKEN:
+#   starmail-control-plane  the API: requests, queues, tenants, alerts
+#   starmail-worker         job executions of the worker
+#   starmail-cells          each tenant cell's own Stalwart metrics, found
+#                           through the worker's HTTP service discovery and
+#                           fetched through the worker (cells are never
+#                           reachable from Prometheus)
+#
+# Production: replace `credentials` with `credentials_file` pointing at a
+# mounted secret, and the token with a random one (openssl rand -hex 32).
+
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+  external_labels:
+    environment: development
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: starmail-control-plane
+    authorization:
+      credentials: dev-metrics-token-change-me-00000000000000000
+    static_configs:
+      - targets: ["control-plane-api:8088"]
+
+  - job_name: starmail-worker
+    authorization:
+      credentials: dev-metrics-token-change-me-00000000000000000
+    static_configs:
+      - targets: ["control-plane-worker:9187"]
+
+  - job_name: starmail-cells
+    scrape_interval: 60s
+    scrape_timeout: 15s
+    authorization:
+      credentials: dev-metrics-token-change-me-00000000000000000
+    http_sd_configs:
+      - url: http://control-plane-worker:9187/metrics/targets
+        refresh_interval: 60s
+        authorization:
+          credentials: dev-metrics-token-change-me-00000000000000000
+    relabel_configs:
+      # One instance per tenant instead of the worker's address.
+      - source_labels: [tenant]
+        target_label: instance
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

@@ -1,0 +1,755 @@
+# StarMail Control Plane
+
+Original tenant orchestration service for StarMail. It does not enable or use
+Stalwart's SEL `enterprise` feature.
+
+## Run locally
+
+From the workspace root:
+
+```powershell
+docker compose -f compose.control-plane.yml --profile image-build build stalwart-oss-image
+docker compose -f compose.control-plane.yml up -d --build
+```
+
+The first command builds the pinned `starmail/stalwart-oss:1.3.2` image from
+the local, ossified Stalwart checkout. The Dockerfile explicitly excludes the
+`enterprise` feature. The second command starts PostgreSQL, an API process and
+a separate provisioning worker.
+
+The API listens on <http://localhost:8088>, with its contract at
+<http://localhost:8088/openapi.yaml>. The development bearer token and master
+key are defined in Compose and must never be used outside a local environment.
+
+Example:
+
+```powershell
+$headers = @{
+  Authorization = 'Bearer dev-platform-admin-token-change-me-000000000000'
+  'Idempotency-Key' = 'tenant-acme-001'
+}
+$body = @{ slug = 'acme'; displayName = 'Acme Ltda' } | ConvertTo-Json
+Invoke-RestMethod http://localhost:8088/v1/tenants `
+  -Method Post -Headers $headers -ContentType application/json -Body $body
+```
+
+Typical flow. Every mutation needs an `Idempotency-Key`; mutations of an
+existing resource also need `If-Match: "<version>"`, taken from the resource's
+`version` field or `ETag`.
+
+1. `POST /v1/tenants`: a worker provisions the tenant cell.
+2. `POST /v1/tenants/{id}/domains`: publish the returned TXT record
+   (`_starmail-verification.<domain>`). The worker polls DNS, marks the domain
+   `verified` and creates it in the cell (`active`).
+3. `POST /v1/tenants/{id}/mailboxes` with `domainId`, `localPart` and
+   `password`: the account is created in the cell.
+4. `POST .../mailboxes/{id}/disable|enable|rotate-credentials` and
+   `DELETE .../mailboxes/{id}`.
+5. `POST /v1/tenants/{id}/suspend|resume|rotate-credentials` and
+   `DELETE /v1/tenants/{id}` (platform administrators only).
+6. `GET /v1/tenants/{id}/usage` and `GET|PUT /v1/tenants/{id}/quota`.
+7. `POST /v1/role-bindings` and `DELETE /v1/role-bindings/{id}`: tenant
+   administrators grant and remove roles on their own tenant; only platform
+   administrators grant `platform_admin`. Nobody can remove their own binding,
+   and a binding the actor may not manage answers `404`.
+8. `GET /v1/me`: the actor, its tenant roles and the permissions they grant.
+   Clients use it to choose which controls to show; it authorizes nothing.
+9. `PUT /v1/tenants/{id}/branding` (with `If-Match`): tenant administrators
+   set the colour, https logo URL and support address of their tenant.
+10. `POST /v1/tenants/{id}/break-glass`: an actor holding `platform_support`
+    (granted by a platform administrator; no standing tenant access) opens
+    time-bound access to one tenant for 5-240 minutes, with a reason. The
+    tenant sees the session in its role bindings and audit log; every event
+    the actor causes meanwhile carries `breakGlassBindingId`. The holder, a
+    tenant admin or a platform admin can end it with
+    `DELETE /v1/role-bindings/{id}`. It stops granting at `expiresAt`, and the
+    worker then removes it and audits `break_glass.expired`.
+11. `POST /v1/tenants/{id}/webhooks`: tenant administrators register up to
+    ten https endpoints and the audit actions each receives (`*`,
+    `mailbox.created`, `mailbox.*`). The response shows the signing secret
+    once; `rotate-secret`, `test`, `deliveries` and `.../retry` complete the
+    set. See "Webhooks" below.
+12. `GET /v1/tenants/{id}/audit-export`: the tenant's audit log as signed
+    NDJSON, paged with `after`. Verify it with the key from
+    `GET /v1/audit-export/keys` or offline:
+    `starmail-control-plane verify-audit-export export.ndjson <key>`.
+13. `GET|PUT /v1/tenants/{id}/mail-policy` (PUT with `If-Match`): message
+    size, recipients per message, sending rate and Trash retention within
+    the plan's limits. See "Mail policy" below.
+14. `GET /v1/login-discovery?domain=` (no authentication): the cell an
+    address signs in at, for sign-in pages and mail clients. See "Login
+    discovery" below.
+15. `POST /v1/tenants/{id}/scim-tokens`: tenant administrators issue a SCIM
+    token; the tenant's identity provider then manages mailboxes at
+    `/scim/v2/tenants/{id}/Users`. See "SCIM provisioning" below.
+16. `GET|PUT /v1/tenants/{id}/sso` (PUT with `If-Match`): the tenant's
+    OpenID provider; users then sign in to the cell with the provider's
+    access tokens. See "Single sign-on" below.
+17. `POST /v1/tenants/{id}/backups`, `GET|PUT /v1/tenants/{id}/backup-policy`
+    and `POST /v1/tenants/{id}/backups/{backupId}/restore` (with `If-Match`):
+    encrypted backups, their schedule and retention, and restores.
+    `POST /v1/tenants/{id}/legal-holds` and `.../legal-holds/{holdId}/release`
+    place and release legal holds. See "Backups, restores and legal holds"
+    below.
+18. `GET /metrics` (bearer `STARMAIL_METRICS_TOKEN`) for Prometheus,
+    `POST /v1/alerts/alertmanager` (bearer `STARMAIL_ALERTMANAGER_TOKEN`)
+    for Alertmanager, and `GET /v1/alerts` / `GET /v1/tenants/{id}/alerts`
+    to read the alerts. See "Metrics and alert routing" below.
+19. `POST /v1/tenants/{id}/mailbox-imports` (CSV or JSON, with a dry run) and
+    `GET /v1/tenants/{id}/mailbox-export` (CSV or JSON): bulk mailbox import
+    and export. `POST /v1/tenants/{id}/migrations` copies an external IMAP
+    account into a mailbox; `.../migrations/{migrationId}/cancel` and
+    `.../retry` (with `If-Match`). See "Bulk import, export and mail
+    migration" below.
+
+The StarMail console in the Bulwark fork (`/starmail`, see
+`bulwark/.env.example`) is the admin UI over these endpoints.
+
+For local tests with domains you do not control, start the stack with
+`STARMAIL_DOMAIN_VERIFICATION=accept-all`. It is refused unless
+`STARMAIL_AUTH_MODE=dev`.
+
+## Current security boundary
+
+The bearer token is intentionally development-only. `STARMAIL_AUTH_MODE=oidc`
+enables OIDC discovery, asymmetric JWT signature verification, exact
+issuer/audience checks and database-backed RBAC. Configure
+`STARMAIL_OIDC_ISSUER` and `STARMAIL_OIDC_AUDIENCE`; HTTP issuers are rejected
+unless explicitly allowed for a local identity-provider test.
+
+All mutation endpoints require an idempotency key and record an audit event in
+the same transaction as the requested state change. Mutations of existing
+resources use optimistic concurrency: `428` without `If-Match`, `412` on a
+stale version. Audit events and usage samples are append-only, enforced by
+database triggers. The local `mock` provisioner is accepted only with
+development authentication. It exercises job leases, retries and cell
+lifecycle without gaining access to the Docker daemon.
+
+`STARMAIL_DEV_ACTOR_TOKENS` (development only) maps extra static tokens to
+actor ids whose permissions come from role bindings, exactly like OIDC
+subjects, so the permission matrix can be exercised locally.
+
+### Secrets
+
+`STARMAIL_MASTER_KEY` (64 hex characters, required) seals secrets with
+XChaCha20-Poly1305. The tenant id and purpose are authenticated data, so a
+ciphertext cannot be replayed into another tenant. Sealed values are:
+
+- the per-tenant cell administrator credential (`tenant_secrets`), injected
+  into the cell as `STALWART_RECOVERY_ADMIN` and rotated with
+  `POST /v1/tenants/{id}/rotate-credentials`;
+- mailbox passwords, kept only inside the job payload until the worker applies
+  them and wiped when the job finishes. Idempotency hashes use a keyed
+  fingerprint, so passwords never reach idempotency records, responses or
+  audit metadata.
+
+Tenant deletion removes the sealed credentials together with the cell volumes,
+and erases the keys of the tenant's backups. This is erasure of control-plane
+secrets plus volume destruction; mail data in a running cell is not yet
+encrypted with a per-tenant key (Phase 6).
+
+### Quotas and metering
+
+Each tenant gets plan defaults (domains, mailboxes, allocated storage, default
+mailbox size). Hard limits are enforced when domains and mailboxes are
+created, under a row lock on the tenant and from control-plane records only,
+so decisions stay correct with retries, concurrency and delayed metrics. A
+periodic `collect_usage` job (`STARMAIL_USAGE_INTERVAL_SECS`) reads
+`usedDiskQuota` per account from the cell (never message content), appends
+`usage_samples`, ignores out-of-order observations and records a
+`quota.soft_limit_exceeded` audit event at most once every 24 hours.
+
+### Webhooks
+
+Audit events become webhook deliveries in the database: a trigger on
+`audit_events` queues one delivery per matching enabled endpoint in the
+transaction that records the event, so there is no event without its
+deliveries and no delivery without its event. The worker's dispatcher sends
+them (8 at a time, 10 s timeout) and retries anything but a 2xx from 30 s up
+to 6 h, 14 attempts in about a day; then the delivery is `failed` and can be
+retried by hand. Finished deliveries are kept for 30 days, and response bodies
+are never stored. A deleted tenant's endpoints are removed once they have
+nothing left to send, so its final `tenant.deleted` event still goes out.
+
+- Signing: `StarMail-Signature: v1=<hex>` is HMAC-SHA-256 under the endpoint
+  secret of `"<StarMail-Timestamp>.<raw body>"`. Receivers should compare in
+  constant time, reject old timestamps and deduplicate on
+  `StarMail-Event-Id`. Secrets are derived from the master key, the endpoint
+  id and a generation that rotation increments, so they are never stored;
+  they are left out of idempotency records and audit metadata, which name
+  only the endpoint's origin (URL paths often carry tokens).
+- Network boundary: endpoints must be https on a public host. The resolver
+  used for delivery drops every loopback, private, shared, link-local,
+  multicast, documentation and reserved address, including IPv4 embedded in
+  IPv6, so DNS rebinding cannot reach internal services; redirects and
+  proxies are not followed. `STARMAIL_WEBHOOK_ALLOW_PRIVATE=true` lifts this
+  for local development and is refused unless `STARMAIL_AUTH_MODE=dev`.
+
+### Signed audit export
+
+`GET /v1/tenants/{id}/audit-export` (`view_audit`) returns up to 5,000 events
+per page as newline-delimited JSON: a header, the events oldest first, a
+footer with `eventCount`, `complete` and `next`, and a signature line. The
+Ed25519 signature covers the SHA-256 of everything before it, so events
+cannot be added, dropped or edited, and a partial page cannot pass for a
+complete one. The key is derived from the master key and published, without
+authentication, at `GET /v1/audit-export/keys` (JWK). Every export is itself
+audited as `audit.exported`.
+
+### Mail policy
+
+Each plan sets defaults and ceilings for four limits that the cell enforces:
+
+| Plan | Largest message | Recipients | Messages per user per hour | Trash kept (days) |
+|---|---|---|---|---|
+| standard | 25 MiB (max 50) | 50 (max 100) | 200 (max 500) | 30 (max 365) |
+| business | 50 MiB (max 100) | 100 (max 500) | 500 (max 2,000) | 30 (max 365) |
+| enterprise | 100 MiB (max 150) | 500 (max 1,000) | 2,000 (max 10,000) | 30 (max 365) |
+
+Tenant administrators (`manage_policy`) store overrides; omitted fields
+follow the plan, and values outside `[minimum, limit]` are refused with
+`mail_policy_out_of_range`. Each change bumps a policy generation and queues
+`apply_mail_policy`, which writes the cell's `MtaStageData`, `MtaStageRcpt`
+and `DataRetention` settings and one inbound throttle keyed on the
+authenticated sender, then hot-reloads the settings without a restart.
+Provisioning and credential rotation apply the current policy before the
+tenant becomes active again; a suspended tenant gets it on resume. `GET`
+reports `applied` once the cell runs the latest generation. Both events are
+audited (`tenant.mail_policy_updated`, `tenant.mail_policy_applied`).
+
+### Login discovery
+
+`GET /v1/login-discovery?domain=acme.com` (or `?email=alice@acme.com`) is
+public, like an MX record, so a sign-in page can ask it before anyone is
+authenticated. It answers `serverUrl`, `sessionUrl`, the tenant's display
+name and branding, only for domains that are verified and set up in the cell
+(`active`), of active tenants whose cell is ready. Unknown domains, pending
+domains and suspended tenants all get the same 404, and answers are cacheable
+for 60 seconds.
+
+`STARMAIL_CELL_PUBLIC_URL` says where clients reach a cell, for example
+`https://{slug}.mail.example.com` (`{slug}` or `{tenantId}` is required; a
+bare https origin; http only in development). Unset in development, the
+cell's published HTTP port is answered; unset with OIDC, discovery answers
+404 for every domain. The cell is told its address too
+(`STALWART_PUBLIC_URL`), so the URLs in its JMAP session and OAuth metadata
+name it rather than the container. A new address recreates the cell
+container (the volumes keep its data). In development the published port is
+only known once the cell has started: a new cell is created once more on
+that same port, and keeps it from then on.
+
+`STARMAIL_WEBMAIL_ORIGIN` (for example `https://mail.example.com`; a bare
+origin, http only in development) is the webmail that uses cells from the
+browser. Stalwart answers CORS preflights by itself but sends no CORS
+headers on other responses, its redirect from `/.well-known/jmap` included,
+so the worker adds `Access-Control-Allow-Origin` and its companions for that
+one origin to the cell's HTTP response headers (`Http.responseHeaders`,
+applied with a reload; other headers are kept). It is written when a cell is
+provisioned or resumed. Unset, cells send none, which suits a webmail that
+reaches cells through its own origin.
+
+The Bulwark sign-in form uses it with `STARMAIL_LOGIN_DISCOVERY=true` and
+`ALLOW_CUSTOM_JMAP_ENDPOINT=true`: the server lookup for the typed address
+asks the control plane first (sending only the domain) and falls back to the
+usual DNS lookup. The address found is checked like any server a user names,
+so cells must be reachable at a public address.
+
+### SCIM provisioning
+
+A tenant's identity provider (Okta, Microsoft Entra ID, others) provisions
+mailboxes with SCIM 2.0 (RFC 7643, RFC 7644, written from the RFCs) at
+`/scim/v2/tenants/{tenantId}`: `Users` (GET with filters and paging, POST,
+GET, PUT, PATCH, DELETE), `ServiceProviderConfig`, `ResourceTypes` and
+`Schemas`. Bulk, sorting and Groups are not offered.
+
+- A User is a mailbox. `userName` is the address and must be on a verified
+  domain of the tenant; it cannot change. `active` enables or disables the
+  account in the cell; DELETE deletes the mailbox. `password` sets the
+  password; without one the mailbox gets a random password, for accounts that
+  sign in through single sign-on. `externalId`, `displayName` and
+  `name.givenName/familyName` are kept; attributes the service does not keep
+  (titles, phone numbers, the enterprise extension) are accepted and ignored.
+- Tokens (`manage_scim`, tenant administrators): at most five live, 1-730
+  days, revocable at once, last use recorded. A token is derived from the
+  master key and its id, never stored, and works only on its tenant's base
+  URL; every failure is the same 401.
+- Changes go through the same jobs as the admin API, in order per tenant,
+  so a change made while a mailbox is still being provisioned is applied
+  after it, and the last enable/disable wins. They are audited with the
+  actor `scim:<token id>` and `via: scim`, and count against the tenant
+  quota like any mailbox.
+- `STARMAIL_PUBLIC_API_URL` (optional) makes the base URL shown to
+  administrators and `meta.location` absolute.
+
+### Single sign-on
+
+`PUT /v1/tenants/{id}/sso` (`manage_sso`, tenant administrators) federates
+a tenant with its OpenID provider (Microsoft Entra ID, Okta, Keycloak,
+others): `issuerUrl` exactly as the provider publishes it, the `clientId`
+StarMail's mail apps use there, optional further `audiences`, the
+`usernameClaim` that holds the address (default `email`) and whether tokens
+must carry mail scopes (`requireScopes`).
+
+- The worker (`apply_sso`) writes it into the cell as a StarMail-owned OIDC
+  directory, makes it the default directory, reloads the settings and drops
+  cached sign-ins. The cell then accepts the provider's JWT access tokens as
+  bearer credentials (verified on JMAP; the cell also offers OAUTHBEARER
+  and XOAUTH2 over TLS on IMAP and SMTP) after checking
+  the signature against the provider's keys, the issuer, the expiry and the
+  audience. Addresses outside the tenant's domains are refused. Display
+  names stay the control plane's.
+- Mailbox passwords stop working for sign-in while SSO is on, and the cell
+  refuses to store them: new mailboxes get no password, and password
+  rotation answers 409 `sso_enabled` (SCIM passwords are ignored). App
+  passwords keep working. Turning SSO off brings password sign-in back,
+  but mailboxes created under SSO need a password set first.
+- The cell loads the provider's metadata and keys when the change is
+  applied. If it cannot (wrong issuer, provider unreachable), it gets its
+  previous configuration back and the job fails, with the reason in
+  `lastError`. A provider that later becomes unreachable stops sign-in
+  through it, and the cell retries loading it at every settings reload.
+- The cell creates an account for any address of its domains that the
+  provider vouches for. The control plane is the source of truth, and quotas
+  must hold, so every minute the worker (`reconcile_accounts`, ordered with
+  the tenant's other jobs) disables cell accounts that are not mailboxes,
+  and audits each one as `cell.unknown_account_disabled`. Until then such an
+  account works. Creating the mailbox later adopts the account and enables
+  it again. A run that finds nothing leaves no job row behind.
+- Login discovery adds `sso: {issuer, clientId}` while the cell runs an
+  enabled configuration, so a sign-in page can send the user to the
+  provider.
+- Bulwark, with login discovery on, turns its sign-in form into the
+  provider's button for an address whose tenant uses SSO. The sign-in runs on
+  the Bulwark server (authorization code with PKCE, public client, no
+  secret), keyed by the server id `starmail:<domain>`: the provider, the
+  client and the cell are always looked up from that domain through
+  discovery, never taken from the browser, and looked up again (at most
+  every 5 minutes) when the session renews. A tenant that turns SSO off
+  stops renewing its sign-ins within those 5 minutes. The tenant registers
+  `<webmail origin>/<locale>/auth/callback` (one per language offered, for
+  example `/en/` and `/pt/`) as a redirect URI of its client. Only the
+  browser's own sign-in goes this way so far: the installed web app, the
+  phone and desktop hand-offs and the pairing step-up refuse a tenant's
+  server id.
+- `STARMAIL_SSO_ALLOW_HTTP_ISSUER=true` (development only, refused with
+  OIDC) accepts http issuers, for a test provider on the host.
+
+### Backups, restores and legal holds
+
+Backups are taken online by default, while the cell keeps serving. The worker
+(`backup_tenant`, ordered with the tenant's other cell jobs) has the cell
+write a Stalwart store backup: Stalwart's own store-maintenance backup (OSS),
+a consistent RocksDB checkpoint copied into chunk files and verified in full.
+
+- **Starting it.** Through the registry API, the worker points the cell's
+  `DataRetention.backupTarget` at a directory in the cell's data volume and
+  queues a `StoreMaintenance`/`backup` task.
+- **Copying it out.** When the task is gone it streams that directory out
+  through the Docker archive API, then removes it with `docker exec`.
+- **Afterwards.** It sets the target back to `Disabled`, so Stalwart's own
+  backup schedule never runs.
+
+The cell is never stopped; in local tests a new cell's backup took 2 seconds
+while sign-ins and deliveries went on.
+
+`STARMAIL_BACKUP_MODE=offline` keeps the original method: stop the cell,
+copy its whole data volume as a tar archive, start it again (seconds of
+downtime, growing with the data). That method is also used for a cell that
+is not running (a suspended tenant), and for the safety backup a restore
+takes, so no mail arrives between it and the restore. Each backup records
+which it is (`online`).
+
+Either archive is encrypted on the fly: each backup
+has its own random 256-bit key, and the file is XChaCha20-Poly1305 in 1 MiB
+chunks whose nonces number them and mark the last one, with the tenant and
+backup ids as associated data. A chunk cannot be reordered, dropped or moved
+to another backup, and a truncated file fails. The key is sealed under the
+master key and stored only in the database, never next to the file, and
+the file's SHA-256 is recorded.
+
+`STARMAIL_BACKUP_DIR` (an absolute path, on the worker) is where backups are
+written; the Compose worker mounts the `starmail-control-plane-backups`
+volume there. Unset, backup and restore jobs fail with a message naming it.
+In production put it on storage apart from the cells, or use an S3 bucket.
+
+Off-site storage: with `STARMAIL_BACKUP_S3_BUCKET` set, new backups go to an
+S3 bucket (AWS S3 or any S3-compatible store) instead of the local
+directory. Each backup records where its file is (`location`: `local` or
+`s3`), so backups written before the bucket was configured stay restorable
+while `STARMAIL_BACKUP_DIR` remains set.
+
+- **Upload.** The worker streams the encrypted file up as it is written. A
+  backup smaller than one part goes in a single upload; a larger one goes in
+  parts of `STARMAIL_BACKUP_S3_PART_MIB` (default 16, 5-512), and becomes
+  visible only when complete. A failed or abandoned backup aborts its
+  upload. Parts are limited to 10,000, so the largest backup is 10,000
+  times the part size (160 GiB at the default).
+- **Requests.** They are signed with AWS Signature Version 4 by StarMail's
+  own small client (`src/s3.rs`), with the payload hash of every request.
+  Throttling, timeouts and server errors are retried with backoff.
+- **Restore.** The object is first downloaded into a staging file and its
+  SHA-256 checked, so a network failure cannot interrupt the restore once
+  it has started. Staging goes into `STARMAIL_BACKUP_DIR` when set, else
+  the system's temporary directory, and needs room for the largest backup.
+  The staged copy is removed afterwards; copies left by a stopped worker
+  are swept after a day.
+- **Deletion.** Deleting or expiring a backup deletes its object through
+  the same sweep as local files.
+- **Start-up check.** At start the worker writes and deletes a probe
+  object, and logs an error if it cannot, without stopping.
+- **Configuration.**
+  - `STARMAIL_BACKUP_S3_REGION` (default `us-east-1`);
+  - `STARMAIL_BACKUP_S3_ENDPOINT` (default
+    `https://s3.<region>.amazonaws.com`; HTTPS only outside development);
+  - `STARMAIL_BACKUP_S3_PATH_STYLE=true` for stores that need path-style
+    addressing;
+  - `STARMAIL_BACKUP_S3_PREFIX` (key prefix);
+  - `STARMAIL_BACKUP_S3_ACCESS_KEY_ID`, `STARMAIL_BACKUP_S3_SECRET_ACCESS_KEY`
+    and, for temporary credentials, `STARMAIL_BACKUP_S3_SESSION_TOKEN`.
+- **Permissions.** The credentials need `s3:PutObject`, `s3:GetObject`,
+  `s3:DeleteObject` and `s3:AbortMultipartUpload` on the prefix.
+- **Bucket rules.** Add a lifecycle rule that aborts incomplete multipart
+  uploads after a day: a worker killed mid-upload cannot abort its own.
+  Do not let a bucket lifecycle rule expire backups. StarMail deletes them
+  itself, and must not lose one under a legal hold.
+- **What the bucket sees.** Objects are ciphertext (the format above), and
+  their keys are only the tenant and backup ids. The data keys stay in the
+  database, so a leaked bucket reveals nothing, and deleting a backup
+  erases it even where a versioned bucket or a replica keeps a copy.
+
+- `POST /v1/tenants/{id}/backups` (`manage_backups`) takes one now; the
+  backup policy (`GET|PUT .../backup-policy`, `enabled`, `intervalHours`
+  1-168, `retentionDays` 1-3650) schedules them. The worker queues a
+  scheduled backup when no backup was made within the interval (failed ones
+  count, so a failing cell is not retried every minute).
+- Every backup expires `retentionDays` after it completed; changing the
+  retention moves the expiry of existing backups too. The worker's sweep
+  (every minute) erases expired keys, audits `tenant.backup_expired`, and
+  removes the files of deleted backups.
+- `DELETE .../backups/{backupId}` erases the key in the request's own
+  transaction (cryptographic erasure: the file is unreadable from then on,
+  even from a copy of the disk) and the sweep removes the file.
+- `POST .../backups/{backupId}/restore` needs the tenant's `If-Match`, an
+  active tenant and no legal hold. Unless `safetyBackup` is false, the worker
+  first takes a `pre_restore` backup, so a restore can be undone by restoring
+  that one. It checks the file's digest before touching the cell, removes
+  the container and the data volume, creates them again with the backup's
+  data, and starts the cell. An offline backup is unpacked into the volume.
+  An online one is restored by Stalwart itself: a one-off container of the
+  cell image, without network and with every capability dropped but the
+  binary's own, runs `stalwart --restore-backup` into the empty volume, and
+  is then removed. Then the worker applies the current mail policy, SSO
+  configuration and webmail origin, and brings the accounts in line with
+  the control plane. Mailboxes created after the backup are created again empty with a
+  random password, to be replaced by an administrator; accounts the control
+  plane does not know (such as mailboxes deleted since) are disabled, not
+  deleted. The `tenant.restored` audit event lists both. Passwords and app
+  passwords changed after the backup go back to their earlier values, so
+  rotate any credential that was changed because it leaked.
+- Backups restore into the cell image they were taken from (`image` on the
+  backup); restoring across a Stalwart upgrade is not tested yet.
+
+Legal holds (`manage_legal_holds`; auditors with `view_audit` see them) name
+the whole tenant or one mailbox, with a reason and a case reference. While
+any hold is active the tenant cannot be deleted, backups are neither deleted,
+expired nor restored, and the cell stops purging Trash: the mail policy is
+applied again with `DataRetention.expungeTrashAfter` cleared, and again with
+the plan's value when the last hold is released. A hold of a mailbox, like a
+hold of the tenant, also refuses deleting the mailbox through the API and
+SCIM. A hold placed by a platform administrator can only be released by one.
+Holds stay listed after release, and every step is audited
+(`legal_hold.placed`, `legal_hold.released`).
+
+Limits: a user can still empty Trash or destroy a message through IMAP or
+JMAP while a hold is active; take backups on a schedule to keep what existed
+at each backup. The backup keys live only in the control-plane database, so
+that database must be backed up too (and kept apart from the backup volume),
+or the backups cannot be read.
+
+### Metrics and alert routing
+
+Every metrics endpoint needs `STARMAIL_METRICS_TOKEN` (32 or more visible
+characters) as a bearer token and does not exist without one.
+
+- The API's `GET /metrics`: requests and latency by route template
+  (`/v1/tenants/{tenant_id}`, never an id), and, read from the database at
+  scrape time so any one API instance answers for the whole control plane:
+  tenants by status, jobs waiting or running by kind, queue lag
+  (`starmail_jobs_oldest_pending_age_seconds`), jobs that ran out of attempts
+  in the last hour, the webhook backlog, firing alerts, and per-tenant gauges
+  labelled `tenant` (slug) and `tenant_id`: storage used, quota and soft
+  limit, last usage collection, mailboxes and their limit, cell readiness,
+  backup schedule and the age of the last completed backup, active legal
+  holds and firing tenant alerts (about a dozen series per tenant). If the
+  database cannot be read the scrape still succeeds, with
+  `starmail_metrics_scrape_error 1`.
+- The worker, on `STARMAIL_METRICS_BIND` (Compose: `0.0.0.0:9187`, not
+  published on the host), serves `GET /metrics` (job executions by kind and
+  outcome, job duration histograms, cell scrapes), `GET /metrics/targets`
+  (Prometheus HTTP service discovery: one target per ready cell of an active
+  tenant, labelled `tenant` and `tenant_id`) and
+  `GET /metrics/cells/{tenantId}`, which fetches that cell's own Stalwart OSS
+  metrics (`/metrics/prometheus`) over the tenant network. Each cell serves
+  them to a Basic credential derived from the master key and the tenant id,
+  never stored, set when the cell starts and checked again at every usage
+  collection (so existing cells get it, and a new master key replaces it).
+  Cells stay unreachable from Prometheus, and their credentials never leave
+  the worker.
+
+Alert rules (`observability/prometheus/rules/starmail.yml`, unit-tested with
+`promtool test rules`) carry `severity` (critical, warning, info) and
+`audience`: `platform` for operators, `tenant` for what the tenant should
+know too (its cell down, storage over the soft limit or the quota, the
+mailbox quota reached, backups overdue or never completed, many failed
+sign-ins). Alertmanager (`observability/alertmanager/alertmanager.yml`) sends
+every alert to the control plane, pages the platform on-call for critical
+ones and sends other platform alerts to the platform team.
+
+The control plane keeps each alert occurrence (Alertmanager fingerprint and
+start) once and audits only its transitions, `alert.firing` and
+`alert.resolved` with actor `alertmanager`, so repeats and a highly
+available Alertmanager pair change nothing but a notification count. A
+tenant alert (label `audience="tenant"` with the `tenant_id` of a live
+tenant) is audited under the tenant, which delivers it to the tenant's
+webhooks subscribed to `alert.*`, and is listed at
+`GET /v1/tenants/{id}/alerts` (`read_tenant`) without its labels, which may
+name platform internals. Every alert is listed at `GET /v1/alerts` for
+platform administrators, labels included. Resolved alerts are deleted after
+90 days. An alert that Alertmanager never resolves (it stopped, or
+`send_resolved` is off) stays firing until it is.
+
+See `observability/README.md` for the Compose profiles (Prometheus,
+Alertmanager, Grafana, OpenTelemetry Collector).
+
+### Bulk import, export and mail migration
+
+Mailbox import is all or nothing. Every row is checked before anything is
+written: an address on one of the tenant's verified domains, no address
+twice, a password of 12-256 characters (none when the tenant uses single
+sign-on; the cell then gets a random one), and the whole batch within the
+tenant's mailbox and storage quota. The mailboxes are then created in one
+transaction, each with its provisioning job and a `mailbox.created` audit
+event carrying the `importId`, followed by one `mailbox.import_completed`.
+A rejected file lists up to 100 problems by row, field and code
+(`422 import_invalid`). `dryRun` gives the same verdict without writing;
+`onExisting=skip` skips addresses that already exist in the tenant instead
+of refusing the file. Up to 1,000 rows per request. Passwords enter the
+idempotency fingerprint only as keyed fingerprints and are never stored in
+clear.
+
+The body is JSON (`{"mailboxes": [...]}`) or CSV with a header row naming
+its columns: `address` (required), `displayName`, `quotaBytes` and
+`password`. Other columns are ignored and reported in
+`meta.ignoredColumns`. The export writes the import's columns first and
+read-only ones after (`status`, `usedBytes`, `createdAt`), so an edited
+export imports again, into this tenant or another. Fields a spreadsheet
+would run as a formula (`=`, `+`, `-`, `@`) are prefixed with `'`, which
+the import removes. Exports are audited as `mailbox.exported` and never
+contain passwords.
+
+A mail migration copies one external IMAP account into one mailbox.
+
+- **Reading the source.** The worker uses its own small IMAP4rev1 client
+  (`src/imap.rs`), which only reads: folders are opened with EXAMINE and
+  bodies fetched with `BODY.PEEK[]`, so not even `\Seen` changes at the
+  source.
+- **Writing into the cell.** It uses standard JMAP (blob upload, then
+  `Email/import`) as the user. It signs in through the cell's recovery
+  administrator (`user%starmail-admin`, a Stalwart OSS feature), so the
+  user's password is not needed.
+- **What is kept.** Folders and their hierarchy are kept, including
+  modified-UTF-7 names. Special-use folders, or well-known names such as
+  "Sent Items", map onto the cell's roles. Flags become keywords, and the
+  internal date becomes `receivedAt`.
+- **What is skipped.** Deleted messages and messages over 50 MiB (or over
+  the cell's upload limit) are skipped and counted. `excludeFolders` skips
+  folders and their subfolders.
+- **Slices and resuming.** Each `migrate_mailbox` job copies for at most
+  `STARMAIL_MIGRATION_SLICE_SECS` (default 120), then queues the next slice
+  behind the tenant's other jobs. After every batch of up to 25 messages or
+  16 MiB it records a checkpoint per folder (UIDVALIDITY and the last UID).
+  A restart or a retry therefore resumes without copying again; a crash can
+  repeat at most the batch in flight.
+- **Source rules.** The source must be a public address, using TLS (993)
+  or STARTTLS (143) with a certificate that verifies. The address is
+  checked at the moment of connecting, so a name that rebinds to a private
+  address is refused. `STARMAIL_MIGRATION_ALLOW_INSECURE=true` (development
+  only, refused with OIDC) allows private addresses, plain IMAP and
+  certificates that do not verify.
+- **The source password.** It is sealed under the master key, bound to the
+  tenant, never returned, and erased as soon as the migration succeeds,
+  fails or is cancelled. A retry asks for it again.
+- **When something goes wrong.** Refused credentials, a refused address, a
+  certificate that does not verify, or a full mailbox fail the migration at
+  once. Other errors retry with the job backoff.
+- **Cancelling.** Cancel takes effect at the next batch; what was copied
+  stays.
+- **One at a time.** Each mailbox has at most one migration queued or
+  running.
+- **Audit.** Each migration is audited as `mailbox.migration_requested`,
+  then `_completed` (with counts) or `_failed`; cancels and retries as
+  `_cancelled` and `_retried`.
+
+Metrics: `starmail_mail_migrations{status}` on the API (queued, running,
+failed in the last day) and `starmail_worker_migrated_messages_total{outcome}`
+on the worker.
+
+### Inbound mail: the mail edge, DNS records and DKIM
+
+Every tenant domain points its MX at one public host,
+`STARMAIL_MAIL_HOSTNAME`. There the mail edge (`starmail-edge`, the
+`mail-edge` Compose service, same image) accepts SMTP and routes each
+transaction to the cell that owns its recipient domain:
+
+- It speaks SMTP itself up to the first recipient. It then connects to that
+  cell's port 25 on the tenant network and sends a PROXY protocol v2 header
+  with the client's address, so the cell runs SPF, DNSBL and rate limits on
+  the real client. It replays EHLO and MAIL, and from then on every reply
+  (RCPT, DATA, the final answer) is the cell's own. The edge stores no mail.
+- A transaction goes to one cell. Recipients of another tenant get
+  `452 4.5.3`, and the sender delivers them in a separate transaction (RFC
+  5321). Unknown domains get `550 5.1.2`. A suspended tenant, or a cell that
+  is not ready or cannot be reached, gets a `451` so senders retry.
+- It advertises SIZE (`STARMAIL_EDGE_MAX_MESSAGE_BYTES`, default 100 MiB),
+  8BITMIME, SMTPUTF8, ENHANCEDSTATUSCODES, and STARTTLS when
+  `STARMAIL_EDGE_TLS_CERT` and `STARMAIL_EDGE_TLS_KEY` (PEM) are set. It does
+  not offer AUTH, PIPELINING or CHUNKING. Commands sent together with
+  STARTTLS are refused (no plaintext injection). It accepts at most
+  `STARMAIL_EDGE_MAX_CONNECTIONS` connections and 100 recipients per
+  transaction, and applies the RFC 5321 timeouts.
+- It reads its routes from `GET /internal/v1/mail-routes` on the API every
+  `STARMAIL_EDGE_REFRESH_SECS` (15) with `STARMAIL_EDGE_TOKEN`, and keeps the
+  last table if a refresh fails. The endpoint lists active domains only; it
+  answers 404 without a token configured. The edge has no database or Docker
+  access.
+
+The worker attaches the edge container (`STARMAIL_EDGE_CONTAINER`) to each
+tenant network when the cell starts, and again at every usage collection,
+because a recreated edge container loses its networks. It also sets the
+cell's SMTP listener to trust PROXY headers from that network. That setting
+is read at start, so the cell restarts once. Port 25 then takes only
+connections that carry the header; submission and HTTP are unchanged. The
+cell's name (`STALWART_HOSTNAME`) becomes the mail host, which appears in its
+SMTP greeting, its `Received` headers and its HELO when sending.
+
+`GET /v1/tenants/{id}/domains/{domainId}/dns-records` lists what a domain
+publishes:
+
+- the verification TXT;
+- MX (priority 10) and SPF (`STARMAIL_MAIL_SPF`, default `v=spf1 mx -all`),
+  both towards the mail host; they are left out without
+  `STARMAIL_MAIL_HOSTNAME`;
+- the DKIM keys of the cell;
+- DMARC (`STARMAIL_MAIL_DMARC`, default `v=DMARC1; p=quarantine; adkim=s;
+  aspf=r`).
+
+With `check=true` each record carries what DNS answers now: `ok`, `missing`,
+`mismatch` or `error` (`unchecked` with `accept-all`). For DMARC any policy
+counts as `ok`.
+
+DKIM comes from the cell: Stalwart creates an Ed25519 and an RSA-2048 key per
+domain when the domain is added, and signs outgoing mail with them. Since
+DNS is managed by hand, Stalwart never rotates those keys by itself. The
+worker reads them from the zone the cell suggests (`dnsZoneFile`) when the
+domain is provisioned and at every usage collection (`meta.dkimObservedAt`).
+
+In production, publish port 25 on a host that keeps client addresses:
+iptables port publishing on Linux does, and the userland proxy of Docker
+Desktop does not. Port 25 may need to be unblocked by the hosting provider,
+and the host's address needs a PTR record matching the mail host. Outbound
+mail leaves from each cell through the host's address; SPF `mx` covers it
+when the mail host resolves to that address.
+
+### Worker guarantees
+
+- Jobs that change a cell run in creation order per tenant; DNS checks and
+  usage collection run outside that queue.
+- Leases are extended by a heartbeat and recovered after 5 minutes. A worker
+  that lost its lease cannot complete or fail the job.
+- Each step is idempotent: domains and accounts are looked up before they are
+  created, so a retry after a lost response converges.
+- DNS verification is retried for about two days with capped backoff; other
+  jobs use `STARMAIL_JOB_MAX_ATTEMPTS` with exponential backoff. Terminal
+  failures mark the target resource `failed` and are audited.
+
+## Docker tenant cells
+
+`STARMAIL_PROVISIONER=docker` creates one isolated Stalwart container per
+tenant. Resource names are deterministic and every container, network and
+volume is labelled with its owning tenant. A cell has separate configuration
+and data volumes and a dedicated bridge network. Reconciliation is idempotent:
+retries reuse owned resources, while a name collision without matching
+ownership labels is rejected.
+
+The worker writes `/etc/stalwart/config.json` (RocksDB on the data volume)
+into the configuration volume before first start. Without it Stalwart boots in
+bootstrap mode with an ephemeral store and loses all data on restart. Domains
+and accounts are managed through Stalwart's supported JMAP registry API
+(`x:Domain/*`, `x:Account/*`).
+
+Management calls carry short-lived credentials, not the per-tenant
+administrator secret:
+
+- The worker mints an OAuth access token through the cell's own
+  authorization-code flow with PKCE: a stateless public client registered on
+  the fly, the sign-in endpoint, then the token endpoint. The long-lived secret
+  is presented only to the sign-in endpoint, and to set the token settings
+  below.
+- On provisioning, each cell is set to issue 15-minute tokens. The cell reads
+  that setting at start, so the worker restarts it once after a change.
+- Jobs of the same tenant share a token for up to 12 minutes, because the cell
+  rate-limits the unauthenticated requests that minting needs.
+- Rotating the cell credential also replaces the cell's token encryption key
+  before the container is recreated. Every token minted before the rotation
+  then stops working. The `tenant.credentials_rotated` audit event records
+  `tokenKeyRotated`; it is false when the cell could not be reached, in which
+  case old tokens stop working within their 15-minute lifetime.
+
+The worker reaches each cell either through the published loopback port
+(`STARMAIL_DOCKER_CELL_ACCESS=published`, worker on the host) or by joining
+the tenant network and using the internal hostname (`network`, used by
+Compose; the worker container is identified by `HOSTNAME` or
+`STARMAIL_DOCKER_SELF_CONTAINER`).
+
+Deletion removes the container, the network and both volumes after checking
+the ownership labels of each; a foreign resource aborts the operation.
+
+The generated container runs as the non-root user from the Stalwart image with
+a read-only root filesystem, bounded memory/CPU/PIDs, bounded logs,
+`no-new-privileges`, all Linux capabilities dropped except
+`NET_BIND_SERVICE`, and an `unless-stopped` restart policy. Only the recovery
+HTTP port is published, bound to `127.0.0.1` using a dynamic host port. No
+mail port of a cell is published: inbound SMTP arrives through the mail edge
+on the tenant network (see "Inbound mail"), and IMAP, POP3 and submission are
+not reachable from outside yet.
+
+For privilege separation, only `control-plane-worker` mounts the Docker
+socket; `control-plane-api` never receives it. On Linux, set `DOCKER_GID` to
+the host Docker group id if the default group `0` cannot access the socket.
+Production should use an authenticated Docker API/socket proxy and an image
+digest rather than a mutable semantic-version tag.
+
+Useful commands:
+
+```powershell
+docker compose -f compose.control-plane.yml ps
+docker compose -f compose.control-plane.yml logs -f control-plane-worker
+docker ps --filter label=com.starmail.managed=true
+```
+
+## Tests
+
+The integration tests truncate every table, so use a dedicated database:
+
+```powershell
+docker exec starmail-control-plane-postgres-1 psql -U starmail -d starmail -c "CREATE DATABASE starmail_test"
+cargo test
+$env:TEST_DATABASE_URL='postgres://starmail:starmail@localhost:54329/starmail_test'
+cargo test --test api -- --ignored
+cargo clippy --all-targets -- -D warnings
+```
+
+They cover the Phase 1 isolation criterion (two tenants, one domain and two
+mailboxes each, cross-tenant ids, role limits, revoked bindings), lifecycle,
+optimistic concurrency, quotas under concurrent creation, append-only tables,
+tenant deletion and recovery of jobs abandoned by a crashed worker.

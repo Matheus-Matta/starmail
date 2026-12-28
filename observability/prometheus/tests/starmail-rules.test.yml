@@ -1,0 +1,223 @@
+# Unit tests of the StarMail alert rules:
+#   docker run --rm -v "$PWD/observability/prometheus:/p" --entrypoint promtool \
+#     prom/prometheus:v3.5.0 test rules /p/tests/starmail-rules.test.yml
+rule_files:
+  - ../rules/starmail.yml
+
+evaluation_interval: 1m
+
+tests:
+  # Platform availability.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="starmail-control-plane", instance="control-plane-api:8088"}'
+        values: "1 1 0x10"
+      - series: 'up{job="starmail-worker", instance="control-plane-worker:9187"}'
+        values: "1x12"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: StarMailControlPlaneDown
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: StarMailControlPlaneDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              audience: platform
+              job: starmail-control-plane
+              instance: control-plane-api:8088
+            exp_annotations:
+              summary: The control plane API is not answering metrics scrapes
+              description: >-
+                Prometheus cannot scrape control-plane-api:8088. Tenant
+                administration, login discovery and SCIM are unavailable.
+      - eval_time: 10m
+        alertname: StarMailWorkerDown
+        exp_alerts: []
+
+  # Job queue: lag, stall and failures.
+  - interval: 1m
+    input_series:
+      - series: starmail_jobs_oldest_pending_age_seconds
+        values: "0 60 120 700+60x30"
+      - series: 'starmail_jobs_failed_last_hour{kind="backup_tenant"}'
+        values: "0 0 2x5"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: StarMailJobQueueLag
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: StarMailJobQueueLag
+        exp_alerts:
+          - exp_labels: {severity: warning, audience: platform}
+            exp_annotations:
+              summary: Jobs wait more than 10 minutes to start
+              description: >-
+                The oldest due job has waited 22m 40s.
+                Check that the worker runs and is not stuck on one tenant.
+      - eval_time: 14m
+        alertname: StarMailJobQueueStalled
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: StarMailJobsFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, audience: platform, kind: backup_tenant}
+            exp_annotations:
+              summary: backup_tenant jobs ran out of attempts
+              description: >-
+                2 backup_tenant job(s) failed for good in the last
+                hour. GET /v1/jobs/{id} shows the last error.
+
+  # API error rate needs both a high ratio and real traffic.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_http_requests_total{method="GET", route="/v1/tenants", status="200"}'
+        values: "0+60x20"
+      - series: 'starmail_http_requests_total{method="GET", route="/v1/tenants", status="503"}'
+        values: "0+20x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: StarMailApiErrorRate
+        exp_alerts:
+          - exp_labels: {severity: critical, audience: platform}
+            exp_annotations:
+              summary: More than 5% of API requests fail
+              description: "25% of requests answer 5xx."
+
+  # Tenant capacity: the soft limit warns, the quota is critical.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_tenant_storage_used_bytes{tenant="acme", tenant_id="t-acme"}'
+        values: "850x60"
+      - series: 'starmail_tenant_storage_soft_limit_bytes{tenant="acme", tenant_id="t-acme"}'
+        values: "800x60"
+      - series: 'starmail_tenant_storage_limit_bytes{tenant="acme", tenant_id="t-acme"}'
+        values: "1000x60"
+      - series: 'starmail_tenant_storage_used_bytes{tenant="beta", tenant_id="t-beta"}'
+        values: "1024x60"
+      - series: 'starmail_tenant_storage_soft_limit_bytes{tenant="beta", tenant_id="t-beta"}'
+        values: "800x60"
+      - series: 'starmail_tenant_storage_limit_bytes{tenant="beta", tenant_id="t-beta"}'
+        values: "1000x60"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: StarMailTenantStorageSoftLimit
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: StarMailTenantStorageQuotaReached
+        exp_alerts:
+          - exp_labels: {severity: critical, audience: tenant, tenant: beta, tenant_id: t-beta}
+            exp_annotations:
+              summary: Storage quota reached
+              description: >-
+                1kiB used: the storage quota is reached and
+                no mailbox can be added or enlarged.
+      - eval_time: 40m
+        alertname: StarMailTenantStorageSoftLimit
+        exp_alerts:
+          - exp_labels: {severity: warning, audience: tenant, tenant: acme, tenant_id: t-acme}
+            exp_annotations:
+              summary: Storage is close to the quota
+              description: >-
+                850B used, above the warning threshold.
+                Delete mail, lower mailbox quotas or ask for a larger plan.
+          - exp_labels: {severity: warning, audience: tenant, tenant: beta, tenant_id: t-beta}
+            exp_annotations:
+              summary: Storage is close to the quota
+              description: >-
+                1kiB used, above the warning threshold.
+                Delete mail, lower mailbox quotas or ask for a larger plan.
+
+  # A cell that is not ready matters only for an active tenant.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_tenant_cell_ready{tenant="acme", tenant_id="t-acme"}'
+        values: "0x20"
+      - series: 'starmail_tenant_info{tenant="acme", tenant_id="t-acme", status="active", plan="business"}'
+        values: "1x20"
+      - series: 'starmail_tenant_cell_ready{tenant="paused", tenant_id="t-paused"}'
+        values: "0x20"
+      - series: 'starmail_tenant_info{tenant="paused", tenant_id="t-paused", status="suspended", plan="standard"}'
+        values: "1x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: StarMailTenantCellNotReady
+        exp_alerts:
+          - exp_labels: {severity: critical, audience: tenant, tenant: acme, tenant_id: t-acme}
+            exp_annotations:
+              summary: Mail service is unavailable
+              description: >-
+                The mail server of acme is not ready. StarMail
+                operators have been notified.
+
+  # Backups: overdue (interval 1 h, last backup 4 h old) and never taken.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_tenant_backup_enabled{tenant="acme", tenant_id="t-acme"}'
+        values: "1x300"
+      - series: 'starmail_tenant_backup_interval_seconds{tenant="acme", tenant_id="t-acme"}'
+        values: "3600x300"
+      - series: 'starmail_tenant_last_backup_age_seconds{tenant="acme", tenant_id="t-acme"}'
+        values: "14400+60x300"
+      - series: 'starmail_tenant_backup_enabled{tenant="fresh", tenant_id="t-fresh"}'
+        values: "1x300"
+      - series: 'starmail_tenant_backup_interval_seconds{tenant="fresh", tenant_id="t-fresh"}'
+        values: "86400x300"
+      - series: 'starmail_tenant_backup_enabled{tenant="off", tenant_id="t-off"}'
+        values: "0x300"
+      - series: 'starmail_tenant_backup_interval_seconds{tenant="off", tenant_id="t-off"}'
+        values: "86400x300"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: StarMailTenantBackupOverdue
+        exp_alerts:
+          - exp_labels: {severity: warning, audience: tenant, tenant: acme, tenant_id: t-acme}
+            exp_annotations:
+              summary: Scheduled backups are overdue
+              description: >-
+                The last completed backup is 4h 20m 0s old,
+                more than twice the backup interval.
+      - eval_time: 2h
+        alertname: StarMailTenantBackupMissing
+        exp_alerts: []
+      - eval_time: 4h
+        alertname: StarMailTenantBackupMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, audience: tenant, tenant: fresh, tenant_id: t-fresh}
+            exp_annotations:
+              summary: No backup has completed yet
+              description: Scheduled backups are enabled but none has completed in 3 hours.
+
+  # Cell metrics, as the worker serves them (job starmail-cells).
+  - interval: 1m
+    input_series:
+      - series: 'stalwart_auth_failed_total{job="starmail-cells", instance="acme", tenant="acme", tenant_id="t-acme"}'
+        values: "0+120x40"
+      - series: 'stalwart_auth_failed_total{job="starmail-cells", instance="beta", tenant="beta", tenant_id="t-beta"}'
+        values: "0+6x40"
+      - series: 'stalwart_server_memory_bytes{job="starmail-cells", instance="acme", tenant="acme", tenant_id="t-acme"}'
+        values: "1000000000x40"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: StarMailTenantSignInFailures
+        exp_alerts:
+          - exp_labels: {severity: warning, audience: tenant, tenant: acme, tenant_id: t-acme}
+            exp_annotations:
+              summary: Many failed sign-ins
+              description: >-
+                2.0 failed sign-ins per second for 10 minutes,
+                which looks like password guessing. Consider single sign-on or
+                reviewing the users concerned.
+      - eval_time: 20m
+        alertname: StarMailCellMemoryHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              audience: platform
+              job: starmail-cells
+              instance: acme
+              tenant: acme
+              tenant_id: t-acme
+            exp_annotations:
+              summary: The cell of acme uses 953.7MiB of memory
+              description: The cell is close to its memory limit and may be restarted by the kernel.

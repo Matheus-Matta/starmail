@@ -1,0 +1,112 @@
+# StarMail workspace CI (Phase 0 gates).
+#
+# Assumes the workspace repository contains `control-plane/`, `scripts/` and
+# the `bulwark/` and `stalwart/` StarMail branches (as directories or as
+# submodules pinned to the commits recorded in BASELINE.md).
+name: starmail-ci
+
+on:
+  push:
+    branches: [main, "starmail/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: starmail-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  licence-gate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Licence and forbidden-feature gate
+        run: bash scripts/license-gate.sh
+
+  control-plane:
+    runs-on: ubuntu-24.04
+    needs: licence-gate
+    defaults:
+      run:
+        working-directory: control-plane
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: starmail_test
+          POSTGRES_USER: starmail
+          POSTGRES_PASSWORD: starmail
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U starmail -d starmail_test"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: control-plane
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: PostgreSQL integration tests
+        env:
+          TEST_DATABASE_URL: postgres://starmail:starmail@localhost:5432/starmail_test
+        run: cargo test --locked --test api -- --ignored
+      - name: Release image builds
+        run: docker build -t starmail/control-plane:ci .
+
+  stalwart-oss:
+    runs-on: ubuntu-24.04
+    needs: licence-gate
+    defaults:
+      run:
+        working-directory: stalwart
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: stalwart
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
+      # Mirrors the feature set of the pinned StarMail image; never `enterprise`.
+      - run: cargo check --locked -p stalwart --no-default-features --features "rocks keep exchange"
+
+  bulwark:
+    runs-on: ubuntu-24.04
+    needs: licence-gate
+    defaults:
+      run:
+        working-directory: bulwark
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: bulwark/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - name: Typecheck
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: npm run typecheck
+      # Canonical suite on Linux (see BASELINE.md for Windows-only exceptions).
+      - run: npx vitest run

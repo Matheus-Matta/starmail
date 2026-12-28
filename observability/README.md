@@ -1,0 +1,95 @@
+# StarMail observability
+
+Prometheus, Alertmanager, Grafana and an OpenTelemetry Collector for the
+StarMail control plane and its tenant cells. The control plane side
+(metrics endpoints, alert receiver, tenant alerts) is described in
+`control-plane/README.md`, "Metrics and alert routing".
+
+## Run
+
+```sh
+docker compose -f compose.control-plane.yml --profile observability up -d
+```
+
+- Prometheus: http://127.0.0.1:9090
+- Alertmanager: http://127.0.0.1:9093
+- Grafana: http://127.0.0.1:3000 (`admin`, password `GRAFANA_ADMIN_PASSWORD`,
+  `starmail-dev-admin` by default). The "StarMail overview" dashboard is the
+  home dashboard.
+
+Add `--profile otel` for the OpenTelemetry Collector, which scrapes the same
+endpoints and exports OTLP (the development pipeline only logs a summary).
+
+## What is scraped
+
+| Job | Target | What |
+| --- | --- | --- |
+| `starmail-control-plane` | API `/metrics` | requests by route template, job and webhook queues, alerts, per-tenant capacity, cell readiness, backups, legal holds |
+| `starmail-worker` | worker `:9187/metrics` | job executions and durations by kind |
+| `starmail-cells` | worker `:9187/metrics/cells/{tenant}` | each cell's own Stalwart OSS metrics, labelled `tenant` and `tenant_id`, found through the worker's service discovery |
+
+Cells are never reachable from Prometheus: the worker fetches their metrics
+over the tenant networks with a per-cell credential that never leaves it.
+
+## Alerts
+
+`prometheus/rules/starmail.yml` has 21 rules, each with a `severity`
+(critical, warning, info) and an `audience`:
+
+- `platform`: the control plane, worker or database are down, the job queue
+  lags or stalls, jobs run out of attempts or run for more than an hour, the
+  webhook backlog, the API error rate and latency, cell metrics unavailable,
+  cell memory close to its limit, a tenant that failed to provision, usage
+  not collected.
+- `tenant`, also shown to the tenant (console, audit log, webhooks on
+  `alert.*`): the tenant's cell is not ready, storage above the soft limit or
+  at the quota, the mailbox quota reached, backups overdue or never
+  completed, many failed sign-ins.
+
+`alertmanager/alertmanager.yml` routes them:
+
+| Alert | Receivers |
+| --- | --- |
+| any | `starmail-control-plane` (stored, audited, tenant alerts reach the tenant) |
+| `severity="critical"` | `platform-oncall` too, whatever the audience |
+| other `audience="tenant"` | nobody else (`tenant-only`) |
+| other platform alerts | `platform-team` |
+
+The platform receivers have no integration in this development
+configuration: add PagerDuty, Opsgenie, email or chat. Three inhibition
+rules drop an alert that a more serious one already explains (storage soft
+limit under a reached quota, cell scrapes while the worker is down, queue
+lag while it is stalled).
+
+## Check
+
+```sh
+cd observability
+docker run --rm -v "$PWD/prometheus:/p" --entrypoint promtool prom/prometheus:v3.5.0 check config /p/prometheus.yml
+docker run --rm -v "$PWD/prometheus:/p" --entrypoint promtool prom/prometheus:v3.5.0 test rules /p/tests/starmail-rules.test.yml
+docker run --rm -v "$PWD/alertmanager:/a" --entrypoint amtool prom/alertmanager:v0.28.1 check-config /a/alertmanager.yml
+docker run --rm -v "$PWD/alertmanager:/a" --entrypoint amtool prom/alertmanager:v0.28.1 \
+  config routes test --config.file=/a/alertmanager.yml severity=critical audience=tenant
+docker run --rm -e STARMAIL_METRICS_TOKEN=x -v "$PWD/otel-collector:/c" \
+  otel/opentelemetry-collector-contrib:0.130.0 validate --config=/c/config.yaml
+```
+
+The rule tests cover every tenant-facing rule and the main platform ones,
+including the rendered summaries and descriptions.
+
+The Grafana dashboard is generated: edit `grafana/build_dashboard.py` and
+run `python grafana/build_dashboard.py`.
+
+## Production
+
+- Replace the development tokens (`STARMAIL_METRICS_TOKEN`,
+  `STARMAIL_ALERTMANAGER_TOKEN`) with random ones (`openssl rand -hex 32`)
+  and give them to Prometheus, Alertmanager and the collector through
+  `credentials_file` and mounted secrets instead of the literal values.
+- Keep the worker's metrics port on the internal network only.
+- Run two Alertmanager replicas: the control plane stores each alert
+  occurrence once, so both may notify it.
+- `StarMailCellMemoryHigh` assumes cells limited to 1 GiB
+  (`STARMAIL_DOCKER_MEMORY_BYTES`); change its threshold with the limit.
+- Per-tenant series grow with the number of tenants (about a dozen each on
+  the control plane, plus the cells' own metrics).
