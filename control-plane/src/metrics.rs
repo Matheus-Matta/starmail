@@ -279,6 +279,7 @@ pub fn respond(body: String) -> Response {
 pub struct HttpMetrics {
     pub requests: CounterVec,
     pub duration: HistogramVec,
+    pub rate_limited: CounterVec,
 }
 
 impl Default for HttpMetrics {
@@ -295,6 +296,11 @@ impl Default for HttpMetrics {
                 &["method", "route"],
                 HTTP_BUCKETS,
             ),
+            rate_limited: CounterVec::new(
+                "starmail_http_rate_limited_total",
+                "Requests refused with 429, by the limit that refused them.",
+                &["scope"],
+            ),
         }
     }
 }
@@ -303,6 +309,7 @@ impl HttpMetrics {
     pub fn render(&self, out: &mut String) {
         self.requests.render(out);
         self.duration.render(out);
+        self.rate_limited.render(out);
     }
 }
 

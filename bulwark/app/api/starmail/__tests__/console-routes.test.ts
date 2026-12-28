@@ -81,7 +81,7 @@ describe('/api/starmail/v1/[...path]', () => {
     const ok = await POST(
       req(url, {
         method: 'POST',
-        headers: { cookie: sessionCookie(), 'x-starmail-console': '1', 'sec-fetch-site': 'same-origin', 'if-match': '"3"', 'idempotency-key': 'k-1', 'x-other': 'dropped' },
+        headers: { cookie: sessionCookie(), 'x-starmail-console': '1', 'sec-fetch-site': 'same-origin', 'if-match': '"3"', 'idempotency-key': 'k-1', 'x-other': 'dropped', 'x-forwarded-for': '203.0.113.7' },
       }),
       proxyContext(...path),
     );
@@ -89,6 +89,8 @@ describe('/api/starmail/v1/[...path]', () => {
     const headers = (upstream.mock.calls[0] as [string, RequestInit])[1].headers as Record<string, string>;
     expect(headers).toMatchObject({ 'if-match': '"3"', 'idempotency-key': 'k-1' });
     expect(headers['x-other']).toBeUndefined();
+    // The client's address goes on, for the control plane's per-address budget.
+    expect(headers['X-Forwarded-For']).toBe('203.0.113.7');
   });
 
   it('rejects non-JSON and oversized bodies', async () => {

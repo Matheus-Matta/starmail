@@ -125,7 +125,12 @@ impl FromRequestParts<AppState> for Actor {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or_else(|| ApiError::unauthorized("a bearer token is required"))?;
-        state.auth.authenticate(supplied, state).await
+        let actor = state.auth.authenticate(supplied, state).await?;
+        // Tells the rate limiter this token is genuine.
+        if let Some(flag) = parts.extensions.get::<crate::rate_limit::Authenticated>() {
+            flag.mark();
+        }
+        Ok(actor)
     }
 }
 

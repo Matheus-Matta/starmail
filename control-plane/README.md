@@ -131,6 +131,38 @@ lifecycle without gaining access to the Docker daemon.
 actor ids whose permissions come from role bindings, exactly like OIDC
 subjects, so the permission matrix can be exercised locally.
 
+### Rate limits
+
+The API meters every request (except `/health/*`) with token buckets kept
+in the process:
+
+| Budget | Default | Key |
+|---|---|---|
+| `STARMAIL_RATE_LIMIT_PER_IP` | `1200/m` | client address |
+| `STARMAIL_RATE_LIMIT_PER_TOKEN` | `600/m` | bearer token (by digest) |
+| `STARMAIL_RATE_LIMIT_EXPENSIVE` | `30/m` | bearer token, for audit and mailbox exports, imports, backups, restores, migrations, job retries, domain verification and live DNS checks |
+| `STARMAIL_RATE_LIMIT_AUTH_FAILURES` | `20/m` | client address, per `401` answered |
+
+A rate `N/s`, `N/m` or `N/h` allows bursts of `N` and refills over the
+period. A spent budget answers `429 rate_limited` with `Retry-After` and
+`details.scope`, and counts `starmail_http_rate_limited_total{scope}`.
+
+Once an address has spent its failure budget, it is refused before its
+token is even checked, so guessing tokens costs one budget per address.
+Tokens that authenticated in the last 15 minutes, and the configured
+machine tokens (metrics, Alertmanager, mail edge), still pass: a guesser
+on a shared address does not lock out the people behind it.
+
+The client address is the TCP peer. `X-Forwarded-For` is believed only from
+`STARMAIL_TRUSTED_PROXIES` (CIDRs, comma-separated), read right to left up
+to the first untrusted hop. The StarMail console forwards its user's address,
+so list the console's address there, and any reverse proxy in front of the
+API. `STARMAIL_RATE_LIMIT=off` disables metering, for example behind a
+gateway that does its own.
+
+The buckets are per API process: with several replicas the effective limit
+is multiplied, and a restart forgets them.
+
 ### Secrets
 
 `STARMAIL_MASTER_KEY` (64 hex characters, required) seals secrets with

@@ -69,6 +69,8 @@ pub struct AppState {
     pub edge_token: Option<Arc<str>>,
     /// Checks a domain's DNS records (`AcceptAll` in development: skipped).
     pub dns: crate::dns::DomainVerifier,
+    /// Request rate limits; none until `with_rate_limits`.
+    pub rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>,
 }
 
 impl AppState {
@@ -91,6 +93,7 @@ impl AppState {
             mail: Arc::default(),
             edge_token: None,
             dns: crate::dns::DomainVerifier::AcceptAll,
+            rate_limiter: None,
         }
     }
 
@@ -110,6 +113,7 @@ impl AppState {
             mail: Arc::default(),
             edge_token: None,
             dns: crate::dns::DomainVerifier::AcceptAll,
+            rate_limiter: None,
         }
     }
 
@@ -122,6 +126,29 @@ impl AppState {
         self.mail = Arc::new(mail);
         self.edge_token = edge_token.map(Arc::from);
         self.dns = dns;
+        self
+    }
+
+    /// Limits request rates (`None`: unlimited, as in tests).
+    pub fn with_rate_limits(mut self, config: Option<crate::rate_limit::RateLimitConfig>) -> Self {
+        // Call after the machine tokens are set: they are never limited by
+        // another client's failed authentications.
+        let machine: Vec<&str> = [
+            &self.metrics_token,
+            &self.alertmanager_token,
+            &self.edge_token,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|token| token.as_ref())
+        .collect();
+        self.rate_limiter = config.map(|config| {
+            Arc::new(crate::rate_limit::RateLimiter::new(
+                config,
+                self.http_metrics.clone(),
+                &machine,
+            ))
+        });
         self
     }
 
@@ -189,7 +216,7 @@ pub fn router(state: AppState) -> Router {
     let request_id = HeaderName::from_static("x-request-id");
     let http_metrics = state.http_metrics.clone();
 
-    Router::new()
+    let app = Router::new()
         .route("/health/live", get(health::live))
         .route("/health/ready", get(health::ready))
         .route("/openapi.yaml", get(openapi))
@@ -216,23 +243,31 @@ pub fn router(state: AppState) -> Router {
         .nest("/scim/v2/tenants/{tenant_id}", scim::routes())
         .nest("/v1/audit-events", audit::routes())
         .nest("/v1/role-bindings", access::routes())
-        .with_state(state)
-        .layer(axum::middleware::from_fn_with_state(
-            http_metrics,
-            crate::metrics::track_http,
-        ))
-        .layer(PropagateRequestIdLayer::new(request_id.clone()))
-        .layer(SetRequestIdLayer::new(request_id, MakeRequestUuid))
-        .layer(
-            TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
-                tracing::info_span!(
-                    "http_request",
-                    method = %request.method(),
-                    uri = %request.uri(),
-                    request_id = tracing::field::Empty,
-                )
-            }),
-        )
+        .with_state(state.clone());
+    // Inside the metrics layer, so refused requests are counted by route.
+    let app = match state.rate_limiter.clone() {
+        Some(limiter) => app.layer(axum::middleware::from_fn_with_state(
+            limiter,
+            crate::rate_limit::limit,
+        )),
+        None => app,
+    };
+    app.layer(axum::middleware::from_fn_with_state(
+        http_metrics,
+        crate::metrics::track_http,
+    ))
+    .layer(PropagateRequestIdLayer::new(request_id.clone()))
+    .layer(SetRequestIdLayer::new(request_id, MakeRequestUuid))
+    .layer(
+        TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
+            tracing::info_span!(
+                "http_request",
+                method = %request.method(),
+                uri = %request.uri(),
+                request_id = tracing::field::Empty,
+            )
+        }),
+    )
 }
 
 async fn openapi() -> (

@@ -25,6 +25,11 @@ info:
       audit event (`id`, `type`, `tenantId`, `occurredAt`, `actorId`,
       `resource`, `data`). Any 2xx answer is success; anything else is
       retried with backoff from 30 s to 6 h, 14 attempts in about a day.
+    * Requests are rate limited per client address, per bearer token, for
+      expensive operations per token, and for failed authentications per
+      address. Any operation may answer `429 rate_limited` with a
+      `Retry-After` header (seconds) and `details.scope` (`ip`, `token`,
+      `expensive`, `auth_failures`) and `details.retryAfterSeconds`.
 servers:
   - url: http://localhost:8088
 security:
@@ -1504,6 +1509,13 @@ components:
       description: If-Match is required for this mutation.
     QuotaExceeded:
       description: A hard tenant quota would be exceeded (`error.code = quota_exceeded`).
+    RateLimited:
+      description: >-
+        A request budget is spent (`error.code = rate_limited`); retry after
+        the `Retry-After` header's seconds. Any operation may answer this.
+      headers:
+        Retry-After:
+          schema: { type: integer, minimum: 1 }
   schemas:
     KeyStatus:
       type: object

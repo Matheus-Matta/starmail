@@ -19,6 +19,8 @@ pub struct Config {
     pub job_max_attempts: i32,
     pub log_format: String,
     pub master_key: String,
+    /// API request rate limits (`STARMAIL_RATE_LIMIT*`); `None` when off.
+    pub rate_limits: Option<crate::rate_limit::RateLimitConfig>,
     /// Retired master keys that must stay readable, newest first.
     pub master_key_previous: Vec<String>,
     pub domain_verification: DomainVerificationMode,
@@ -495,6 +497,8 @@ impl Config {
         }
         let edge_token = optional_token("STARMAIL_EDGE_TOKEN")?;
 
+        let rate_limits = rate_limits()?;
+
         let master_key = required("STARMAIL_MASTER_KEY")?;
         crate::crypto::SecretBox::from_hex(&master_key)
             .map_err(|_| ConfigError::Invalid("STARMAIL_MASTER_KEY"))?;
@@ -525,6 +529,7 @@ impl Config {
             log_format: optional("RUST_LOG_FORMAT", "pretty"),
             master_key,
             master_key_previous,
+            rate_limits,
             domain_verification,
             usage_interval_secs: parse("STARMAIL_USAGE_INTERVAL_SECS", "900")?,
             webhooks_allow_private,
@@ -697,6 +702,45 @@ fn parse_backup_s3(dev: bool) -> Result<Option<crate::s3::S3Config>, ConfigError
         session_token,
         part_bytes,
     }))
+}
+
+/// `STARMAIL_RATE_LIMIT` (`on` by default, or `off`), the four rates and
+/// `STARMAIL_TRUSTED_PROXIES`.
+fn rate_limits() -> Result<Option<crate::rate_limit::RateLimitConfig>, ConfigError> {
+    use crate::rate_limit::{Cidr, Rate, RateLimitConfig};
+    if !parse_switch("STARMAIL_RATE_LIMIT", true)? {
+        return Ok(None);
+    }
+    let defaults = RateLimitConfig::default();
+    let rate = |name: &'static str, default: Rate| -> Result<Rate, ConfigError> {
+        match optional(name, "").trim() {
+            "" => Ok(default),
+            value => Rate::parse(value).ok_or(ConfigError::Invalid(name)),
+        }
+    };
+    let trusted_proxies = optional("STARMAIL_TRUSTED_PROXIES", "")
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| Cidr::parse(entry).ok_or(ConfigError::Invalid("STARMAIL_TRUSTED_PROXIES")))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(RateLimitConfig {
+        per_ip: rate("STARMAIL_RATE_LIMIT_PER_IP", defaults.per_ip)?,
+        per_token: rate("STARMAIL_RATE_LIMIT_PER_TOKEN", defaults.per_token)?,
+        expensive: rate("STARMAIL_RATE_LIMIT_EXPENSIVE", defaults.expensive)?,
+        auth_failures: rate("STARMAIL_RATE_LIMIT_AUTH_FAILURES", defaults.auth_failures)?,
+        trusted_proxies,
+    }))
+}
+
+/// `on`/`off` (also true/false, 1/0).
+fn parse_switch(name: &'static str, default: bool) -> Result<bool, ConfigError> {
+    match optional(name, "").trim().to_ascii_lowercase().as_str() {
+        "" => Ok(default),
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        _ => Err(ConfigError::Invalid(name)),
+    }
 }
 
 /// `ip:port`, or `host:port` resolved now (IPv4 preferred).

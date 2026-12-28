@@ -19,6 +19,7 @@ pub mod metrics;
 pub mod migration;
 pub mod model;
 pub mod provisioner;
+pub mod rate_limit;
 pub mod rbac;
 pub mod s3;
 pub mod scim;

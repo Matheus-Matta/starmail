@@ -68,7 +68,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     config.mail.clone(),
                     config.edge_token.clone(),
                     api_dns(&config)?,
-                );
+                )
+                .with_rate_limits(config.rate_limits.clone());
             serve_api(&config, state).await?;
         }
         RuntimeMode::Worker => {
@@ -94,7 +95,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     config.mail.clone(),
                     config.edge_token.clone(),
                     api_dns(&config)?,
-                );
+                )
+                .with_rate_limits(config.rate_limits.clone());
             serve_api(&config, state).await?;
             worker_handle.abort();
         }
@@ -217,9 +219,13 @@ async fn serve_api(config: &Config, state: AppState) -> Result<(), Box<dyn std::
     let app = api::router(state);
     let listener = TcpListener::bind(config.bind).await?;
     info!(address = %config.bind, "StarMail control plane listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // The peer address feeds the rate limiter.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 

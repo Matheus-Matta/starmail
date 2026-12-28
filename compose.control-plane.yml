@@ -45,6 +45,17 @@ x-control-plane-environment: &control-plane-environment
   # The edge also serves mail clients (IMAP, submission, POP3): the API then
   # suggests SRV records for them.
   STARMAIL_MAIL_CLIENT_ACCESS: ${STARMAIL_MAIL_CLIENT_ACCESS:-false}
+  # API request budgets (token bucket, N/s|m|h): per client address, per
+  # bearer token, for expensive operations (exports, imports, backups,
+  # restores, migrations, live DNS checks) per token, and failed sign-ins
+  # per address. STARMAIL_TRUSTED_PROXIES lists the proxies (CIDRs) whose
+  # X-Forwarded-For is believed, e.g. the console's address.
+  STARMAIL_RATE_LIMIT: ${STARMAIL_RATE_LIMIT:-on}
+  STARMAIL_RATE_LIMIT_PER_IP: ${STARMAIL_RATE_LIMIT_PER_IP:-1200/m}
+  STARMAIL_RATE_LIMIT_PER_TOKEN: ${STARMAIL_RATE_LIMIT_PER_TOKEN:-600/m}
+  STARMAIL_RATE_LIMIT_EXPENSIVE: ${STARMAIL_RATE_LIMIT_EXPENSIVE:-30/m}
+  STARMAIL_RATE_LIMIT_AUTH_FAILURES: ${STARMAIL_RATE_LIMIT_AUTH_FAILURES:-20/m}
+  STARMAIL_TRUSTED_PROXIES: ${STARMAIL_TRUSTED_PROXIES:-}
   STARMAIL_WORKER_POLL_MS: 500
   STARMAIL_JOB_MAX_ATTEMPTS: 5
   RUST_LOG: starmail_control_plane=debug,tower_http=info

@@ -1631,3 +1631,55 @@ Remaining (Phase 6): the derivation root rotation (R3), API rate limits (R4),
 host firewall for tenant networks (R5), per-tenant encryption at rest (R6),
 cell certificate pinning (R7), HA and cell placement, upgrade canaries, SLOs
 and external review.
+
+## 2026-12-28 — API rate limits (R4)
+
+Delivered:
+
+- `src/rate_limit.rs`: in-process token buckets applied to every route but
+  `/health/*`, configured with `STARMAIL_RATE_LIMIT*`:
+  - per client address (`1200/m`);
+  - per bearer token, keyed by digest (`600/m`);
+  - expensive operations per token (`30/m`): audit and mailbox exports,
+    imports, backups, restores, migrations, job retries, domain
+    verification, live DNS checks;
+  - failed authentications per address (`20/m`), counted on every `401`.
+- Once an address has spent its failure budget it is refused before
+  authentication. Tokens that authenticated in the last 15 minutes still
+  pass, and so do the configured machine tokens (metrics, Alertmanager,
+  edge). Only the authenticator marks a token good, so a `403` or `404`
+  answer does not.
+- A refusal answers `429 rate_limited` with `Retry-After` and
+  `details.scope`, and counts `starmail_http_rate_limited_total{scope}`.
+- The client address is the TCP peer (the server now records it).
+  `X-Forwarded-For` is believed only from `STARMAIL_TRUSTED_PROXIES`.
+- Bulwark forwards its user's address on console calls.
+- Compose, `.env.example`, README ("Rate limits"), OpenAPI (429 in the
+  description, `RateLimited` response), THREAT_MODEL (R4 mitigated; B2
+  floods).
+
+Validation:
+
+- Six unit tests (rates, CIDRs, buckets, client address behind trusted and
+  untrusted proxies, known-good and machine tokens, the expensive class).
+  125 unit tests and `tests/routes.rs` in all.
+- Integration test
+  `requests_are_rate_limited_per_token_address_and_failure`:
+  - token budget, with another token unaffected;
+  - health not metered;
+  - expensive class;
+  - three guesses, then lockout of the address;
+  - a known-good token still passes, a fresh one does not;
+  - metrics still readable, with counters and `status="429"`.
+- Full integration suite 17/17.
+- Bulwark: tsc clean; console route test asserts the forwarded address.
+- Live over real HTTP, 10/10: 429 after 20 requests with `Retry-After` and
+  scope; health unmetered; five guesses with a different spoofed
+  `X-Forwarded-For` each, and the sixth still refused; the machine metrics
+  token passes; counters exported.
+- Regression with default limits: mail edge E2E 28/28.
+
+Remaining: budgets are per process (a shared store for several API
+replicas); derivation root rotation (R3), host firewall for tenant networks
+(R5), per-tenant encryption at rest (R6), cell certificate pinning (R7), HA
+and cell placement, upgrade canaries, SLOs and external review.

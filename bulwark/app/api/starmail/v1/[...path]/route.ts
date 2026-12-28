@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { getClientIP } from '@/lib/admin/session';
+import { forwardedClientHeaders } from '@/lib/auth/client-address';
 import { logger } from '@/lib/logger';
 import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
 import {
@@ -69,7 +71,9 @@ async function forward(request: NextRequest, context: Context, method: HttpMetho
     }
   }
 
-  const headers: Record<string, string> = {};
+  // The control plane budgets requests per client address; it trusts this
+  // header only from the addresses in STARMAIL_TRUSTED_PROXIES.
+  const headers: Record<string, string> = { ...forwardedClientHeaders(getClientIP(request)) };
   for (const name of FORWARDED_REQUEST_HEADERS) {
     const value = request.headers.get(name);
     if (value && value.length <= 256) headers[name] = value;

@@ -6783,3 +6783,139 @@ async fn every_operation_is_isolated_between_tenants() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// R4: request rate limits, through the whole router.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn requests_are_rate_limited_per_token_address_and_failure() {
+    use starmail_control_plane::rate_limit::{Rate, RateLimitConfig};
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let auth = Authenticator::Dev {
+        admin_token: Arc::from(ADMIN),
+        actor_tokens: Arc::from(vec![(ACME_ADMIN.to_owned(), "oidc|acme-admin".to_owned())]),
+    };
+    let app = api::router(
+        AppState::with_auth(h.pool.clone(), auth, h.secrets.clone())
+            .with_metrics_token(Some(METRICS_TOKEN.to_owned()))
+            .with_rate_limits(Some(RateLimitConfig {
+                per_ip: Rate::parse("40/m").unwrap(),
+                per_token: Rate::parse("5/m").unwrap(),
+                expensive: Rate::parse("2/m").unwrap(),
+                auth_failures: Rate::parse("3/m").unwrap(),
+                trusted_proxies: Vec::new(),
+            })),
+    );
+    let send = |token: &str, uri: &str| {
+        let app = app.clone();
+        let request = Request::builder()
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let retry = response
+                .headers()
+                .get("retry-after")
+                .map(|value| value.to_str().unwrap().to_owned());
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            (
+                status,
+                retry,
+                serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+            )
+        }
+    };
+
+    // Per token: five, then 429 with Retry-After; another token is unaffected.
+    for _ in 0..5 {
+        assert_eq!(send(ADMIN, "/v1/me").await.0, StatusCode::OK);
+    }
+    let (status, retry, body) = send(ADMIN, "/v1/me").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"]["code"], "rate_limited");
+    assert_eq!(body["error"]["details"]["scope"], "token");
+    let retry: u64 = retry.expect("Retry-After").parse().unwrap();
+    assert!((1..=12).contains(&retry), "{retry}");
+    assert_eq!(send(ACME_ADMIN, "/v1/me").await.0, StatusCode::OK);
+    // Health checks are never limited.
+    for _ in 0..50 {
+        assert_eq!(send(ADMIN, "/health/live").await.0, StatusCode::OK);
+    }
+
+    // Expensive operations have their own, smaller allowance.
+    let export = format!("/v1/tenants/{}/audit-export", Uuid::now_v7());
+    for _ in 0..2 {
+        assert_ne!(
+            send(ACME_ADMIN, &export).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+    let (status, _, body) = send(ACME_ADMIN, &export).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["details"]["scope"], "expensive");
+
+    // Failed authentications: three, then the address is refused, except
+    // for a token that recently authenticated.
+    for index in 0..3 {
+        let guess = format!("guess-{index}-000000000000000000000000000000");
+        assert_eq!(send(&guess, "/v1/me").await.0, StatusCode::UNAUTHORIZED);
+    }
+    let (status, retry, body) = send("guess-x-000000000000000000000000000000", "/v1/me").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["details"]["scope"], "auth_failures");
+    assert!(retry.is_some());
+    let (status, _, body) = send(ACME_ADMIN, "/v1/tenants").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a known-good token still works: {body}"
+    );
+    // A public endpoint or an unknown route does not make a guessed token good.
+    assert_eq!(
+        send(
+            "probe-0000000000000000000000000000000000",
+            "/v1/audit-export/keys"
+        )
+        .await
+        .0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Refusals are counted by limit.
+    let (status, _, _) = send(METRICS_TOKEN, "/metrics").await;
+    assert!(status == StatusCode::OK || status == StatusCode::TOO_MANY_REQUESTS);
+    let metrics = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header("authorization", format!("Bearer {METRICS_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let text = String::from_utf8(
+        to_bytes(metrics.into_body(), 1 << 20)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    for scope in ["token", "expensive", "auth_failures"] {
+        assert!(
+            text.contains(&format!(
+                "starmail_http_rate_limited_total{{scope=\"{scope}\"}}"
+            )),
+            "{scope}: {text}"
+        );
+    }
+    assert!(
+        text.contains("status=\"429\""),
+        "429s are counted by route too"
+    );
+}

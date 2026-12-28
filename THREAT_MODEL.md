@@ -113,6 +113,12 @@ place and the test that holds it.
 - **R — repudiation.** The audit event is written in the same transaction as
   the change; triggers make it append-only; exports are signed (Ed25519,
   `verify-audit-export`).
+- **D — request floods and guessing.** Token buckets per client address, per
+  token, for expensive operations, and for failed authentications per
+  address; `X-Forwarded-For` only from trusted proxies (the console forwards
+  its user's address). *Tests:*
+  `requests_are_rate_limited_per_token_address_and_failure`, unit tests in
+  `rate_limit.rs`.
 
 ### B3 — machine clients
 
@@ -190,7 +196,7 @@ Ranked by impact. Each is tracked until closed.
 | R1 | *Mitigated 2026-12-28.* The worker no longer holds the Docker socket; `starmail-docker-proxy` does. Remaining: a compromised worker can still stop, read or delete StarMail cells, and a flaw in the proxy (small, reachable only from the worker) would expose the socket. | Run the proxy and the daemon on dedicated hosts; a rootless or user-namespaced daemon for cells. |
 | R2 | *Closed 2026-12-28.* The worker's metrics listener is bound to its Compose-network address, out of reach of tenant networks. | — |
 | R3 | The derivation root cannot be rotated: a leaked root exposes all derived secrets, including future generations. | Root rotation with a grace period (verify with both roots). |
-| R4 | The API has no rate limiting; OIDC and SCIM brute force is impractical (asymmetric tokens, 256-bit tokens), but expensive endpoints can be flooded. | Per-actor and per-IP limits at the API or a reverse proxy. |
+| R4 | *Mitigated 2026-12-28.* The API meters requests per address, per token, for expensive operations, and failed authentications per address (`429` with `Retry-After`). Remaining: budgets are per process (multiplied by replicas, lost on restart), and a token that has not yet authenticated is refused from an address that has spent its failure budget, until it refills. | A shared budget store (Postgres or Redis) when the API runs as several replicas. |
 | R5 | Cells reach the host's bridge gateway, and with it any host service listening on all interfaces. | Host firewall rules (DOCKER-USER chain) denying tenant networks to the host, except DNS. |
 | R6 | Mail data is not encrypted per tenant at rest in running cells; volume destruction is the erasure. | Per-tenant volume encryption (Phase 6). |
 | R7 | The cell's certificate is not verified on the edge-to-cell hop. | Pin each cell's certificate (fingerprint recorded when the cell is provisioned). |
