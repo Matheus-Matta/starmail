@@ -185,14 +185,22 @@ async fn with_secret(state: &AppState, mut body: Value) -> Result<Value, ApiErro
         .and_then(|text| Uuid::parse_str(text).ok());
     let generation = body["data"]["secretGeneration"].as_i64();
     if let (Some(id), Some(generation)) = (id, generation) {
-        let current = sqlx::query_scalar::<_, i32>(
-            "SELECT secret_generation FROM webhook_endpoints WHERE id = $1",
+        let current = sqlx::query_as::<_, (i32, Option<String>)>(
+            "SELECT secret_generation, secret_root FROM webhook_endpoints WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&state.pool)
         .await?;
-        if current.map(i64::from) == Some(generation) {
-            body["secret"] = Value::from(state.secrets.webhook_secret(id, current.unwrap_or(1)));
+        if let Some((current, root)) = current
+            && i64::from(current) == generation
+        {
+            let secret = match root {
+                Some(root) => state.secrets.webhook_secret_under(&root, id, current),
+                None => Some(state.secrets.webhook_secret(id, current)),
+            };
+            if let Some(secret) = secret {
+                body["secret"] = Value::from(secret);
+            }
         }
     }
     Ok(body)
@@ -239,8 +247,8 @@ async fn create(
     let endpoint = sqlx::query_as::<_, WebhookEndpoint>(sqlx::AssertSqlSafe(format!(
         r#"
         INSERT INTO webhook_endpoints
-            (id, tenant_id, url, description, event_types, enabled, created_by)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+            (id, tenant_id, url, description, event_types, enabled, created_by, secret_root)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         RETURNING {WEBHOOK_COLUMNS}
         "#
     )))
@@ -251,6 +259,7 @@ async fn create(
     .bind(&valid.event_types)
     .bind(valid.enabled)
     .bind(&actor.id)
+    .bind(state.secrets.root_id())
     .fetch_one(&mut *tx)
     .await?;
     insert_audit(
@@ -408,13 +417,14 @@ async fn rotate_secret(
     let endpoint = sqlx::query_as::<_, WebhookEndpoint>(sqlx::AssertSqlSafe(format!(
         r#"
         UPDATE webhook_endpoints
-        SET secret_generation = secret_generation + 1, version = version + 1,
-            updated_at = now()
+        SET secret_generation = secret_generation + 1, secret_root = $2,
+            version = version + 1, updated_at = now()
         WHERE id = $1
         RETURNING {WEBHOOK_COLUMNS}
         "#
     )))
     .bind(webhook_id)
+    .bind(state.secrets.root_id())
     .fetch_one(&mut *tx)
     .await?;
     insert_audit(

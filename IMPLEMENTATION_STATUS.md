@@ -1683,3 +1683,73 @@ Remaining: budgets are per process (a shared store for several API
 replicas); derivation root rotation (R3), host firewall for tenant networks
 (R5), per-tenant encryption at rest (R6), cell certificate pinning (R7), HA
 and cell placement, upgrade canaries, SLOs and external review.
+
+## 2026-12-28 — Derivation-root rotation (R3)
+
+Delivered:
+
+- `POST /v1/platform/keys/root/rotate`: a new random root becomes current
+  and the old one is kept as previous, both sealed in `platform_secrets`
+  (migration 0016). Platform administrators only, idempotent, audited
+  (`platform.root_rotated`). One rotation at a time.
+- Roots are shared by every clone of `SecretBox` and swapped in place.
+  Every process reloads them from the database every 30 s
+  (`keys::follow_roots`), and the process that rotates does so at once.
+- Grace period for what was issued under the old root:
+  - each webhook endpoint records the root its secret came from
+    (`secret_root`), and the worker signs with that root; rotating the
+    secret moves the endpoint to the current root;
+  - SCIM tokens record their root (`root_id`) and verify against both
+    roots, in constant time, without saying which matched;
+  - the metrics proxy falls back to a cell's old credential until the
+    worker's usage run reconfigures the cell;
+  - every audit-export verifying key is kept in `audit_signing_keys` and
+    published, current first, so old exports still verify.
+  - Existing rows are filled in with the current root at start.
+- `POST /v1/platform/keys/root/retire` drops the previous root:
+  - refused for two minutes after a rotation (`root_rotation_settling`);
+  - refused while webhook endpoints or live SCIM tokens of live tenants
+    still depend on it (`root_has_dependents`, listed per tenant), unless
+    `force` is set;
+  - after a forced retire, those deliveries fail saying why, until the
+    tenant rotates the secret.
+- `GET /v1/platform/keys` reports `root` (ids, rotation time, dependents,
+  `previousRootRetirable`).
+- README ("Rotating the derivation root"), OpenAPI, THREAT_MODEL (R3
+  mitigated).
+
+Validation:
+
+- Unit test `root_rotation_keeps_the_previous_root_until_retired`: every
+  derived secret, shared clones, retirement; 126 unit tests and
+  `tests/routes.rs`.
+- Integration test
+  `derivation_root_rotation_keeps_issued_secrets_until_retired`:
+  - permissions, idempotent replay, second rotation refused;
+  - another process reloads;
+  - old SCIM token and old webhook secret keep working, new ones use the
+    new root;
+  - audit keys and old exports;
+  - settling, and dependents (a deleted tenant's do not count);
+  - the tenant moves, retire, old token refused;
+  - forced retire: the delivery fails with the reason, then works after
+    the secret is rotated;
+  - three published keys, audit events, one stored root.
+- Full integration suite 18/18. The cross-tenant matrix classifies both
+  new routes as platform-only.
+- Live `e2e_root`, 27/27, API and worker as separate containers:
+  - the worker signs a new endpoint with the new root only after loading
+    it, and logs the reload;
+  - cell metrics stay readable through the rotation and after the old root
+    is gone;
+  - settling and dependents;
+  - after a restart both processes load the roots from the database;
+  - the pre-rotation export's key is still published.
+  - Found and fixed on the way: deleted tenants' endpoints and tokens were
+    counted as dependents.
+- Regression: master-key rotation E2E 17/17 (restore drill 14.1 s).
+
+Remaining: tenant-facing notice of secrets to rotate after a root rotation;
+host firewall for tenant networks (R5), per-tenant encryption at rest (R6),
+cell certificate pinning (R7), a shared rate-limit store, HA and cell
+placement, upgrade canaries, SLOs and external review.

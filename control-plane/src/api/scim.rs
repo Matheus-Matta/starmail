@@ -155,16 +155,18 @@ async fn authenticate(
         .and_then(|value| value.strip_prefix("Bearer "))
         .map(str::trim)
         .ok_or_else(unauthorized)?;
-    let token_id = state
+    let (token_id, root_id) = state
         .secrets
         .scim_token_id(token)
         .ok_or_else(unauthorized)?;
+    // The token must come from the root it was issued under.
     let live = sqlx::query_scalar::<_, bool>(
         "SELECT revoked_at IS NULL AND expires_at > now() FROM scim_tokens
-         WHERE id = $1 AND tenant_id = $2",
+         WHERE id = $1 AND tenant_id = $2 AND COALESCE(root_id, $3) = $3",
     )
     .bind(token_id)
     .bind(tenant_id)
+    .bind(&root_id)
     .fetch_optional(&state.pool)
     .await?
     .unwrap_or(false);

@@ -139,6 +139,11 @@ place and the test that holds it.
 - **Key loss or rotation.** The master key rotates with retired keys kept
   readable; the worker re-seals; a wrong key refuses to start. *Tests:*
   `master_key_rotation_reseals_and_keeps_integrations`, live `e2e_rotation`.
+- **Leaked derivation root.** The root rotates; the previous one is retired
+  once its webhook secrets and SCIM tokens have moved, or by force. Audit
+  verifying keys are kept, so old exports still verify. *Tests:*
+  `derivation_root_rotation_keeps_issued_secrets_until_retired`, unit
+  tests in `crypto.rs`.
 
 ### B5 — worker ↔ Docker
 
@@ -195,7 +200,7 @@ Ranked by impact. Each is tracked until closed.
 |---|---|---|
 | R1 | *Mitigated 2026-12-28.* The worker no longer holds the Docker socket; `starmail-docker-proxy` does. Remaining: a compromised worker can still stop, read or delete StarMail cells, and a flaw in the proxy (small, reachable only from the worker) would expose the socket. | Run the proxy and the daemon on dedicated hosts; a rootless or user-namespaced daemon for cells. |
 | R2 | *Closed 2026-12-28.* The worker's metrics listener is bound to its Compose-network address, out of reach of tenant networks. | — |
-| R3 | The derivation root cannot be rotated: a leaked root exposes all derived secrets, including future generations. | Root rotation with a grace period (verify with both roots). |
+| R3 | *Mitigated 2026-12-28.* The derivation root rotates with a grace period: what was issued under the previous root keeps working until it is retired, and retirement waits for its dependents (or is forced). Remaining: tenants must act to move their webhook secrets and SCIM tokens, and a leaked root stays useful until it is retired. | Notify tenant administrators of secrets to rotate (console banner, webhook event). |
 | R4 | *Mitigated 2026-12-28.* The API meters requests per address, per token, for expensive operations, and failed authentications per address (`429` with `Retry-After`). Remaining: budgets are per process (multiplied by replicas, lost on restart), and a token that has not yet authenticated is refused from an address that has spent its failure budget, until it refills. | A shared budget store (Postgres or Redis) when the API runs as several replicas. |
 | R5 | Cells reach the host's bridge gateway, and with it any host service listening on all interfaces. | Host firewall rules (DOCKER-USER chain) denying tenant networks to the host, except DNS. |
 | R6 | Mail data is not encrypted per tenant at rest in running cells; volume destruction is the erasure. | Per-tenant volume encryption (Phase 6). |

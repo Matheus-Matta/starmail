@@ -212,10 +212,44 @@ master key re-seals the root and changes none of them. A process whose
 keys cannot open the root refuses to start, instead of running with wrong
 secrets.
 
-Rotation protects against a lost or retired key, not a leaked root: after a
-suspected compromise of the master key, also rotate webhook secrets, SCIM
-tokens and tenant credentials through their own endpoints. A new
-derivation root is not offered yet.
+Master-key rotation protects against a lost or retired key, not a leaked
+root: after a suspected compromise of the master key, rotate the master key
+and then the derivation root.
+
+#### Rotating the derivation root
+
+`POST /v1/platform/keys/root/rotate` (platform administrators, with an
+idempotency key) makes a new random root current and keeps the old one as
+previous, sealed beside it. Every API and worker process loads the change
+within 30 seconds.
+
+- New webhook secrets, SCIM tokens, cell metrics credentials, idempotency
+  fingerprints and audit signatures use the new root.
+- What was issued under the old root keeps working: each webhook endpoint
+  signs with the root its secret came from, and SCIM tokens issued under the
+  old root still authenticate. Tenants move by rotating the webhook secret
+  (`rotate-secret`) and by replacing their SCIM tokens.
+- The worker reconfigures each cell's metrics credential at its next usage
+  run; until then the metrics proxy falls back to the old credential.
+- Every audit-export verifying key is kept in `audit_signing_keys` and
+  published at `GET /v1/audit-export/keys`, current first, so exports signed
+  before the rotation still verify.
+- An idempotent retry that carries a password and spans the rotation is
+  answered `409 idempotency_key_reused`: its fingerprint changed. Send it
+  again with a new key.
+
+`GET /v1/platform/keys` shows `root`: the current and previous root ids,
+when the rotation happened, and the webhook endpoints and live SCIM tokens
+still depending on the previous root, per tenant (the first 100). Once
+`previousRootRetirable` is true, `POST /v1/platform/keys/root/retire`
+drops the previous root. Retiring is refused for two minutes after a
+rotation (`root_rotation_settling`), so that every process has the new root
+first. It is also refused while dependents remain (`root_has_dependents`),
+unless the body is `{"force": true}`. With force, those SCIM tokens stop
+working, and those endpoints' deliveries fail, saying why, until the tenant
+rotates the secret. One rotation runs at a time: retire the previous root
+before rotating again. Both steps are audited (`platform.root_rotated`,
+`platform.root_retired`).
 
 Values sealed by releases before key ids (`v1.`) stay readable with any
 configured key and are re-sealed like the others. Backups are not

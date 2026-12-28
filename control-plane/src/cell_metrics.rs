@@ -234,16 +234,27 @@ async fn fetch_cell(server: &MetricsServer, tenant_id: Uuid) -> Result<String, F
             "the cell has no management endpoint".into(),
         ));
     };
-    let (username, password) = server.secrets.cell_metrics_credential(tenant_id);
     let url = format!("{}/metrics/prometheus", endpoint.trim_end_matches('/'));
-    let mut response = server
-        .client
-        .get(url)
-        .basic_auth(username, Some(password))
-        .header(header::ACCEPT, "text/plain; version=0.0.4")
-        .send()
+    let scrape = |(username, password): (String, String)| {
+        server
+            .client
+            .get(&url)
+            .basic_auth(username, Some(password))
+            .header(header::ACCEPT, "text/plain; version=0.0.4")
+            .send()
+    };
+    let unreachable =
+        |error: reqwest::Error| (StatusCode::BAD_GATEWAY, "unreachable", error.to_string());
+    let mut response = scrape(server.secrets.cell_metrics_credential(tenant_id))
         .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, "unreachable", error.to_string()))?;
+        .map_err(unreachable)?;
+    // During a root rotation a cell keeps the previous credential until
+    // the worker reconfigures it.
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED
+        && let Some(previous) = server.secrets.previous_cell_metrics_credential(tenant_id)
+    {
+        response = scrape(previous).await.map_err(unreachable)?;
+    }
     if !response.status().is_success() {
         return Err((
             StatusCode::BAD_GATEWAY,

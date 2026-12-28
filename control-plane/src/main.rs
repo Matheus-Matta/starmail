@@ -52,6 +52,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     sqlx::migrate!("./migrations").run(&pool).await?;
     let secrets = SecretBox::from_keys(&config.master_key, &config.master_key_previous)?;
     let secrets = keys::load_root(&pool, secrets).await?;
+    // A root rotated by another process reaches this one.
+    tokio::spawn(keys::follow_roots(pool.clone(), secrets.clone()));
 
     match config.runtime_mode {
         RuntimeMode::Api => {

@@ -155,8 +155,8 @@ async fn create(
     }
     let token = sqlx::query_as::<_, ScimToken>(sqlx::AssertSqlSafe(format!(
         r#"
-        INSERT INTO scim_tokens (id, tenant_id, description, created_by, expires_at)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO scim_tokens (id, tenant_id, description, created_by, expires_at, root_id)
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING {SCIM_TOKEN_COLUMNS}
         "#
     )))
@@ -165,6 +165,7 @@ async fn create(
     .bind(&description)
     .bind(&actor.id)
     .bind(Utc::now() + Duration::days(days))
+    .bind(state.secrets.root_id())
     .fetch_one(&mut *tx)
     .await?;
     insert_audit(
@@ -193,15 +194,21 @@ async fn with_token(state: &AppState, mut body: Value) -> Result<Value, ApiError
     else {
         return Ok(body);
     };
-    let live = sqlx::query_scalar::<_, bool>(
-        "SELECT revoked_at IS NULL AND expires_at > now() FROM scim_tokens WHERE id = $1",
+    let live = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT root_id FROM scim_tokens
+         WHERE id = $1 AND revoked_at IS NULL AND expires_at > now()",
     )
     .bind(id)
     .fetch_optional(&state.pool)
-    .await?
-    .unwrap_or(false);
-    if live {
-        body["token"] = Value::from(state.secrets.scim_token(id));
+    .await?;
+    // Under the root it was issued with, which may have rotated since.
+    let token = match live {
+        Some(Some(root_id)) => state.secrets.scim_token_under(&root_id, id),
+        Some(None) => Some(state.secrets.scim_token(id)),
+        None => None,
+    };
+    if let Some(token) = token {
+        body["token"] = Value::from(token);
     }
     Ok(body)
 }

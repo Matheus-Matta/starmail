@@ -1047,7 +1047,8 @@ paths:
             `{"keys": [{"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "kid", "x"}]}`;
             `kid` matches the export's `keyId`. The key is derived from the
             platform's derivation root, so rotating the master key does not
-            change it.
+            change it. After a root rotation every key that ever signed is
+            still listed, the current one first.
   /v1/platform/keys:
     get:
       summary: Master-key rotation progress (platform administrators)
@@ -1067,6 +1068,68 @@ paths:
                 properties:
                   data: { $ref: '#/components/schemas/KeyStatus' }
         '403': { description: Not a platform administrator }
+  /v1/platform/keys/root/rotate:
+    post:
+      summary: Rotate the derivation root (platform administrators)
+      description: >-
+        Makes a new random derivation root current and keeps the current one
+        as previous. Webhook secrets and SCIM tokens issued under the previous
+        root keep working until it is retired; new ones use the new root. Every
+        process loads the new root within 30 seconds. One rotation at a time.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: The new and previous root ids
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      currentRootId: { type: string }
+                      previousRootId: { type: string }
+        '403': { description: Not a platform administrator }
+        '409': { description: 'A rotation is in progress (`root_rotation_in_progress`): retire the previous root first' }
+  /v1/platform/keys/root/retire:
+    post:
+      summary: Retire the previous derivation root (platform administrators)
+      description: >-
+        Drops the previous root. Refused for two minutes after a rotation
+        (`root_rotation_settling`, with `details.retryAfterSeconds`) and while
+        webhook endpoints or live SCIM tokens still depend on it
+        (`root_has_dependents`, with `details.dependents`), unless `force` is
+        set: then those tokens stop working and those endpoints' deliveries
+        fail until their secret is rotated.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                force: { type: boolean, default: false }
+      responses:
+        '200':
+          description: The retired root and what still depended on it
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      currentRootId: { type: string }
+                      retiredRootId: { type: string }
+                      dependents: { $ref: '#/components/schemas/RootDependents' }
+        '403': { description: Not a platform administrator }
+        '409': { description: 'No rotation in progress (`no_previous_root`), still settling, or dependents remain' }
   /v1/tenants/{tenantId}/usage:
     get:
       description: Allocation is counted from control-plane records; used storage comes from periodic, content-free data-plane sampling.
@@ -1534,6 +1597,33 @@ components:
         legacy: { type: integer, description: Values sealed before key ids existed }
         unknown: { type: integer, description: Values under a key that is not configured }
         previousKeysRetirable: { type: boolean }
+        root:
+          type: object
+          description: The derivation roots, by public id
+          properties:
+            currentRootId: { type: string }
+            previousRootId: { type: [string, 'null'] }
+            rotatedAt: { type: [string, 'null'], format: date-time }
+            dependents:
+              oneOf:
+                - $ref: '#/components/schemas/RootDependents'
+                - type: 'null'
+            previousRootRetirable: { type: boolean }
+    RootDependents:
+      type: object
+      description: Webhook endpoints whose secret came from a root, and live SCIM tokens issued under it
+      properties:
+        webhookEndpoints: { type: integer }
+        scimTokens: { type: integer }
+        tenants:
+          type: array
+          description: Per tenant, the first 100 by id
+          items:
+            type: object
+            properties:
+              tenantId: { type: string, format: uuid }
+              webhookEndpoints: { type: integer }
+              scimTokens: { type: integer }
     Tenant:
       type: object
       required: [id, slug, displayName, status, plan, branding, version, createdAt, updatedAt]

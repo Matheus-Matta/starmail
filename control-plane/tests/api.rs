@@ -69,7 +69,7 @@ impl Harness {
             r#"TRUNCATE idempotency_keys, audit_events, role_bindings, cells, jobs,
                mailboxes, domains, tenant_secrets, tenant_quotas, usage_samples,
                webhook_deliveries, webhook_endpoints, scim_tokens, alerts, mail_migrations,
-               platform_secrets, legal_holds, backups, tenants
+               platform_secrets, audit_signing_keys, legal_holds, backups, tenants
                RESTART IDENTITY CASCADE"#,
         )
         .execute(&pool)
@@ -5894,6 +5894,405 @@ async fn mail_routes_and_dns_records() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
+async fn derivation_root_rotation_keeps_issued_secrets_until_retired() {
+    use starmail_control_plane::audit_export;
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let (receiver, base) = Receiver::start().await;
+    let worker = h.spawn_worker("root-worker");
+    let acme = h.create_tenant("tenant-root", "root").await;
+    h.wait_tenant(&acme, "active").await;
+    h.wait_idle(&acme).await;
+    keys::load_root(&h.pool, h.secrets.clone()).await.unwrap();
+    let r0 = h.secrets.root_id();
+
+    let (status, hook) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{acme}/webhooks"),
+            Some("root-hook-a"),
+            Some(
+                json!({"url": format!("{base}/hook"), "eventTypes": ["webhook.*", "scim_token.*"]}),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{hook}");
+    let secret_a = hook["secret"].as_str().unwrap().to_owned();
+    let hook_a = hook["data"]["id"].as_str().unwrap().to_owned();
+    let (status, scim) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{acme}/scim-tokens"),
+            Some("root-scim-1"),
+            Some(json!({"description": "IdP", "expiresInDays": 30})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{scim}");
+    let token_1 = scim["token"].as_str().unwrap().to_owned();
+    let token_1_id = scim["data"]["id"].as_str().unwrap().to_owned();
+    let (received, _) = receiver.wait_event("/hook", "scim_token.created").await;
+    assert!(verify_signature(&received, &secret_a));
+    let export_uri = format!("/v1/tenants/{acme}/audit-export");
+    let (status, _, export_r0) = h.call_raw(ADMIN, &export_uri).await;
+    assert_eq!(status, StatusCode::OK);
+    let scim_users = format!("/scim/v2/tenants/{acme}/Users");
+    let scim_ok = |token: String| {
+        let uri = scim_users.clone();
+        let app = h.app.clone();
+        async move {
+            let request = Request::builder()
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        }
+    };
+    assert_eq!(scim_ok(token_1.clone()).await, StatusCode::OK);
+
+    // Status, and who may rotate.
+    let (status, body) = h.admin("GET", "/v1/platform/keys", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["root"]["currentRootId"], r0.as_str());
+    assert!(body["data"]["root"]["previousRootId"].is_null());
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "POST",
+            "/v1/platform/keys/root/rotate",
+            Some("root-rotate-acme"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Rotate: a new root, the old one kept as previous.
+    let (status, rotated) = h
+        .admin(
+            "POST",
+            "/v1/platform/keys/root/rotate",
+            Some("root-rotate-1"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    let r1 = rotated["data"]["currentRootId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(r1, r0);
+    assert_eq!(rotated["data"]["previousRootId"], r0.as_str());
+    assert_eq!(h.secrets.root_id(), r1, "this process at once");
+    let (_, replay) = h
+        .admin(
+            "POST",
+            "/v1/platform/keys/root/rotate",
+            Some("root-rotate-1"),
+            None,
+        )
+        .await;
+    assert_eq!(replay, rotated, "idempotent");
+    let (status, body) = h
+        .admin(
+            "POST",
+            "/v1/platform/keys/root/rotate",
+            Some("root-rotate-2"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "root_rotation_in_progress");
+    // Another process picks the roots up.
+    let other = SecretBox::from_hex(MASTER_KEY).unwrap();
+    assert!(keys::refresh_roots(&h.pool, &other).await.unwrap());
+    assert_eq!(
+        (other.root_id(), other.previous_root_id()),
+        (r1.clone(), Some(r0.clone()))
+    );
+    assert!(!keys::refresh_roots(&h.pool, &other).await.unwrap());
+
+    // What was issued under the old root keeps working; new secrets differ.
+    assert_eq!(scim_ok(token_1.clone()).await, StatusCode::OK);
+    let (status, scim) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{acme}/scim-tokens"),
+            Some("root-scim-2"),
+            Some(json!({"description": "IdP 2", "expiresInDays": 30})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{scim}");
+    let token_2 = scim["token"].as_str().unwrap().to_owned();
+    assert_eq!(h.secrets.scim_token_id(&token_2).unwrap().1, r1);
+    assert_eq!(scim_ok(token_2.clone()).await, StatusCode::OK);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while receiver.events("/hook").len() < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "no second delivery");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let deliveries = receiver.events("/hook");
+    let (latest, _) = deliveries.last().unwrap();
+    assert!(
+        verify_signature(latest, &secret_a),
+        "endpoint A still signs with the old root"
+    );
+    let (_, idp) = h
+        .admin(
+            "GET",
+            &format!("/v1/tenants/{acme}/scim-tokens"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(idp["data"].as_array().unwrap().len(), 2);
+
+    // Audit exports: signed by the new root, the old export still verifies.
+    let (status, published) = h
+        .call(None, "GET", "/v1/audit-export/keys", None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let published: Vec<_> = published["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| audit_export::parse_public_key(key["x"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(published.len(), 2);
+    let (_, _, export_r1) = h.call_raw(ADMIN, &export_uri).await;
+    assert!(audit_export::verify(&export_r1, &published[0]).is_ok());
+    assert!(audit_export::verify(&export_r0, &published[0]).is_err());
+    assert!(audit_export::verify(&export_r0, &published[1]).is_ok());
+
+    // Retirement waits for every process, then for the dependents.
+    let retire = "/v1/platform/keys/root/retire";
+    let (status, body) = h
+        .admin("POST", retire, Some("root-retire-early"), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "root_rotation_settling");
+    let settle = || async {
+        sqlx::query(
+            "UPDATE platform_secrets SET created_at = now() - interval '1 hour'
+             WHERE purpose = 'derivation_root'",
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    };
+    settle().await;
+    // A deleted tenant's leftovers do not hold the root back.
+    let gone = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tenants (id, slug, display_name, plan, status)
+         VALUES ($1, 'root-gone', 'Gone', 'standard', 'deleted')",
+    )
+    .bind(gone)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO scim_tokens (id, tenant_id, description, created_by, expires_at, root_id)
+         VALUES ($1, $2, 'left over', 'test', now() + interval '1 day', $3)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(gone)
+    .bind(&r0)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (status, body) = h.admin("POST", retire, Some("root-retire-1"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "root_has_dependents");
+    let dependents = &body["error"]["details"]["dependents"];
+    assert_eq!(dependents["webhookEndpoints"], 1, "{body}");
+    assert_eq!(dependents["scimTokens"], 1);
+    assert_eq!(dependents["tenants"][0]["tenantId"], acme.as_str());
+    assert_eq!(dependents["tenants"].as_array().unwrap().len(), 1);
+    let (_, status_body) = h.admin("GET", "/v1/platform/keys", None, None).await;
+    assert_eq!(status_body["data"]["root"]["previousRootRetirable"], false);
+
+    // The tenant moves: a new webhook secret, the old token revoked.
+    let version = h
+        .version(&format!("/v1/tenants/{acme}/webhooks/{hook_a}"))
+        .await;
+    let (status, moved) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("/v1/tenants/{acme}/webhooks/{hook_a}/rotate-secret"),
+            Some("root-hook-rotate"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let secret_a2 = moved["secret"].as_str().unwrap().to_owned();
+    assert_ne!(secret_a2, secret_a);
+    let (received, _) = receiver.wait_event("/hook", "webhook.secret_rotated").await;
+    assert!(verify_signature(&received, &secret_a2));
+    let (status, _) = h
+        .call(
+            Some(ADMIN),
+            "DELETE",
+            &format!("/v1/tenants/{acme}/scim-tokens/{token_1_id}"),
+            Some("root-scim-revoke"),
+            Some(1),
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{status}");
+    let (_, status_body) = h.admin("GET", "/v1/platform/keys", None, None).await;
+    assert_eq!(
+        status_body["data"]["root"]["previousRootRetirable"], true,
+        "{status_body}"
+    );
+    let (status, retired) = h.admin("POST", retire, Some("root-retire-2"), None).await;
+    assert_eq!(status, StatusCode::OK, "{retired}");
+    assert_eq!(retired["data"]["retiredRootId"], r0.as_str());
+    assert!(h.secrets.previous_root_id().is_none());
+    assert_eq!(scim_ok(token_1.clone()).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(scim_ok(token_2.clone()).await, StatusCode::OK);
+    let (status, body) = h.admin("POST", retire, Some("root-retire-3"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "no_previous_root");
+
+    // A forced retirement ends what still depended on the root.
+    let (status, _) = h
+        .admin(
+            "POST",
+            "/v1/platform/keys/root/rotate",
+            Some("root-rotate-3"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    settle().await;
+    let (status, retired) = h
+        .admin(
+            "POST",
+            retire,
+            Some("root-retire-force"),
+            Some(json!({"force": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{retired}");
+    assert_eq!(retired["data"]["retiredRootId"], r1.as_str());
+    assert_eq!(retired["data"]["dependents"]["webhookEndpoints"], 1);
+    assert_eq!(retired["data"]["dependents"]["scimTokens"], 1);
+    assert_eq!(scim_ok(token_2.clone()).await, StatusCode::UNAUTHORIZED);
+    // Endpoint A's secret came from the retired root: deliveries fail with
+    // a reason until the tenant rotates it.
+    let (status, _) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{acme}/scim-tokens"),
+            Some("root-scim-3"),
+            Some(json!({"description": "IdP 3", "expiresInDays": 30})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let error: Option<String> = sqlx::query_scalar(
+            "SELECT last_error FROM webhook_deliveries
+             WHERE endpoint_id = $1::uuid AND last_error IS NOT NULL
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(&hook_a)
+        .fetch_optional(&h.pool)
+        .await
+        .unwrap()
+        .flatten();
+        if let Some(error) = error {
+            assert!(error.contains("retired"), "{error}");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no failed delivery");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let version = h
+        .version(&format!("/v1/tenants/{acme}/webhooks/{hook_a}"))
+        .await;
+    let (status, moved) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("/v1/tenants/{acme}/webhooks/{hook_a}/rotate-secret"),
+            Some("root-hook-rotate-2"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let secret_a3 = moved["secret"].as_str().unwrap().to_owned();
+    let before = receiver.events("/hook").len();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let fresh = loop {
+        let events = receiver.events("/hook");
+        if let Some(found) = events[before..]
+            .iter()
+            .find(|(_, body)| body["type"] == "webhook.secret_rotated")
+        {
+            break found.0.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no delivery after the rotation"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(verify_signature(&fresh, &secret_a3));
+
+    // Every key that ever signed is still published; the old exports verify.
+    let (_, published) = h
+        .call(None, "GET", "/v1/audit-export/keys", None, None, None)
+        .await;
+    let published: Vec<_> = published["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| audit_export::parse_public_key(key["x"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(published.len(), 3);
+    for export in [&export_r0, &export_r1] {
+        assert!(
+            published
+                .iter()
+                .any(|key| audit_export::verify(export, key).is_ok())
+        );
+    }
+    // Audited, without key material.
+    let actions: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT action, metadata FROM audit_events
+         WHERE action LIKE 'platform.root_%' ORDER BY created_at",
+    )
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    let names: Vec<&str> = actions.iter().map(|(action, _)| action.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "platform.root_rotated",
+            "platform.root_retired",
+            "platform.root_rotated",
+            "platform.root_retired"
+        ]
+    );
+    assert_eq!(actions[3].1["force"], true);
+    // The store holds the current root only, sealed.
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM platform_secrets")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+    worker.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn master_key_rotation_reseals_and_keeps_integrations() {
     const NEW_KEY: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f1";
     const STRANGER: &str = "77665544332211009988776655443322aabbccddeeff00112233445566778899";
@@ -6047,7 +6446,10 @@ async fn master_key_rotation_reseals_and_keeps_integrations() {
         b"queued-pw"
     );
     assert_eq!(new_only.webhook_secret(hook_id, 1), hook_secret);
-    assert_eq!(new_only.scim_token_id(&scim_token), Some(scim_id));
+    assert_eq!(
+        new_only.scim_token_id(&scim_token).map(|found| found.0),
+        Some(scim_id)
+    );
     assert_eq!(
         new_only.fingerprint("idempotency/mailbox-password", b"pw"),
         old.fingerprint("idempotency/mailbox-password", b"pw")
@@ -6639,6 +7041,8 @@ async fn every_operation_is_isolated_between_tenants() {
         ("GET", "/v1/login-discovery"),
         ("GET", "/v1/audit-export/keys"),
         ("GET", "/v1/platform/keys"),
+        ("POST", "/v1/platform/keys/root/rotate"),
+        ("POST", "/v1/platform/keys/root/retire"),
         ("GET", "/v1/jobs"),
         ("GET", "/v1/me"),
         ("GET", "/v1/audit-events"),
@@ -6662,6 +7066,8 @@ async fn every_operation_is_isolated_between_tenants() {
         ("POST", "/v1/alerts/alertmanager"),
         ("POST", "/v1/tenants"),
         ("GET", "/v1/platform/keys"),
+        ("POST", "/v1/platform/keys/root/rotate"),
+        ("POST", "/v1/platform/keys/root/retire"),
     ] {
         let (status, body) = probe(&h, ACME_ADMIN, method, uri, &spec::shape(uri)).await;
         probes += 1;

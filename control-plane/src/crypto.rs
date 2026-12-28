@@ -16,8 +16,17 @@
 //! credentials) come from a separate derivation root. The root is random
 //! key material kept sealed in the database, so rotating the master key
 //! re-seals it and leaves those secrets unchanged.
+//!
+//! The root rotates too (`crate::keys`): a new root becomes current and the
+//! previous one stays usable for what was issued under it (webhook secrets
+//! and SCIM tokens record the root they came from) until it is retired. The
+//! roots are shared by every clone of a [`SecretBox`] and replaced in place
+//! when another process rotates them.
 
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, RwLock},
+};
 
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
@@ -54,8 +63,10 @@ impl MasterKey {
     }
 }
 
-/// Keys derived from the derivation root.
+/// Keys derived from one derivation root.
 struct Derived {
+    /// Public fingerprint of the root.
+    id: String,
     mac_key: [u8; 32],
     signing_key: ed25519_dalek::SigningKey,
 }
@@ -63,12 +74,32 @@ struct Derived {
 impl Derived {
     fn from_root(root: &[u8; 32]) -> Self {
         Self {
+            id: root_id(root),
             mac_key: hmac(root, b"starmail/fingerprint/v1"),
             signing_key: ed25519_dalek::SigningKey::from_bytes(&hmac(
                 root,
                 b"starmail/audit-signing/v1",
             )),
         }
+    }
+}
+
+/// The public id of a derivation root: 16 hex characters.
+pub fn root_id(root: &[u8; 32]) -> String {
+    hex::encode(&hmac(root, b"starmail/root-id/v1")[..8])
+}
+
+/// The current derivation root and, during a root rotation, the previous one.
+struct Roots {
+    current: Derived,
+    previous: Option<Derived>,
+}
+
+impl Roots {
+    fn find(&self, id: &str) -> Option<&Derived> {
+        std::iter::once(&self.current)
+            .chain(self.previous.as_ref())
+            .find(|root| root.id == id)
     }
 }
 
@@ -88,7 +119,7 @@ pub enum SealedBy {
 pub struct SecretBox {
     current: Arc<MasterKey>,
     previous: Arc<Vec<MasterKey>>,
-    derived: Arc<Derived>,
+    roots: Arc<RwLock<Arc<Roots>>>,
 }
 
 impl fmt::Debug for SecretBox {
@@ -116,19 +147,48 @@ impl SecretBox {
             }
             retired.push(key);
         }
-        let derived = Derived::from_root(&current.material);
+        let roots = Roots {
+            current: Derived::from_root(&current.material),
+            previous: None,
+        };
         Ok(Self {
             current: Arc::new(current),
             previous: Arc::new(retired),
-            derived: Arc::new(derived),
+            roots: Arc::new(RwLock::new(Arc::new(roots))),
         })
     }
 
-    /// Uses `root` for every derived secret.
+    /// Uses `root` for every derived secret, in a box of its own.
     #[must_use]
     pub fn with_root(mut self, root: &[u8; 32]) -> Self {
-        self.derived = Arc::new(Derived::from_root(root));
+        self.roots = Arc::new(RwLock::new(Arc::new(Roots {
+            current: Derived::from_root(root),
+            previous: None,
+        })));
         self
+    }
+
+    /// Replaces the roots of this box and of every clone of it.
+    pub fn set_roots(&self, current: &[u8; 32], previous: Option<&[u8; 32]>) {
+        let roots = Arc::new(Roots {
+            current: Derived::from_root(current),
+            previous: previous.map(Derived::from_root),
+        });
+        *self.roots.write().expect("derivation roots lock") = roots;
+    }
+
+    fn roots(&self) -> Arc<Roots> {
+        self.roots.read().expect("derivation roots lock").clone()
+    }
+
+    /// The id of the current derivation root.
+    pub fn root_id(&self) -> String {
+        self.roots().current.id.clone()
+    }
+
+    /// The id of the previous root, while a root rotation is in progress.
+    pub fn previous_root_id(&self) -> Option<String> {
+        self.roots().previous.as_ref().map(|root| root.id.clone())
     }
 
     /// The root a deployment starts with when none is stored yet: the key
@@ -248,12 +308,16 @@ impl SecretBox {
     /// Keyed, non-reversible fingerprint for values that must be compared but
     /// never stored, such as passwords inside idempotency request hashes.
     pub fn fingerprint(&self, domain: &str, value: &[u8]) -> String {
-        let mut input = Vec::with_capacity(domain.len() + 1 + value.len());
-        input.extend_from_slice(domain.as_bytes());
-        input.push(0);
-        input.extend_from_slice(value);
-        hex::encode(hmac(&self.derived.mac_key, &input))
+        fingerprint(&self.roots().current, domain, value)
     }
+}
+
+fn fingerprint(root: &Derived, domain: &str, value: &[u8]) -> String {
+    let mut input = Vec::with_capacity(domain.len() + 1 + value.len());
+    input.extend_from_slice(domain.as_bytes());
+    input.push(0);
+    input.extend_from_slice(value);
+    hex::encode(hmac(&root.mac_key, &input))
 }
 
 impl SecretBox {
@@ -261,51 +325,112 @@ impl SecretBox {
     /// the same endpoint and generation always give the same secret, and
     /// rotation moves to the next generation.
     pub fn webhook_secret(&self, endpoint_id: Uuid, generation: i32) -> String {
-        let mut input = Vec::with_capacity(20);
-        input.extend_from_slice(endpoint_id.as_bytes());
-        input.extend_from_slice(&generation.to_be_bytes());
-        format!(
-            "whsec_{}",
-            self.fingerprint("starmail/webhook-secret/v1", &input)
-        )
+        webhook_secret(&self.roots().current, endpoint_id, generation)
+    }
+
+    /// The webhook secret under the root with id `root_id`, if that root is
+    /// still current or previous.
+    pub fn webhook_secret_under(
+        &self,
+        root_id: &str,
+        endpoint_id: Uuid,
+        generation: i32,
+    ) -> Option<String> {
+        let roots = self.roots();
+        roots
+            .find(root_id)
+            .map(|root| webhook_secret(root, endpoint_id, generation))
     }
 
     /// A tenant SCIM bearer token, derived from the token id and never
     /// stored: `scim_<id>_<mac>`. Revoking or expiring the token's row is
     /// what ends it.
     pub fn scim_token(&self, token_id: Uuid) -> String {
-        format!(
-            "scim_{}_{}",
-            token_id.simple(),
-            self.fingerprint("starmail/scim-token/v1", token_id.as_bytes())
-        )
+        scim_token(&self.roots().current, token_id)
     }
 
-    /// The id of a SCIM token this key issued, compared in constant time.
-    pub fn scim_token_id(&self, token: &str) -> Option<Uuid> {
+    /// The SCIM token under the root with id `root_id`, if that root is
+    /// still current or previous.
+    pub fn scim_token_under(&self, root_id: &str, token_id: Uuid) -> Option<String> {
+        let roots = self.roots();
+        roots.find(root_id).map(|root| scim_token(root, token_id))
+    }
+
+    /// The id of a SCIM token issued under the current or the previous root,
+    /// and that root's id, compared in constant time.
+    pub fn scim_token_id(&self, token: &str) -> Option<(Uuid, String)> {
         use subtle::ConstantTimeEq;
         let (id, _) = token.strip_prefix("scim_")?.split_once('_')?;
         if id.len() != 32 {
             return None;
         }
         let id = Uuid::try_parse(id).ok()?;
-        let expected = self.scim_token(id);
-        bool::from(expected.as_bytes().ct_eq(token.as_bytes())).then_some(id)
+        let roots = self.roots();
+        let mut found = None;
+        // Both roots are tried, so timing does not tell which one matched.
+        for root in std::iter::once(&roots.current).chain(roots.previous.as_ref()) {
+            let expected = scim_token(root, id);
+            if bool::from(expected.as_bytes().ct_eq(token.as_bytes())) {
+                found = Some((id, root.id.clone()));
+            }
+        }
+        found
     }
 
     /// The Basic credential a tenant cell serves its Prometheus metrics to:
     /// derived, never stored. The username carries a fingerprint of the
     /// password, so the cell's configuration shows when it is outdated.
     pub fn cell_metrics_credential(&self, tenant_id: Uuid) -> (String, String) {
-        let password = self.fingerprint("starmail/cell-metrics/v1", tenant_id.as_bytes());
-        let tag = self.fingerprint("starmail/cell-metrics-user/v1", password.as_bytes());
-        (format!("starmail-metrics-{}", &tag[..12]), password)
+        cell_metrics_credential(&self.roots().current, tenant_id)
     }
 
-    /// Ed25519 key that signs audit exports, derived from the master key.
-    pub fn audit_signing_key(&self) -> &ed25519_dalek::SigningKey {
-        &self.derived.signing_key
+    /// The credential under the previous root, which cells keep until the
+    /// worker reconfigures them, while a root rotation is in progress.
+    pub fn previous_cell_metrics_credential(&self, tenant_id: Uuid) -> Option<(String, String)> {
+        let roots = self.roots();
+        roots
+            .previous
+            .as_ref()
+            .map(|root| cell_metrics_credential(root, tenant_id))
     }
+
+    /// Ed25519 key that signs audit exports, derived from the current root.
+    pub fn audit_signing_key(&self) -> ed25519_dalek::SigningKey {
+        self.roots().current.signing_key.clone()
+    }
+
+    /// The verifying keys of the current and previous roots.
+    pub fn audit_verifying_keys(&self) -> Vec<ed25519_dalek::VerifyingKey> {
+        let roots = self.roots();
+        std::iter::once(&roots.current)
+            .chain(roots.previous.as_ref())
+            .map(|root| root.signing_key.verifying_key())
+            .collect()
+    }
+}
+
+fn webhook_secret(root: &Derived, endpoint_id: Uuid, generation: i32) -> String {
+    let mut input = Vec::with_capacity(20);
+    input.extend_from_slice(endpoint_id.as_bytes());
+    input.extend_from_slice(&generation.to_be_bytes());
+    format!(
+        "whsec_{}",
+        fingerprint(root, "starmail/webhook-secret/v1", &input)
+    )
+}
+
+fn scim_token(root: &Derived, token_id: Uuid) -> String {
+    format!(
+        "scim_{}_{}",
+        token_id.simple(),
+        fingerprint(root, "starmail/scim-token/v1", token_id.as_bytes())
+    )
+}
+
+fn cell_metrics_credential(root: &Derived, tenant_id: Uuid) -> (String, String) {
+    let password = fingerprint(root, "starmail/cell-metrics/v1", tenant_id.as_bytes());
+    let tag = fingerprint(root, "starmail/cell-metrics-user/v1", password.as_bytes());
+    (format!("starmail-metrics-{}", &tag[..12]), password)
 }
 
 /// HMAC-SHA-256 of `message` under `key`, hex encoded.
@@ -459,7 +584,10 @@ mod tests {
         let token = secret_box.scim_token(id);
         assert!(token.starts_with(&format!("scim_{}_", id.simple())));
         assert_eq!(token.len(), 5 + 32 + 1 + 64);
-        assert_eq!(secret_box.scim_token_id(&token), Some(id));
+        assert_eq!(
+            secret_box.scim_token_id(&token),
+            Some((id, secret_box.root_id()))
+        );
         assert_eq!(other.scim_token_id(&token), None, "another master key");
         let mut tampered = token.clone();
         tampered.pop();
@@ -596,7 +724,9 @@ mod tests {
             old.webhook_secret(endpoint, 3)
         );
         assert_eq!(
-            rotated.scim_token_id(&old.scim_token(token_id)),
+            rotated
+                .scim_token_id(&old.scim_token(token_id))
+                .map(|found| found.0),
             Some(token_id)
         );
         assert_eq!(rotated.fingerprint("pw", b"x"), old.fingerprint("pw", b"x"));
@@ -615,6 +745,78 @@ mod tests {
             old.webhook_secret(endpoint, 3)
         );
         assert_eq!(other.key_id(), rotated.key_id());
+    }
+
+    #[test]
+    fn root_rotation_keeps_the_previous_root_until_retired() {
+        let secret_box = SecretBox::from_hex(KEY).unwrap();
+        let clone = secret_box.clone();
+        let endpoint = Uuid::now_v7();
+        let token_id = Uuid::now_v7();
+        let old_root = secret_box.initial_root();
+        let old_id = secret_box.root_id();
+        assert_eq!(old_id, root_id(&old_root));
+        let old_secret = secret_box.webhook_secret(endpoint, 1);
+        let old_token = secret_box.scim_token(token_id);
+        let old_metrics = secret_box.cell_metrics_credential(endpoint);
+        let old_signing = secret_box.audit_signing_key().verifying_key();
+        let old_fingerprint = secret_box.fingerprint("pw", b"x");
+
+        // Rotating replaces the roots of every clone.
+        let new_root = [9_u8; 32];
+        secret_box.set_roots(&new_root, Some(&old_root));
+        let new_id = clone.root_id();
+        assert_ne!(new_id, old_id);
+        assert_eq!(clone.previous_root_id(), Some(old_id.clone()));
+        assert_ne!(clone.webhook_secret(endpoint, 1), old_secret);
+        assert_eq!(
+            clone.webhook_secret_under(&old_id, endpoint, 1),
+            Some(old_secret.clone())
+        );
+        assert_eq!(
+            clone.webhook_secret_under(&new_id, endpoint, 1),
+            Some(clone.webhook_secret(endpoint, 1))
+        );
+        assert_eq!(
+            clone.scim_token_id(&old_token),
+            Some((token_id, old_id.clone()))
+        );
+        let new_token = clone.scim_token(token_id);
+        assert_ne!(new_token, old_token);
+        assert_eq!(
+            clone.scim_token_id(&new_token),
+            Some((token_id, new_id.clone()))
+        );
+        assert_eq!(
+            clone.scim_token_under(&old_id, token_id),
+            Some(old_token.clone())
+        );
+        assert_eq!(
+            clone.previous_cell_metrics_credential(endpoint),
+            Some(old_metrics.clone())
+        );
+        assert_ne!(clone.cell_metrics_credential(endpoint), old_metrics);
+        assert_ne!(clone.audit_signing_key().verifying_key(), old_signing);
+        assert_eq!(clone.audit_verifying_keys()[1], old_signing);
+        assert_ne!(clone.fingerprint("pw", b"x"), old_fingerprint);
+        // Sealing does not depend on the root.
+        let tenant = Uuid::now_v7();
+        let sealed = SecretBox::from_hex(KEY)
+            .unwrap()
+            .seal(tenant, "p", b"v")
+            .unwrap();
+        assert_eq!(clone.open(tenant, "p", &sealed).unwrap(), b"v");
+
+        // Retiring the previous root ends what was issued under it.
+        clone.set_roots(&new_root, None);
+        assert_eq!(secret_box.previous_root_id(), None);
+        assert_eq!(secret_box.scim_token_id(&old_token), None);
+        assert_eq!(secret_box.webhook_secret_under(&old_id, endpoint, 1), None);
+        assert_eq!(
+            secret_box.scim_token_id(&new_token),
+            Some((token_id, new_id))
+        );
+        assert_eq!(secret_box.previous_cell_metrics_credential(endpoint), None);
     }
 
     #[test]

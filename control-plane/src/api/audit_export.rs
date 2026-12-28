@@ -31,11 +31,28 @@ pub fn routes() -> Router<AppState> {
         .route("/audit-export/keys", get(keys))
 }
 
-/// The verifying key, public by design so anyone holding an export can
-/// check it.
-async fn keys(State(state): State<AppState>) -> Json<Value> {
-    let key = state.secrets.audit_signing_key().verifying_key();
-    Json(json!({"keys": [audit_export::jwk(&key)]}))
+/// The verifying keys, public by design so anyone holding an export can
+/// check it: the current one first, then the previous root's, then every
+/// key that signed before a root rotation.
+async fn keys(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let mut keys = state.secrets.audit_verifying_keys();
+    let stored = sqlx::query_scalar::<_, Vec<u8>>(
+        "SELECT public_key FROM audit_signing_keys ORDER BY created_at DESC, kid",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    for bytes in stored {
+        let Ok(bytes) = <[u8; 32]>::try_from(bytes.as_slice()) else {
+            continue;
+        };
+        if let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+            && !keys.contains(&key)
+        {
+            keys.push(key);
+        }
+    }
+    let keys: Vec<Value> = keys.iter().map(audit_export::jwk).collect();
+    Ok(Json(json!({ "keys": keys })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,7 +162,7 @@ async fn export(
         }),
         &rows,
         json!({"eventCount": rows.len(), "complete": complete, "next": next}),
-        state.secrets.audit_signing_key(),
+        &state.secrets.audit_signing_key(),
     );
 
     let mut headers = HeaderMap::new();

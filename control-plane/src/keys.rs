@@ -14,7 +14,23 @@
 //! Derived secrets come from the derivation root, not the master key
 //! (see [`crate::crypto`]), so webhook secrets, SCIM tokens, the audit
 //! signing key and cell metrics credentials survive the rotation.
+//!
+//! Rotating the derivation root (`POST /v1/platform/keys/root/rotate`):
+//!
+//! 1. A new random root becomes current; the old one is kept as previous.
+//!    Every process picks the change up within [`ROOT_REFRESH`].
+//! 2. New webhook secrets, SCIM tokens, cell metrics credentials and audit
+//!    signatures use the new root. Webhook endpoints keep signing with the
+//!    root their secret came from, and SCIM tokens issued under the old
+//!    root keep working, until the tenant rotates or replaces them. The
+//!    worker moves cells to new metrics credentials.
+//! 3. `POST /v1/platform/keys/root/retire` drops the previous root once
+//!    nothing depends on it (or with `force`). Audit exports it signed stay
+//!    verifiable: every verifying key is kept in `audit_signing_keys`.
 
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 use tracing::{error, info};
@@ -23,6 +39,7 @@ use uuid::Uuid;
 use crate::crypto::{CryptoError, SealedBy, SecretBox};
 
 const ROOT_PURPOSE: &str = "derivation_root";
+const PREVIOUS_ROOT_PURPOSE: &str = "derivation_root_previous";
 
 /// A place sealed values are stored. Every query yields text columns
 /// `key` (a unique, ordered row key), `tenant_id`, `purpose` and `sealed`.
@@ -123,38 +140,333 @@ pub enum KeyError {
     Crypto(#[from] CryptoError),
 }
 
-/// Loads the derivation root (creating it on first start) and returns the
-/// box that derives secrets from it. Refuses to start with a master key
-/// that cannot open the root, instead of running with the wrong secrets.
+/// Loads the derivation roots (creating the first on first start) into the
+/// box that derives secrets from them. Refuses to start with a master key
+/// that cannot open a root, instead of running with the wrong secrets.
 pub async fn load_root(pool: &PgPool, secrets: SecretBox) -> Result<SecretBox, KeyError> {
-    let stored =
-        sqlx::query_scalar::<_, String>("SELECT sealed FROM platform_secrets WHERE purpose = $1")
-            .bind(ROOT_PURPOSE)
-            .fetch_optional(pool)
+    let exists = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM platform_secrets WHERE purpose = $1)",
+    )
+    .bind(ROOT_PURPOSE)
+    .fetch_one(pool)
+    .await?;
+    if !exists {
+        // The first start keeps today's derived secrets: the root is the
+        // key they were derived from.
+        let sealed = secrets.seal(Uuid::nil(), ROOT_PURPOSE, &secrets.initial_root())?;
+        sqlx::query(
+            "INSERT INTO platform_secrets (purpose, sealed) VALUES ($1, $2)
+             ON CONFLICT (purpose) DO NOTHING",
+        )
+        .bind(ROOT_PURPOSE)
+        .bind(&sealed)
+        .execute(pool)
+        .await?;
+    }
+    let stored = read_roots(pool, &secrets).await?;
+    // In place: every clone of the box follows.
+    secrets.set_roots(&stored.current, stored.previous.as_ref());
+    // Rows from before root rotation existed were derived from the only
+    // root there was. With a rotation in progress the owner is unknown, so
+    // they are left for the next start.
+    if stored.previous.is_none() {
+        let root_id = secrets.root_id();
+        sqlx::query("UPDATE webhook_endpoints SET secret_root = $1 WHERE secret_root IS NULL")
+            .bind(&root_id)
+            .execute(pool)
             .await?;
-    let sealed = match stored {
-        Some(sealed) => sealed,
-        None => {
-            // The first start keeps today's derived secrets: the root is the
-            // key they were derived from.
-            let sealed = secrets.seal(Uuid::nil(), ROOT_PURPOSE, &secrets.initial_root())?;
-            sqlx::query_scalar::<_, String>(
-                "INSERT INTO platform_secrets (purpose, sealed) VALUES ($1, $2)
-                 ON CONFLICT (purpose) DO UPDATE SET purpose = EXCLUDED.purpose
-                 RETURNING sealed",
-            )
-            .bind(ROOT_PURPOSE)
-            .bind(&sealed)
-            .fetch_one(pool)
-            .await?
-        }
+        sqlx::query("UPDATE scim_tokens SET root_id = $1 WHERE root_id IS NULL")
+            .bind(&root_id)
+            .execute(pool)
+            .await?;
+    }
+    register_signing_keys(pool, &secrets).await?;
+    Ok(secrets)
+}
+
+struct StoredRoots {
+    current: [u8; 32],
+    previous: Option<[u8; 32]>,
+    rotated_at: Option<DateTime<Utc>>,
+}
+
+/// Opens the stored roots.
+async fn read_roots<'e, E>(executor: E, secrets: &SecretBox) -> Result<StoredRoots, KeyError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let rows = sqlx::query_as::<_, (String, String, DateTime<Utc>)>(
+        "SELECT purpose, sealed, created_at FROM platform_secrets
+         WHERE purpose IN ('derivation_root', 'derivation_root_previous')",
+    )
+    .fetch_all(executor)
+    .await?;
+    let open = |purpose: &str, sealed: &str| -> Result<[u8; 32], KeyError> {
+        secrets
+            .open(Uuid::nil(), purpose, sealed)
+            .map_err(KeyError::RootUnreadable)?
+            .try_into()
+            .map_err(|_| KeyError::RootUnreadable(CryptoError::Open))
     };
-    let root: [u8; 32] = secrets
-        .open(Uuid::nil(), ROOT_PURPOSE, &sealed)
-        .map_err(KeyError::RootUnreadable)?
-        .try_into()
-        .map_err(|_| KeyError::RootUnreadable(CryptoError::Open))?;
-    Ok(secrets.with_root(&root))
+    let mut current = None;
+    let mut previous = None;
+    let mut rotated_at = None;
+    for (purpose, sealed, created_at) in rows {
+        if purpose == ROOT_PURPOSE {
+            current = Some(open(&purpose, &sealed)?);
+            rotated_at = Some(created_at);
+        } else {
+            previous = Some(open(&purpose, &sealed)?);
+        }
+    }
+    let current = current.ok_or(KeyError::RootUnreadable(CryptoError::Open))?;
+    Ok(StoredRoots {
+        current,
+        previous,
+        // Without a previous root, the current one's age says nothing.
+        rotated_at: rotated_at.filter(|_| previous.is_some()),
+    })
+}
+
+/// Records the audit-export verifying keys of the loaded roots, so exports
+/// they signed stay verifiable after the roots are gone.
+async fn register_signing_keys(pool: &PgPool, secrets: &SecretBox) -> Result<(), sqlx::Error> {
+    for key in secrets.audit_verifying_keys() {
+        sqlx::query(
+            "INSERT INTO audit_signing_keys (kid, public_key) VALUES ($1, $2)
+             ON CONFLICT (kid) DO NOTHING",
+        )
+        .bind(crate::audit_export::key_id(&key))
+        .bind(key.as_bytes().as_slice())
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// How often running processes look for a root rotated by another one.
+pub const ROOT_REFRESH: Duration = Duration::from_secs(30);
+/// How long after a rotation the previous root may be retired: every
+/// process has picked up the new root by then, so nothing is still being
+/// issued under the old one.
+pub const ROOT_SETTLE: Duration = Duration::from_secs(120);
+
+/// Loads the stored roots into `secrets` when another process changed them.
+pub async fn refresh_roots(pool: &PgPool, secrets: &SecretBox) -> Result<bool, KeyError> {
+    let stored = read_roots(pool, secrets).await?;
+    let current = crate::crypto::root_id(&stored.current);
+    let previous = stored.previous.as_ref().map(crate::crypto::root_id);
+    if current == secrets.root_id() && previous == secrets.previous_root_id() {
+        return Ok(false);
+    }
+    secrets.set_roots(&stored.current, stored.previous.as_ref());
+    register_signing_keys(pool, secrets).await?;
+    info!(root_id = %current, previous_root_id = ?previous, "derivation roots reloaded");
+    Ok(true)
+}
+
+/// Keeps `secrets` in step with the stored roots, forever.
+pub async fn follow_roots(pool: PgPool, secrets: SecretBox) {
+    let mut interval = tokio::time::interval(ROOT_REFRESH);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        if let Err(error) = refresh_roots(&pool, &secrets).await {
+            error!(%error, "reloading the derivation roots failed");
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RootRotationError {
+    #[error("a root rotation is already in progress: retire the previous root first")]
+    InProgress,
+    #[error("no root rotation is in progress")]
+    NotRotating,
+    #[error("the root was rotated {elapsed} s ago; retire it after {settle} s")]
+    Settling { elapsed: u64, settle: u64 },
+    #[error("secrets issued under the previous root are still in use")]
+    HasDependents(RootDependents),
+    #[error(transparent)]
+    Key(#[from] KeyError),
+}
+
+impl From<sqlx::Error> for RootRotationError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Key(KeyError::Database(error))
+    }
+}
+
+impl From<CryptoError> for RootRotationError {
+    fn from(error: CryptoError) -> Self {
+        Self::Key(KeyError::Crypto(error))
+    }
+}
+
+/// Makes a new random root current and keeps the current one as previous,
+/// in `tx`. Call [`SecretBox::set_roots`] after the commit (or wait for
+/// [`follow_roots`]). Returns the new root's id and the previous one's.
+pub async fn rotate_root(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    secrets: &SecretBox,
+) -> Result<([u8; 32], [u8; 32]), RootRotationError> {
+    lock_roots(tx).await?;
+    let stored = read_roots(&mut **tx, secrets).await?;
+    if stored.previous.is_some() {
+        return Err(RootRotationError::InProgress);
+    }
+    let mut root = [0_u8; 32];
+    getrandom::fill(&mut root).map_err(|_| CryptoError::Random)?;
+    sqlx::query("INSERT INTO platform_secrets (purpose, sealed) VALUES ($1, $2)")
+        .bind(PREVIOUS_ROOT_PURPOSE)
+        .bind(secrets.seal(Uuid::nil(), PREVIOUS_ROOT_PURPOSE, &stored.current)?)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "UPDATE platform_secrets SET sealed = $2, created_at = now(), resealed_at = NULL
+         WHERE purpose = $1",
+    )
+    .bind(ROOT_PURPOSE)
+    .bind(secrets.seal(Uuid::nil(), ROOT_PURPOSE, &root)?)
+    .execute(&mut **tx)
+    .await?;
+    Ok((root, stored.current))
+}
+
+/// Drops the previous root, in `tx`: refused while it is settling, and
+/// while secrets issued under it are in use unless `force`. Returns the
+/// current root, the retired root's id and its dependents at retirement.
+pub async fn retire_root(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    secrets: &SecretBox,
+    force: bool,
+) -> Result<([u8; 32], String, RootDependents), RootRotationError> {
+    lock_roots(tx).await?;
+    let stored = read_roots(&mut **tx, secrets).await?;
+    let Some(previous) = stored.previous else {
+        return Err(RootRotationError::NotRotating);
+    };
+    let elapsed = stored
+        .rotated_at
+        .map_or(0, |at| (Utc::now() - at).num_seconds().max(0) as u64);
+    if elapsed < ROOT_SETTLE.as_secs() {
+        return Err(RootRotationError::Settling {
+            elapsed,
+            settle: ROOT_SETTLE.as_secs(),
+        });
+    }
+    let previous_id = crate::crypto::root_id(&previous);
+    let dependents = dependents(&mut **tx, &previous_id).await?;
+    if !force && (dependents.webhook_endpoints > 0 || dependents.scim_tokens > 0) {
+        return Err(RootRotationError::HasDependents(dependents));
+    }
+    sqlx::query("DELETE FROM platform_secrets WHERE purpose = $1")
+        .bind(PREVIOUS_ROOT_PURPOSE)
+        .execute(&mut **tx)
+        .await?;
+    Ok((stored.current, previous_id, dependents))
+}
+
+/// Serializes rotations and retirements across processes.
+async fn lock_roots(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT purpose FROM platform_secrets WHERE purpose = $1 FOR UPDATE")
+        .bind(ROOT_PURPOSE)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TenantDependents {
+    pub tenant_id: Uuid,
+    pub webhook_endpoints: i64,
+    pub scim_tokens: i64,
+}
+
+/// What still uses a root: webhook endpoints whose secret came from it and
+/// live SCIM tokens issued under it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RootDependents {
+    pub webhook_endpoints: i64,
+    pub scim_tokens: i64,
+    /// Per tenant, the first 100 by id.
+    pub tenants: Vec<TenantDependents>,
+}
+
+async fn dependents<'e, E>(executor: E, root_id: &str) -> Result<RootDependents, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let rows = sqlx::query_as::<_, (Uuid, i64, i64)>(
+        r#"
+        SELECT uses.tenant_id, sum(webhooks)::bigint, sum(tokens)::bigint FROM (
+            SELECT tenant_id, 1 AS webhooks, 0 AS tokens
+            FROM webhook_endpoints WHERE secret_root = $1
+            UNION ALL
+            SELECT tenant_id, 0, 1 FROM scim_tokens
+            WHERE root_id = $1 AND revoked_at IS NULL AND expires_at > now()
+        ) AS uses
+        JOIN tenants ON tenants.id = uses.tenant_id
+        -- A deleted tenant's endpoints and tokens can no longer be used.
+        WHERE tenants.status <> 'deleted'
+        GROUP BY uses.tenant_id ORDER BY uses.tenant_id
+        "#,
+    )
+    .bind(root_id)
+    .fetch_all(executor)
+    .await?;
+    let mut dependents = RootDependents::default();
+    for (index, (tenant_id, webhook_endpoints, scim_tokens)) in rows.into_iter().enumerate() {
+        dependents.webhook_endpoints += webhook_endpoints;
+        dependents.scim_tokens += scim_tokens;
+        if index < 100 {
+            dependents.tenants.push(TenantDependents {
+                tenant_id,
+                webhook_endpoints,
+                scim_tokens,
+            });
+        }
+    }
+    Ok(dependents)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RootStatus {
+    pub current_root_id: String,
+    pub previous_root_id: Option<String>,
+    /// When the current root became current, during a rotation.
+    pub rotated_at: Option<DateTime<Utc>>,
+    /// What still uses the previous root.
+    pub dependents: Option<RootDependents>,
+    /// The previous root can be retired without `force`.
+    pub previous_root_retirable: bool,
+}
+
+/// The stored roots and what depends on the previous one.
+pub async fn root_status(pool: &PgPool, secrets: &SecretBox) -> Result<RootStatus, KeyError> {
+    let stored = read_roots(pool, secrets).await?;
+    let previous_root_id = stored.previous.as_ref().map(crate::crypto::root_id);
+    let dependents = match &previous_root_id {
+        Some(id) => Some(dependents(pool, id).await?),
+        None => None,
+    };
+    let settled = stored
+        .rotated_at
+        .is_some_and(|at| (Utc::now() - at).num_seconds() >= ROOT_SETTLE.as_secs() as i64);
+    Ok(RootStatus {
+        current_root_id: crate::crypto::root_id(&stored.current),
+        previous_root_retirable: settled
+            && dependents
+                .as_ref()
+                .is_some_and(|d| d.webhook_endpoints == 0 && d.scim_tokens == 0),
+        previous_root_id,
+        rotated_at: stored.rotated_at,
+        dependents,
+    })
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]

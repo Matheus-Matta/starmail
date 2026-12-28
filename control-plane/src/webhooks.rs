@@ -239,6 +239,7 @@ struct DueDelivery {
     attempts: i32,
     url: String,
     secret_generation: i32,
+    secret_root: Option<String>,
 }
 
 /// Outcome of one delivery attempt, without any of the response body.
@@ -336,7 +337,7 @@ impl Dispatcher {
             WHERE delivery.id = due.id AND endpoint.id = delivery.endpoint_id
             RETURNING delivery.id, delivery.endpoint_id, delivery.event_id,
                       delivery.event_type, delivery.payload, delivery.attempts,
-                      endpoint.url, endpoint.secret_generation
+                      endpoint.url, endpoint.secret_generation, endpoint.secret_root
             "#,
         )
         .bind(BATCH)
@@ -361,9 +362,23 @@ impl Dispatcher {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
-        let secret = self
-            .secrets
-            .webhook_secret(delivery.endpoint_id, delivery.secret_generation);
+        // Signed with the root the endpoint's secret came from.
+        let secret = match &delivery.secret_root {
+            Some(root) => self.secrets.webhook_secret_under(
+                root,
+                delivery.endpoint_id,
+                delivery.secret_generation,
+            ),
+            None => Some(
+                self.secrets
+                    .webhook_secret(delivery.endpoint_id, delivery.secret_generation),
+            ),
+        };
+        let Some(secret) = secret else {
+            return failed(
+                "the endpoint's signing secret was retired with its derivation root; rotate the secret",
+            );
+        };
         let request = self
             .client
             .post(url)
