@@ -16,6 +16,7 @@ mod mailboxes;
 mod me;
 mod metrics;
 mod migrations;
+mod platform_keys;
 mod scim;
 mod scim_tokens;
 mod sso;
@@ -211,6 +212,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/v1", backups::routes())
         .nest("/v1", legal_holds::routes())
         .nest("/v1", alerts::routes())
+        .nest("/v1", platform_keys::routes())
         .nest("/scim/v2/tenants/{tenant_id}", scim::routes())
         .nest("/v1/audit-events", audit::routes())
         .nest("/v1/role-bindings", access::routes())

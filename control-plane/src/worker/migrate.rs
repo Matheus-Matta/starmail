@@ -258,6 +258,10 @@ impl Worker {
         match (cell.0.as_str(), &self.provisioner) {
             ("mock", Provisioner::Mock) => Ok(Destination::Mock),
             ("docker", Provisioner::Docker(docker)) => {
+                docker
+                    .reach_cell(tenant_id)
+                    .await
+                    .map_err(|error| SliceError::Worker(error.into()))?;
                 let endpoint = docker
                     .admin_endpoint(&cell.2)
                     .ok_or(SliceError::Worker(WorkerError::DependencyNotReady))?;

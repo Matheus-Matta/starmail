@@ -12,6 +12,7 @@ pub mod edge;
 mod error;
 mod idempotency;
 pub mod imap;
+pub mod keys;
 pub mod mail_dns;
 pub mod metrics;
 pub mod migration;

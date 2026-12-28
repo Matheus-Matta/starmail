@@ -422,6 +422,23 @@ impl DockerProvisioner {
         }
     }
 
+    /// Joins this worker to the tenant's network when it reaches cells
+    /// there. Cells keep running when the worker container is recreated,
+    /// and the new container starts on none of their networks; without this
+    /// every cell-admin job would fail until the cell is started again.
+    pub async fn reach_cell(&self, tenant_id: Uuid) -> Result<(), ProvisionerError> {
+        if self.config.cell_access != CellAccess::Network {
+            return Ok(());
+        }
+        let names = self.names(tenant_id);
+        let network = self
+            .docker
+            .inspect_network(&names.network, None::<InspectNetworkOptions>)
+            .await?;
+        verify_owned(&names.network, network.labels.as_ref(), tenant_id)?;
+        self.attach_self(&names.network).await
+    }
+
     /// Attach the mail edge to the tenant's network (it is detached when
     /// the edge container is recreated) and return the network's subnets,
     /// the addresses the cell trusts PROXY protocol headers from on its

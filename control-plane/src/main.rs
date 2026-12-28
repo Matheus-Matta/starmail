@@ -13,12 +13,28 @@ use starmail_control_plane::{
     config::{Config, DomainVerificationMode, RuntimeMode},
     crypto::SecretBox,
     dns::DomainVerifier,
+    keys,
     provisioner::Provisioner,
     worker::Worker,
 };
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() {
+    // Startup errors are for operators: print the message and its causes,
+    // not the Debug form.
+    if let Err(error) = run().await {
+        let mut message = format!("Error: {error}");
+        let mut source = error.source();
+        while let Some(cause) = source {
+            message.push_str(&format!(": {cause}"));
+            source = cause.source();
+        }
+        eprintln!("{message}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("verify-audit-export") {
         std::process::exit(verify_audit_export(&args[2..]));
@@ -34,7 +50,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     sqlx::migrate!("./migrations").run(&pool).await?;
-    let secrets = SecretBox::from_hex(&config.master_key)?;
+    let secrets = SecretBox::from_keys(&config.master_key, &config.master_key_previous)?;
+    let secrets = keys::load_root(&pool, secrets).await?;
 
     match config.runtime_mode {
         RuntimeMode::Api => {

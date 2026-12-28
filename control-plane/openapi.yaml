@@ -987,7 +987,27 @@ paths:
           description: >-
             `{"keys": [{"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "kid", "x"}]}`;
             `kid` matches the export's `keyId`. The key is derived from the
-            master key and changes only when the master key does.
+            platform's derivation root, so rotating the master key does not
+            change it.
+  /v1/platform/keys:
+    get:
+      summary: Master-key rotation progress (platform administrators)
+      description: >-
+        The configured master keys, by public id, and how many stored sealed
+        values each one sealed. After a rotation the worker re-seals every
+        value under the current key; `previousKeysRetirable` turns true when
+        nothing depends on the previous keys any more. No key material is
+        returned.
+      responses:
+        '200':
+          description: Key status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/KeyStatus' }
+        '403': { description: Not a platform administrator }
   /v1/tenants/{tenantId}/usage:
     get:
       description: Allocation is counted from control-plane records; used storage comes from periodic, content-free data-plane sampling.
@@ -1431,6 +1451,23 @@ components:
     QuotaExceeded:
       description: A hard tenant quota would be exceeded (`error.code = quota_exceeded`).
   schemas:
+    KeyStatus:
+      type: object
+      properties:
+        currentKeyId: { type: string, description: 16 hex characters derived from the key }
+        previousKeyIds: { type: array, items: { type: string } }
+        total: { type: integer }
+        current: { type: integer, description: Values under the current key }
+        previous:
+          type: array
+          items:
+            type: object
+            properties:
+              keyId: { type: string }
+              count: { type: integer }
+        legacy: { type: integer, description: Values sealed before key ids existed }
+        unknown: { type: integer, description: Values under a key that is not configured }
+        previousKeysRetirable: { type: boolean }
     Tenant:
       type: object
       required: [id, slug, displayName, status, plan, branding, version, createdAt, updatedAt]

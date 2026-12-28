@@ -132,8 +132,9 @@ subjects, so the permission matrix can be exercised locally.
 ### Secrets
 
 `STARMAIL_MASTER_KEY` (64 hex characters, required) seals secrets with
-XChaCha20-Poly1305. The tenant id and purpose are authenticated data, so a
-ciphertext cannot be replayed into another tenant. Sealed values are:
+XChaCha20-Poly1305 and can be rotated (below). The tenant id and purpose are
+authenticated data, so a ciphertext cannot be replayed into another tenant.
+Sealed values are:
 
 - the per-tenant cell administrator credential (`tenant_secrets`), injected
   into the cell as `STALWART_RECOVERY_ADMIN` and rotated with
@@ -147,6 +148,45 @@ Tenant deletion removes the sealed credentials together with the cell volumes,
 and erases the keys of the tenant's backups. This is erasure of control-plane
 secrets plus volume destruction; mail data in a running cell is not yet
 encrypted with a per-tenant key (Phase 6).
+
+#### Rotating the master key
+
+Sealed values name their key (`v2.<key id>.…`, where the key id is a public
+fingerprint of the key). Several keys can be configured at once, so the
+master key rotates without downtime:
+
+1. Generate a key (`openssl rand -hex 32`). Set it as `STARMAIL_MASTER_KEY`,
+   put the old key first in `STARMAIL_MASTER_KEY_PREVIOUS`
+   (comma-separated, newest first), and restart the API and the worker
+   together. Both keys open values; new values use the new key.
+2. The worker re-seals every stored value under the new key within a
+   minute, and again every minute after that: the derivation root, cell
+   administrator credentials, backup data keys, queued mail-migration
+   passwords and passwords in queued jobs. Values no configured key opens
+   are logged and left alone.
+3. `GET /v1/platform/keys` (platform administrators) counts the values under
+   each key. When `previousKeysRetirable` is true, remove the old key from
+   `STARMAIL_MASTER_KEY_PREVIOUS` and restart.
+
+Secrets that are derived instead of stored (webhook secrets, SCIM tokens,
+idempotency fingerprints, the audit-export signing key and cell metrics
+credentials) come from a derivation root: random key material sealed in
+`platform_secrets`. The first start of this release keeps their current
+values by making the root the key they were derived from (the newest
+previous key when the rotation happens in the same upgrade). Rotating the
+master key re-seals the root and changes none of them. A process whose
+keys cannot open the root refuses to start, instead of running with wrong
+secrets.
+
+Rotation protects against a lost or retired key, not a leaked root: after a
+suspected compromise of the master key, also rotate webhook secrets, SCIM
+tokens and tenant credentials through their own endpoints. A new
+derivation root is not offered yet.
+
+Values sealed by releases before key ids (`v1.`) stay readable with any
+configured key and are re-sealed like the others. Backups are not
+rewritten: their data keys are re-sealed, and the files stay encrypted
+with the data keys they always had.
 
 ### Quotas and metering
 

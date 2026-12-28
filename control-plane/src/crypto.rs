@@ -4,6 +4,18 @@
 //! supplied through `STARMAIL_MASTER_KEY`. The tenant id and the purpose are
 //! bound as associated data, so a ciphertext copied into another tenant's row
 //! (or reused for another purpose) fails authentication instead of decrypting.
+//!
+//! The master key can be rotated: sealed values name the key that sealed them
+//! (`v2.<key id>.<hex>`), retired keys stay readable through
+//! `STARMAIL_MASTER_KEY_PREVIOUS`, and the worker re-seals every stored value
+//! under the current key (`crate::keys`). Values sealed before key ids existed
+//! (`v1.<hex>`) are tried with every configured key.
+//!
+//! Integration secrets that are derived rather than stored (webhook secrets,
+//! SCIM tokens, fingerprints, the audit-export signing key, cell metrics
+//! credentials) come from a separate derivation root. The root is random
+//! key material kept sealed in the database, so rotating the master key
+//! re-seals it and leaves those secrets unchanged.
 
 use std::{fmt, sync::Arc};
 
@@ -14,14 +26,69 @@ use chacha20poly1305::{
 use hmac_sha256::hmac;
 use uuid::Uuid;
 
-const VERSION_PREFIX: &str = "v1.";
+const LEGACY_PREFIX: &str = "v1.";
+const PREFIX: &str = "v2.";
 const NONCE_LEN: usize = 24;
+
+/// One master key: its public id and the sealing cipher derived from it.
+struct MasterKey {
+    id: String,
+    material: [u8; 32],
+    cipher: XChaCha20Poly1305,
+}
+
+impl MasterKey {
+    fn from_hex(value: &str) -> Result<Self, CryptoError> {
+        let bytes = hex::decode(value.trim()).map_err(|_| CryptoError::InvalidKey)?;
+        let key: [u8; 32] = bytes.try_into().map_err(|_| CryptoError::InvalidKey)?;
+        if key.iter().all(|byte| *byte == key[0]) {
+            return Err(CryptoError::InvalidKey);
+        }
+        // Subkeys are independent: the sealing key never doubles as the id.
+        let encryption_key = hmac(&key, b"starmail/seal/v1");
+        Ok(Self {
+            id: hex::encode(&hmac(&key, b"starmail/key-id/v1")[..8]),
+            material: key,
+            cipher: XChaCha20Poly1305::new(&encryption_key.into()),
+        })
+    }
+}
+
+/// Keys derived from the derivation root.
+struct Derived {
+    mac_key: [u8; 32],
+    signing_key: ed25519_dalek::SigningKey,
+}
+
+impl Derived {
+    fn from_root(root: &[u8; 32]) -> Self {
+        Self {
+            mac_key: hmac(root, b"starmail/fingerprint/v1"),
+            signing_key: ed25519_dalek::SigningKey::from_bytes(&hmac(
+                root,
+                b"starmail/audit-signing/v1",
+            )),
+        }
+    }
+}
+
+/// Which master key sealed a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SealedBy {
+    Current,
+    /// A configured previous key, by id.
+    Previous(String),
+    /// Sealed before key ids existed: any configured key may open it.
+    Legacy,
+    /// A key that is not configured (or not a sealed value at all).
+    Unknown,
+}
 
 #[derive(Clone)]
 pub struct SecretBox {
-    cipher: Arc<XChaCha20Poly1305>,
-    mac_key: Arc<[u8; 32]>,
-    signing_key: Arc<ed25519_dalek::SigningKey>,
+    current: Arc<MasterKey>,
+    previous: Arc<Vec<MasterKey>>,
+    derived: Arc<Derived>,
 }
 
 impl fmt::Debug for SecretBox {
@@ -31,22 +98,75 @@ impl fmt::Debug for SecretBox {
 }
 
 impl SecretBox {
-    /// Parses a 64-character hexadecimal master key.
+    /// Parses a 64-character hexadecimal master key. Until a derivation root
+    /// is loaded the key itself is the root, as before rotation existed.
     pub fn from_hex(value: &str) -> Result<Self, CryptoError> {
-        let bytes = hex::decode(value.trim()).map_err(|_| CryptoError::InvalidKey)?;
-        let key: [u8; 32] = bytes.try_into().map_err(|_| CryptoError::InvalidKey)?;
-        if key.iter().all(|byte| *byte == key[0]) {
-            return Err(CryptoError::InvalidKey);
+        Self::from_keys(value, &[])
+    }
+
+    /// The current master key and the retired ones that must stay readable,
+    /// newest first.
+    pub fn from_keys(current: &str, previous: &[String]) -> Result<Self, CryptoError> {
+        let current = MasterKey::from_hex(current)?;
+        let mut retired: Vec<MasterKey> = Vec::with_capacity(previous.len());
+        for value in previous {
+            let key = MasterKey::from_hex(value)?;
+            if key.id == current.id || retired.iter().any(|other| other.id == key.id) {
+                return Err(CryptoError::DuplicateKey);
+            }
+            retired.push(key);
         }
-        // Derive independent subkeys so the MAC key never doubles as the AEAD key.
-        let encryption_key = hmac(&key, b"starmail/seal/v1");
-        let mac_key = hmac(&key, b"starmail/fingerprint/v1");
-        let signing_seed = hmac(&key, b"starmail/audit-signing/v1");
+        let derived = Derived::from_root(&current.material);
         Ok(Self {
-            cipher: Arc::new(XChaCha20Poly1305::new(&encryption_key.into())),
-            mac_key: Arc::new(mac_key),
-            signing_key: Arc::new(ed25519_dalek::SigningKey::from_bytes(&signing_seed)),
+            current: Arc::new(current),
+            previous: Arc::new(retired),
+            derived: Arc::new(derived),
         })
+    }
+
+    /// Uses `root` for every derived secret.
+    #[must_use]
+    pub fn with_root(mut self, root: &[u8; 32]) -> Self {
+        self.derived = Arc::new(Derived::from_root(root));
+        self
+    }
+
+    /// The root a deployment starts with when none is stored yet: the key
+    /// that derived secrets came from before roots existed. That is the
+    /// newest previous key when the master key was rotated in the same
+    /// upgrade, and the current key otherwise.
+    pub fn initial_root(&self) -> [u8; 32] {
+        self.previous.first().unwrap_or(&self.current).material
+    }
+
+    pub fn key_id(&self) -> &str {
+        &self.current.id
+    }
+
+    pub fn previous_key_ids(&self) -> Vec<String> {
+        self.previous.iter().map(|key| key.id.clone()).collect()
+    }
+
+    /// Which key sealed `sealed`, from its prefix alone.
+    pub fn sealed_by(&self, sealed: &str) -> SealedBy {
+        if sealed.starts_with(LEGACY_PREFIX) {
+            return SealedBy::Legacy;
+        }
+        match sealed
+            .strip_prefix(PREFIX)
+            .and_then(|rest| rest.split_once('.'))
+        {
+            Some((id, _)) if id == self.current.id => SealedBy::Current,
+            Some((id, _)) if self.previous.iter().any(|key| key.id == id) => {
+                SealedBy::Previous(id.to_owned())
+            }
+            _ => SealedBy::Unknown,
+        }
+    }
+
+    /// The prefix of every value sealed under the current key.
+    pub fn current_prefix(&self) -> String {
+        format!("{PREFIX}{}.", self.current.id)
     }
 
     pub fn seal(
@@ -59,6 +179,7 @@ impl SecretBox {
         getrandom::fill(&mut nonce).map_err(|_| CryptoError::Random)?;
         let aad = associated_data(tenant_id, purpose);
         let ciphertext = self
+            .current
             .cipher
             .encrypt(
                 XNonce::from_slice(&nonce),
@@ -71,7 +192,7 @@ impl SecretBox {
         let mut sealed = Vec::with_capacity(NONCE_LEN + ciphertext.len());
         sealed.extend_from_slice(&nonce);
         sealed.extend_from_slice(&ciphertext);
-        Ok(format!("{VERSION_PREFIX}{}", hex::encode(sealed)))
+        Ok(format!("{}{}", self.current_prefix(), hex::encode(sealed)))
     }
 
     pub fn open(
@@ -80,24 +201,39 @@ impl SecretBox {
         purpose: &str,
         sealed: &str,
     ) -> Result<Vec<u8>, CryptoError> {
-        let encoded = sealed
-            .strip_prefix(VERSION_PREFIX)
-            .ok_or(CryptoError::Open)?;
-        let bytes = hex::decode(encoded).map_err(|_| CryptoError::Open)?;
-        if bytes.len() <= NONCE_LEN {
-            return Err(CryptoError::Open);
-        }
-        let (nonce, ciphertext) = bytes.split_at(NONCE_LEN);
         let aad = associated_data(tenant_id, purpose);
-        self.cipher
-            .decrypt(
-                XNonce::from_slice(nonce),
-                Payload {
-                    msg: ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| CryptoError::Open)
+        if let Some(encoded) = sealed.strip_prefix(LEGACY_PREFIX) {
+            let bytes = hex::decode(encoded).map_err(|_| CryptoError::Open)?;
+            return std::iter::once(self.current.as_ref())
+                .chain(self.previous.iter())
+                .find_map(|key| decrypt(key, &bytes, &aad).ok())
+                .ok_or(CryptoError::Open);
+        }
+        let (id, encoded) = sealed
+            .strip_prefix(PREFIX)
+            .and_then(|rest| rest.split_once('.'))
+            .ok_or(CryptoError::Open)?;
+        let key = std::iter::once(self.current.as_ref())
+            .chain(self.previous.iter())
+            .find(|key| key.id == id)
+            .ok_or(CryptoError::UnknownKey)?;
+        let bytes = hex::decode(encoded).map_err(|_| CryptoError::Open)?;
+        decrypt(key, &bytes, &aad)
+    }
+
+    /// The value sealed again under the current key, or `None` when it
+    /// already is.
+    pub fn reseal(
+        &self,
+        tenant_id: Uuid,
+        purpose: &str,
+        sealed: &str,
+    ) -> Result<Option<String>, CryptoError> {
+        if self.sealed_by(sealed) == SealedBy::Current {
+            return Ok(None);
+        }
+        let plaintext = self.open(tenant_id, purpose, sealed)?;
+        self.seal(tenant_id, purpose, &plaintext).map(Some)
     }
 
     pub fn open_string(
@@ -116,7 +252,7 @@ impl SecretBox {
         input.extend_from_slice(domain.as_bytes());
         input.push(0);
         input.extend_from_slice(value);
-        hex::encode(hmac(self.mac_key.as_ref(), &input))
+        hex::encode(hmac(&self.derived.mac_key, &input))
     }
 }
 
@@ -168,7 +304,7 @@ impl SecretBox {
 
     /// Ed25519 key that signs audit exports, derived from the master key.
     pub fn audit_signing_key(&self) -> &ed25519_dalek::SigningKey {
-        &self.signing_key
+        &self.derived.signing_key
     }
 }
 
@@ -235,6 +371,22 @@ pub fn random_secret() -> Result<String, CryptoError> {
     Ok(hex::encode(bytes))
 }
 
+fn decrypt(key: &MasterKey, bytes: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    if bytes.len() <= NONCE_LEN {
+        return Err(CryptoError::Open);
+    }
+    let (nonce, ciphertext) = bytes.split_at(NONCE_LEN);
+    key.cipher
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| CryptoError::Open)
+}
+
 fn associated_data(tenant_id: Uuid, purpose: &str) -> Vec<u8> {
     let mut aad = Vec::with_capacity(16 + 1 + purpose.len());
     aad.extend_from_slice(tenant_id.as_bytes());
@@ -276,6 +428,10 @@ pub enum CryptoError {
     Seal,
     #[error("failed to open sealed secret")]
     Open,
+    #[error("the secret was sealed with a master key that is not configured")]
+    UnknownKey,
+    #[error("STARMAIL_MASTER_KEY_PREVIOUS repeats a key")]
+    DuplicateKey,
 }
 
 #[cfg(test)]
@@ -348,6 +504,130 @@ mod tests {
         tampered.pop();
         tampered.push(if sealed.ends_with('0') { '1' } else { '0' });
         assert!(secret_box.open(tenant, "cell_admin", &tampered).is_err());
+    }
+
+    const OLD: &str = "9a8b7c6d5e4f30211203f4e5d6c7b8a99a8b7c6d5e4f30211203f4e5d6c7b8a9";
+    const OLDER: &str = "1122334455667788990011223344556677889900aabbccddeeff00112233aabb";
+
+    /// A value sealed the way releases before key ids did.
+    fn legacy_seal(key: &str, tenant: Uuid, purpose: &str, plaintext: &[u8]) -> String {
+        let secret_box = SecretBox::from_hex(key).unwrap();
+        let sealed = secret_box.seal(tenant, purpose, plaintext).unwrap();
+        let hex = sealed.rsplit_once('.').unwrap().1;
+        format!("v1.{hex}")
+    }
+
+    #[test]
+    fn rotation_keeps_old_values_readable_and_reseals_them() {
+        let tenant = Uuid::now_v7();
+        let old = SecretBox::from_hex(OLD).unwrap();
+        let sealed_old = old.seal(tenant, "cell_admin", b"pw").unwrap();
+        assert!(sealed_old.starts_with(&format!("v2.{}.", old.key_id())));
+        assert_eq!(old.key_id().len(), 16);
+        let legacy = legacy_seal(OLDER, tenant, "cell_admin", b"legacy");
+
+        let rotated = SecretBox::from_keys(KEY, &[OLD.into(), OLDER.into()]).unwrap();
+        assert_eq!(
+            rotated.previous_key_ids(),
+            [
+                old.key_id().to_owned(),
+                SecretBox::from_hex(OLDER).unwrap().key_id().to_owned()
+            ]
+        );
+        assert_eq!(
+            rotated.sealed_by(&sealed_old),
+            SealedBy::Previous(old.key_id().into())
+        );
+        assert_eq!(rotated.sealed_by(&legacy), SealedBy::Legacy);
+        assert_eq!(
+            rotated.open(tenant, "cell_admin", &sealed_old).unwrap(),
+            b"pw"
+        );
+        assert_eq!(
+            rotated.open(tenant, "cell_admin", &legacy).unwrap(),
+            b"legacy"
+        );
+
+        let resealed = rotated
+            .reseal(tenant, "cell_admin", &sealed_old)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rotated.sealed_by(&resealed), SealedBy::Current);
+        assert!(resealed.starts_with(&rotated.current_prefix()));
+        assert_eq!(
+            rotated.reseal(tenant, "cell_admin", &resealed).unwrap(),
+            None
+        );
+        assert!(
+            rotated
+                .reseal(tenant, "mailbox_password", &sealed_old)
+                .is_err(),
+            "purpose still bound"
+        );
+
+        // Without the old key the old value is refused by name, not tried.
+        let current_only = SecretBox::from_hex(KEY).unwrap();
+        assert!(matches!(
+            current_only.open(tenant, "cell_admin", &sealed_old),
+            Err(CryptoError::UnknownKey)
+        ));
+        assert_eq!(current_only.sealed_by(&sealed_old), SealedBy::Unknown);
+        assert!(current_only.open(tenant, "cell_admin", &legacy).is_err());
+        assert_eq!(
+            current_only.open(tenant, "cell_admin", &resealed).unwrap(),
+            b"pw"
+        );
+        // A forged key id in front of a valid ciphertext does not help.
+        let forged = sealed_old.replacen(old.key_id(), current_only.key_id(), 1);
+        assert!(current_only.open(tenant, "cell_admin", &forged).is_err());
+    }
+
+    #[test]
+    fn derived_secrets_follow_the_root_not_the_master_key() {
+        let old = SecretBox::from_hex(OLD).unwrap();
+        let endpoint = Uuid::now_v7();
+        let token_id = Uuid::now_v7();
+        // Rotated in the same upgrade: the root starts as the previous key.
+        let rotated = SecretBox::from_keys(KEY, &[OLD.into()]).unwrap();
+        assert_eq!(rotated.initial_root(), old.initial_root());
+        let rotated = rotated.clone().with_root(&old.initial_root());
+        assert_eq!(
+            rotated.webhook_secret(endpoint, 3),
+            old.webhook_secret(endpoint, 3)
+        );
+        assert_eq!(
+            rotated.scim_token_id(&old.scim_token(token_id)),
+            Some(token_id)
+        );
+        assert_eq!(rotated.fingerprint("pw", b"x"), old.fingerprint("pw", b"x"));
+        assert_eq!(
+            rotated.cell_metrics_credential(endpoint),
+            old.cell_metrics_credential(endpoint)
+        );
+        assert_eq!(
+            rotated.audit_signing_key().verifying_key(),
+            old.audit_signing_key().verifying_key()
+        );
+        // The root is used as given, and sealing still uses the current key.
+        let other = SecretBox::from_hex(KEY).unwrap().with_root(&[7; 32]);
+        assert_ne!(
+            other.webhook_secret(endpoint, 3),
+            old.webhook_secret(endpoint, 3)
+        );
+        assert_eq!(other.key_id(), rotated.key_id());
+    }
+
+    #[test]
+    fn previous_keys_must_be_distinct() {
+        assert!(matches!(
+            SecretBox::from_keys(KEY, &[KEY.into()]),
+            Err(CryptoError::DuplicateKey)
+        ));
+        assert!(matches!(
+            SecretBox::from_keys(KEY, &[OLD.into(), OLD.into()]),
+            Err(CryptoError::DuplicateKey)
+        ));
+        assert!(SecretBox::from_keys(KEY, &["abcd".into()]).is_err());
     }
 
     #[test]

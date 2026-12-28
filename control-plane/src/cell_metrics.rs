@@ -219,7 +219,12 @@ async fn fetch_cell(server: &MetricsServer, tenant_id: Uuid) -> Result<String, F
                  starmail_mock_cell_up{{cell=\"{tenant_id}\"}} 1\n"
             ));
         }
-        ("docker", Provisioner::Docker(docker)) => docker.admin_endpoint(&metadata),
+        ("docker", Provisioner::Docker(docker)) => {
+            if let Err(error) = docker.reach_cell(tenant_id).await {
+                tracing::warn!(%tenant_id, %error, "joining the cell network failed");
+            }
+            docker.admin_endpoint(&metadata)
+        }
         _ => None,
     };
     let Some(endpoint) = endpoint else {

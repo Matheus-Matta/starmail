@@ -8,6 +8,9 @@ x-control-plane-environment: &control-plane-environment
   # Development-only master key; generate a real one with
   # `openssl rand -hex 32` and keep it in a secret manager.
   STARMAIL_MASTER_KEY: ${STARMAIL_MASTER_KEY:-6b1f0c4e9d2a7b3f5e8c1a4d7f0b2e5c8a1d4f7b0e3c6a9d2f5b8e1c4a7d0f3b}
+  # Retired master keys still readable during a rotation, newest first
+  # (control-plane/README.md, "Rotating the master key").
+  STARMAIL_MASTER_KEY_PREVIOUS: ${STARMAIL_MASTER_KEY_PREVIOUS:-}
   STARMAIL_DEV_ACTOR_TOKENS: ${STARMAIL_DEV_ACTOR_TOKENS:-}
   # dns (default) or accept-all (development only, never with OIDC).
   STARMAIL_DOMAIN_VERIFICATION: ${STARMAIL_DOMAIN_VERIFICATION:-dns}

@@ -21,8 +21,9 @@ use starmail_control_plane::{
     api::{self, AppState},
     auth::Authenticator,
     config::{CellPublicUrl, MailConfig},
-    crypto::SecretBox,
+    crypto::{SealedBy, SecretBox},
     dns::DomainVerifier,
+    keys,
     provisioner::Provisioner,
     worker::Worker,
 };
@@ -65,7 +66,7 @@ impl Harness {
             r#"TRUNCATE idempotency_keys, audit_events, role_bindings, cells, jobs,
                mailboxes, domains, tenant_secrets, tenant_quotas, usage_samples,
                webhook_deliveries, webhook_endpoints, scim_tokens, alerts, mail_migrations,
-               tenants
+               platform_secrets, tenants
                RESTART IDENTITY CASCADE"#,
         )
         .execute(&pool)
@@ -427,7 +428,7 @@ async fn two_tenants_are_provisioned_and_fully_isolated() {
     .unwrap();
     assert_eq!(unwiped, 0);
     let secrets = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM tenant_secrets WHERE purpose = 'cell_admin' AND sealed LIKE 'v1.%'",
+        "SELECT count(*) FROM tenant_secrets WHERE purpose = 'cell_admin' AND sealed LIKE 'v2.%'",
     )
     .fetch_one(&h.pool)
     .await
@@ -3468,7 +3469,7 @@ async fn backups_restores_and_legal_holds() {
         !String::from_utf8_lossy(&file).contains("mock cell data"),
         "the archive is encrypted"
     );
-    assert!(sealed.starts_with("v1."));
+    assert!(sealed.starts_with("v2."));
     assert_eq!(backup["location"], "local");
     assert_eq!(backup["online"], false, "a stopped-cell copy");
     assert!(
@@ -5886,4 +5887,203 @@ async fn mail_routes_and_dns_records() {
     );
     assert_eq!(table[1]["action"], "deliver");
     worker.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn master_key_rotation_reseals_and_keeps_integrations() {
+    const NEW_KEY: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f1";
+    const STRANGER: &str = "77665544332211009988776655443322aabbccddeeff00112233445566778899";
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let worker = h.spawn_worker("rotation-worker");
+    let acme = h.create_tenant("tenant-rotation", "rotation").await;
+    h.wait_tenant(&acme, "active").await;
+    h.wait_idle(&acme).await;
+    let (status, hook) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{acme}/webhooks"),
+            Some("rotation-hook"),
+            Some(json!({"url": "http://127.0.0.1:9/hook", "eventTypes": ["tenant.*"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{hook}");
+    let hook_secret = hook["secret"].as_str().unwrap().to_owned();
+    let hook_id: Uuid = hook["data"]["id"].as_str().unwrap().parse().unwrap();
+    let (status, scim) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{acme}/scim-tokens"),
+            Some("rotation-scim"),
+            Some(json!({"description": "IdP", "expiresInDays": 30})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{scim}");
+    let scim_token = scim["token"].as_str().unwrap().to_owned();
+    let scim_id: Uuid = scim["data"]["id"].as_str().unwrap().parse().unwrap();
+    worker.abort();
+    let _ = worker.await;
+
+    // The first start stores the derivation root: derived secrets keep
+    // their values.
+    let old = keys::load_root(&h.pool, h.secrets.clone()).await.unwrap();
+    assert_eq!(old.webhook_secret(hook_id, 1), hook_secret);
+    let tenant: Uuid = acme.parse().unwrap();
+    // A queued job still holding a sealed mailbox password, and a value
+    // sealed before key ids existed.
+    let job = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO jobs (id, tenant_id, kind, status, available_at, payload)
+         VALUES ($1, $2, 'mailbox.provision', 'pending', now() + interval '1 day',
+                 jsonb_build_object('sealedPassword', $3::text))",
+    )
+    .bind(job)
+    .bind(tenant)
+    .bind(old.seal(tenant, "mailbox_password", b"queued-pw").unwrap())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let cell_admin: String = sqlx::query_scalar(
+        "SELECT sealed FROM tenant_secrets WHERE tenant_id = $1 AND purpose = 'cell_admin'",
+    )
+    .bind(tenant)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    let admin_password = old.open(tenant, "cell_admin", &cell_admin).unwrap();
+    let legacy = format!(
+        "v1.{}",
+        old.seal(tenant, "cell_admin", &admin_password)
+            .unwrap()
+            .rsplit_once('.')
+            .unwrap()
+            .1
+    );
+    sqlx::query("UPDATE tenant_secrets SET sealed = $2 WHERE tenant_id = $1")
+        .bind(tenant)
+        .bind(&legacy)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    // Status before rotation, through the API: platform administrators only.
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "GET",
+            "/v1/platform/keys",
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = h.admin("GET", "/v1/platform/keys", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["currentKeyId"], old.key_id());
+    assert_eq!(body["data"]["total"], 3, "{body}");
+    assert_eq!(body["data"]["current"], 2);
+    assert_eq!(body["data"]["legacy"], 1);
+    assert_eq!(body["data"]["previousKeysRetirable"], false);
+    assert!(!body.to_string().contains(MASTER_KEY));
+
+    // Rotate: new key current, old key previous.
+    let rotated = SecretBox::from_keys(NEW_KEY, &[MASTER_KEY.to_owned()]).unwrap();
+    assert!(
+        keys::load_root(&h.pool, SecretBox::from_hex(NEW_KEY).unwrap())
+            .await
+            .is_err(),
+        "the new key alone cannot open the root yet"
+    );
+    let rotated = keys::load_root(&h.pool, rotated).await.unwrap();
+    let status = keys::status(&h.pool, &rotated).await.unwrap();
+    assert_eq!((status.total, status.current, status.legacy), (3, 0, 1));
+    assert_eq!(status.previous.len(), 1);
+    assert_eq!(status.previous[0].key_id, old.key_id());
+    assert_eq!(status.previous[0].count, 2);
+    assert!(!status.previous_keys_retirable);
+
+    let report = keys::reseal_all(&h.pool, &rotated).await.unwrap();
+    assert_eq!((report.resealed, report.unreadable), (3, 0));
+    assert_eq!(
+        keys::reseal_all(&h.pool, &rotated).await.unwrap(),
+        keys::ResealReport::default(),
+        "nothing left to do"
+    );
+    let status = keys::status(&h.pool, &rotated).await.unwrap();
+    assert_eq!((status.total, status.current), (3, 3));
+    assert!(status.previous_keys_retirable);
+
+    // The old key can go: the new one alone opens everything, and every
+    // derived secret is unchanged.
+    let new_only = keys::load_root(&h.pool, SecretBox::from_hex(NEW_KEY).unwrap())
+        .await
+        .unwrap();
+    let cell_admin: String = sqlx::query_scalar(
+        "SELECT sealed FROM tenant_secrets WHERE tenant_id = $1 AND purpose = 'cell_admin'",
+    )
+    .bind(tenant)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(new_only.sealed_by(&cell_admin), SealedBy::Current);
+    assert_eq!(
+        new_only.open(tenant, "cell_admin", &cell_admin).unwrap(),
+        admin_password
+    );
+    let queued: String =
+        sqlx::query_scalar("SELECT payload->>'sealedPassword' FROM jobs WHERE id = $1")
+            .bind(job)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        new_only.open(tenant, "mailbox_password", &queued).unwrap(),
+        b"queued-pw"
+    );
+    assert_eq!(new_only.webhook_secret(hook_id, 1), hook_secret);
+    assert_eq!(new_only.scim_token_id(&scim_token), Some(scim_id));
+    assert_eq!(
+        new_only.fingerprint("idempotency/mailbox-password", b"pw"),
+        old.fingerprint("idempotency/mailbox-password", b"pw")
+    );
+    assert_eq!(
+        new_only.audit_signing_key().verifying_key(),
+        old.audit_signing_key().verifying_key()
+    );
+    assert_eq!(
+        new_only.cell_metrics_credential(tenant),
+        old.cell_metrics_credential(tenant)
+    );
+    // The retired key alone, or a stranger's, no longer starts.
+    for key in [MASTER_KEY, STRANGER] {
+        let error = keys::load_root(&h.pool, SecretBox::from_hex(key).unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, keys::KeyError::RootUnreadable(_)),
+            "{error}"
+        );
+    }
+    // A value under a key nobody configured is reported, never rewritten.
+    sqlx::query(
+        "UPDATE jobs SET payload = jsonb_build_object('sealedPassword', $2::text) WHERE id = $1",
+    )
+    .bind(job)
+    .bind(
+        SecretBox::from_hex(STRANGER)
+            .unwrap()
+            .seal(tenant, "mailbox_password", b"x")
+            .unwrap(),
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let report = keys::reseal_all(&h.pool, &new_only).await.unwrap();
+    assert_eq!((report.resealed, report.unreadable), (0, 1));
+    let status = keys::status(&h.pool, &new_only).await.unwrap();
+    assert_eq!(status.unknown, 1);
+    assert!(!status.previous_keys_retirable);
 }

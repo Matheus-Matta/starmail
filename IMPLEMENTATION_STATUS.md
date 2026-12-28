@@ -1449,3 +1449,78 @@ Remaining:
 - Per-tenant encryption at rest; a Docker-in-CI end-to-end job;
   OpenTelemetry traces.
 - Phase 6 (including a measured restore-time drill).
+
+## 2026-12-28 — Master-key rotation (Phase 6: secret rotation)
+
+The master key that seals every control-plane secret can now be rotated
+without downtime, and without changing any secret given to integrations.
+
+Delivered:
+
+- Keyring (`src/crypto.rs`). Sealed values name their key: `v2.<key id>.…`,
+  where the key id is a public 16-hex fingerprint.
+  - `STARMAIL_MASTER_KEY` seals. `STARMAIL_MASTER_KEY_PREVIOUS` (newest
+    first) keeps retired keys readable.
+  - A value under an unconfigured key is refused by name, not tried.
+  - Values from earlier releases (`v1.`) open with any configured key.
+- Derivation root (migration 0015, `platform_secrets`). Webhook secrets,
+  SCIM tokens, idempotency fingerprints, the audit-export signing key and
+  cell metrics credentials now derive from a root sealed in the database
+  instead of from the master key itself.
+  - The first start keeps every existing value, because the root is the key
+    they were derived from.
+  - A process whose keys cannot open the root refuses to start with a clear
+    message, instead of running with wrong secrets.
+- Re-sealing (`src/keys.rs`). Every minute the worker re-seals, under the
+  current key: the root, cell administrator credentials, backup data keys,
+  queued migration passwords and passwords in queued jobs.
+  - Rows are read in keyset batches and updated only if unchanged.
+  - Values no key opens are logged and left alone.
+- `GET /v1/platform/keys` (platform administrators): counts of values per
+  key, and `previousKeysRetirable`.
+- Fixed a worker restart bug found by the live drill: a recreated worker
+  container lost the tenant networks and every cell-admin job failed until
+  the cell restarted. The worker now joins the tenant network before any
+  cell-admin call, migration slice or metrics scrape.
+- Startup errors print their message and causes instead of a Debug dump.
+- README ("Rotating the master key"), OpenAPI, Compose and `.env.example`.
+
+Validation:
+
+- Unit tests: rotation, legacy values, forged key ids, purpose binding,
+  duplicate keys, derived secrets independent of the master key.
+- New integration test, plus 14 existing ones (15/15):
+  - status through the API, with RBAC;
+  - re-sealing of root, legacy tenant secret and queued job;
+  - idempotent second pass;
+  - every derived secret unchanged under the new key alone;
+  - retired or unknown key refused at start;
+  - unreadable values reported and left alone.
+- Live E2E, 17/17, on the real stack:
+  - a tenant with a mailbox, a webhook, a SCIM token and a backup under the
+    old key;
+  - rotation, with the worker re-sealing every value within a minute;
+  - the old key removed, after which the SCIM token, the audit signing key
+    and the webhook secret are unchanged and a new mailbox is provisioned;
+  - a restore of the pre-rotation backup, with the retired key gone;
+  - the API refusing to start with only the retired key;
+  - rotation back to the development key.
+- Restore drill: 12.1 s from the restore request to a serving cell (one
+  tenant with two mailboxes, local backup store, Docker Desktop). This is a
+  first data point, not an SLO.
+
+Known limits:
+
+- The derivation root itself cannot be rotated yet. After a suspected leak
+  of the master key, rotate webhook secrets, SCIM tokens and tenant
+  credentials one by one. A leaked root also exposes future generations of
+  derived secrets.
+- API and worker must restart together. A process still on the old key
+  cannot open values sealed by one on the new key.
+- Backup files are not re-encrypted; only their data keys are re-sealed.
+
+Remaining (Phase 6):
+
+- Root rotation; threat model; cross-tenant property tests; HA and cell
+  placement; upgrade canaries; SLOs, with restore drills at realistic sizes;
+  external review.

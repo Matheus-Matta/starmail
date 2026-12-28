@@ -19,6 +19,8 @@ pub struct Config {
     pub job_max_attempts: i32,
     pub log_format: String,
     pub master_key: String,
+    /// Retired master keys that must stay readable, newest first.
+    pub master_key_previous: Vec<String>,
     pub domain_verification: DomainVerificationMode,
     pub usage_interval_secs: u64,
     /// Development only: webhooks may target http:// and private,
@@ -494,6 +496,14 @@ impl Config {
         let master_key = required("STARMAIL_MASTER_KEY")?;
         crate::crypto::SecretBox::from_hex(&master_key)
             .map_err(|_| ConfigError::Invalid("STARMAIL_MASTER_KEY"))?;
+        let master_key_previous: Vec<String> = optional("STARMAIL_MASTER_KEY_PREVIOUS", "")
+            .split(',')
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+            .collect();
+        crate::crypto::SecretBox::from_keys(&master_key, &master_key_previous)
+            .map_err(|_| ConfigError::Invalid("STARMAIL_MASTER_KEY_PREVIOUS"))?;
 
         Ok(Self {
             bind: optional("STARMAIL_BIND", "127.0.0.1:8088")
@@ -512,6 +522,7 @@ impl Config {
             job_max_attempts: parse("STARMAIL_JOB_MAX_ATTEMPTS", "5")?,
             log_format: optional("RUST_LOG_FORMAT", "pretty"),
             master_key,
+            master_key_previous,
             domain_verification,
             usage_interval_secs: parse("STARMAIL_USAGE_INTERVAL_SECS", "900")?,
             webhooks_allow_private,

@@ -326,6 +326,16 @@ impl Worker {
                     Ok(pruned) => info!(pruned, "resolved alerts past retention deleted"),
                     Err(error) => warn!(%error, "alert retention sweep failed"),
                 }
+                // After a master-key rotation, move every stored value to
+                // the current key (a no-op scan otherwise).
+                match crate::keys::reseal_all(&self.pool, &self.secrets).await {
+                    Ok(report) if report.unreadable > 0 => warn!(
+                        unreadable = report.unreadable,
+                        "some sealed values open with no configured master key"
+                    ),
+                    Ok(_) => {}
+                    Err(error) => warn!(%error, "re-sealing under the current master key failed"),
+                }
                 last_expiry = Some(Instant::now());
             }
             if self.provisioner.is_disabled() {
@@ -2386,6 +2396,7 @@ impl Worker {
         match (cell.provider.as_str(), &self.provisioner) {
             ("mock", Provisioner::Mock) => Ok(CellAdmin::Mock),
             ("docker", Provisioner::Docker(docker)) => {
+                docker.reach_cell(tenant_id).await?;
                 let endpoint = docker
                     .admin_endpoint(&cell.metadata)
                     .ok_or(WorkerError::DependencyNotReady)?;
