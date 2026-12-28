@@ -91,6 +91,9 @@ pub struct Policy {
     /// Containers that are not cells but may be inspected and attached to
     /// tenant networks: the worker itself and the mail edge.
     pub peers: Vec<String>,
+    /// `STARMAIL_TENANT_SUBNETS`: when set, every tenant network must take
+    /// exactly one subnet inside it, where `starmail-netguard` applies.
+    pub subnets: Option<crate::netguard::TenantSubnets>,
 }
 
 /// A request the policy allows, and what the proxy must do with it.
@@ -115,6 +118,36 @@ pub enum BodyCheck {
 }
 
 impl Policy {
+    /// Without a pool, Docker's own addresses; with one, a single subnet
+    /// inside it and nothing else.
+    fn check_ipam(&self, ipam: Option<&Value>) -> Result<(), String> {
+        let Some(pool) = self.subnets else {
+            return match ipam {
+                None => Ok(()),
+                Some(_) => Err("IPAM configuration not allowed".into()),
+            };
+        };
+        let ipam = ipam
+            .and_then(Value::as_object)
+            .ok_or("a subnet from the tenant pool is required")?;
+        only_keys(ipam, &["Config"])?;
+        let configs = ipam
+            .get("Config")
+            .and_then(Value::as_array)
+            .filter(|configs| configs.len() == 1)
+            .ok_or("exactly one IPAM configuration is required")?;
+        let config = configs[0]
+            .as_object()
+            .ok_or("IPAM configuration must be an object")?;
+        only_keys(config, &["Subnet"])?;
+        let subnet = string(config, "Subnet")?;
+        if pool.contains(subnet) {
+            Ok(())
+        } else {
+            Err("subnet outside the tenant pool".into())
+        }
+    }
+
     /// The tenant suffix of a managed name of `kind`, if `name` is one.
     fn tenant_of<'a>(&self, kind: &str, name: &'a str) -> Option<&'a str> {
         let suffix = name
@@ -256,10 +289,14 @@ impl Policy {
                 labels_name(object, tenant)
             }
             BodyCheck::Network => {
-                only_keys(object, &["Name", "Driver", "Labels", "CheckDuplicate"])?;
+                only_keys(
+                    object,
+                    &["Name", "Driver", "Labels", "CheckDuplicate", "IPAM"],
+                )?;
                 if string(object, "Driver")? != "bridge" {
                     return Err("network driver must be bridge".into());
                 }
+                self.check_ipam(present(object, "IPAM"))?;
                 let name = string(object, "Name")?;
                 let tenant = self
                     .tenant_of("net", name)
@@ -1012,6 +1049,10 @@ impl ProxyConfig {
                 prefix,
                 images,
                 peers: list("STARMAIL_DOCKER_PROXY_PEERS"),
+                subnets: var("STARMAIL_TENANT_SUBNETS")
+                    .map(|value| crate::netguard::TenantSubnets::parse(&value))
+                    .transpose()
+                    .map_err(|error| format!("STARMAIL_TENANT_SUBNETS: {error}"))?,
             },
         })
     }
@@ -1032,6 +1073,7 @@ mod tests {
             prefix: "starmail".into(),
             images: vec!["starmail/stalwart-oss:1.3.2".into()],
             peers: vec!["worker-1".into(), "edge-1".into()],
+            subnets: None,
         }
     }
 
@@ -1260,6 +1302,35 @@ mod tests {
         let mut driver = network.clone();
         driver["Driver"] = json!("macvlan");
         assert!(p.check_body(&BodyCheck::Network, &driver).is_err());
+        // Without a pool, no IPAM; with one, exactly one subnet inside it.
+        let mut addressed = network.clone();
+        addressed["IPAM"] = json!({"Config": [{"Subnet": "10.240.0.16/28"}]});
+        assert!(p.check_body(&BodyCheck::Network, &addressed).is_err());
+        let pooled = Policy {
+            subnets: Some(crate::netguard::TenantSubnets::parse("10.240.0.0/12").unwrap()),
+            ..policy()
+        };
+        assert_eq!(pooled.check_body(&BodyCheck::Network, &addressed), Ok(()));
+        assert!(
+            pooled.check_body(&BodyCheck::Network, &network).is_err(),
+            "Docker's own addresses escape the guard"
+        );
+        for ipam in [
+            json!({"Config": [{"Subnet": "172.18.0.0/16"}]}),
+            json!({"Config": [{"Subnet": "10.240.0.0/8"}]}),
+            json!({"Config": [{"Subnet": "10.240.0.16/28"}, {"Subnet": "10.240.0.32/28"}]}),
+            json!({"Config": [{"Subnet": "10.240.0.16/28", "Gateway": "10.240.0.1"}]}),
+            json!({"Config": [{"Subnet": "10.240.0.16/28"}], "Driver": "custom"}),
+            json!({"Config": []}),
+            json!("10.240.0.16/28"),
+        ] {
+            let mut body = network.clone();
+            body["IPAM"] = ipam.clone();
+            assert!(
+                pooled.check_body(&BodyCheck::Network, &body).is_err(),
+                "{ipam}"
+            );
+        }
         for container in [format!("starmail-cell-{T}"), "edge-1".to_owned()] {
             assert_eq!(
                 p.check_body(&BodyCheck::Connect, &json!({"Container": container})),

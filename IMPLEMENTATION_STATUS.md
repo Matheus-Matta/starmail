@@ -1753,3 +1753,56 @@ Remaining: tenant-facing notice of secrets to rotate after a root rotation;
 host firewall for tenant networks (R5), per-tenant encryption at rest (R6),
 cell certificate pinning (R7), a shared rate-limit store, HA and cell
 placement, upgrade canaries, SLOs and external review.
+
+## 2026-12-28 — Tenant network guard (R5)
+
+Delivered:
+
+- `STARMAIL_TENANT_SUBNETS`: tenant networks take a /28 each from one
+  private pool (Compose `10.240.0.0/12`). The first slot is spread by
+  tenant id, and the next is tried while Docker reports the subnet as taken.
+- The Docker proxy requires exactly one subnet inside the pool on every
+  tenant network it creates, and refuses Docker's own addresses.
+- `starmail-netguard` (`src/netguard.rs`, Compose service `netguard`):
+  - runs in the host's network namespace with only `NET_ADMIN`;
+  - keeps its own nftables table, replaced atomically and re-applied every
+    30 s, and left in place when it stops (it fails closed);
+  - from the pool, drops traffic to the host and to private, loopback,
+    link-local, shared, multicast and reserved addresses, except replies,
+    DNS, the pool itself and `STARMAIL_TENANT_EGRESS_ALLOW`;
+  - the worker waits for a healthy guard before it starts.
+- Existing tenant networks outside the pool move into it at the next
+  reconcile: the container and network are recreated, the volumes kept.
+- The image installs `nftables` and ships `starmail-netguard`.
+- README ("Tenant network guard"), THREAT_MODEL (R5 mitigated, B6),
+  `.env.example`.
+
+Validation:
+
+- Unit tests:
+  - CIDR parsing and pool slots;
+  - ruleset order, sets and exceptions;
+  - proxy IPAM rules: seven malformed or outside-the-pool shapes refused;
+  - subnet-taken detection.
+  - 130 in all, plus `tests/routes.rs`.
+- Feasibility first, on Docker Desktop: with a scratch network, a host
+  service was reachable from the bridge, and the guard blocked it.
+- Live `e2e_netguard`, 20/20:
+  - the tenant network is a /28 of the pool;
+  - with the guard on, the host service, `host.docker.internal` and the
+    gateway are unreachable, while the internet and DNS work;
+  - with the guard off the same service is reachable, and blocked again
+    once it is back on;
+  - three proxy refusals, no network created;
+  - a legacy network outside the pool moved into it on resume, with the
+    mailbox data intact.
+- Regressions with the guard on: mail edge E2E 28/28, Docker proxy E2E
+  20/20, backups E2E 30/30. The worker's own egress, routed through the
+  Compose network, is unaffected. Full integration suite 18/18.
+- Not rerun: the mail-client E2E (its test certificates were cleared from
+  the scratch area). Clients take the same edge-to-cell path as SMTP.
+
+Remaining: DNS restricted to configured resolvers, an alert when a cell host
+runs without the guard; per-tenant encryption at rest (R6), cell certificate
+pinning (R7), a shared rate-limit store, HA and cell placement, upgrade
+canaries, SLOs and external review.

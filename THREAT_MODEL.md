@@ -170,9 +170,16 @@ place and the test that holds it.
   self-signed certificate. The hop stays on the tenant's private network,
   where only the cell, the worker and the edge are attached.
 - **E — a compromised cell attacking the platform.** A cell can reach the
-  internet (it must send mail) and the host's bridge gateway. It cannot reach
-  PostgreSQL or the API, which are on the Compose network and published on
-  loopback only. The worker and the edge sit on every tenant network and
+  internet (it must send mail), DNS, and the worker and edge on its own
+  network. Tenant networks come from one pool (`STARMAIL_TENANT_SUBNETS`,
+  enforced by the Docker proxy), and `starmail-netguard` drops everything
+  else the pool opens: to the host (the bridge gateway, services on all
+  interfaces, published ports, `host.docker.internal`) and to private
+  addresses. Replies to connections made to the cell still pass. *Tests:*
+  `netguard` and `docker_proxy` unit tests; live `e2e_netguard` (blocked
+  with the guard on and open with it off, proxy refusals, an old network
+  moved into the pool). PostgreSQL and the API are on the Compose network
+  and published on loopback only. The worker and the edge sit on every tenant network and
   listen on all interfaces, so a compromised cell reaches the edge's public
   ports (no more than any internet client can). The worker's metrics
   listener binds its Compose-network address by name
@@ -202,7 +209,7 @@ Ranked by impact. Each is tracked until closed.
 | R2 | *Closed 2026-12-28.* The worker's metrics listener is bound to its Compose-network address, out of reach of tenant networks. | — |
 | R3 | *Mitigated 2026-12-28.* The derivation root rotates with a grace period: what was issued under the previous root keeps working until it is retired, and retirement waits for its dependents (or is forced). Remaining: tenants must act to move their webhook secrets and SCIM tokens, and a leaked root stays useful until it is retired. | Notify tenant administrators of secrets to rotate (console banner, webhook event). |
 | R4 | *Mitigated 2026-12-28.* The API meters requests per address, per token, for expensive operations, and failed authentications per address (`429` with `Retry-After`). Remaining: budgets are per process (multiplied by replicas, lost on restart), and a token that has not yet authenticated is refused from an address that has spent its failure budget, until it refills. | A shared budget store (Postgres or Redis) when the API runs as several replicas. |
-| R5 | Cells reach the host's bridge gateway, and with it any host service listening on all interfaces. | Host firewall rules (DOCKER-USER chain) denying tenant networks to the host, except DNS. |
+| R5 | *Mitigated 2026-12-28.* Tenant networks come from one pool that `starmail-netguard` (nftables, host network namespace) keeps away from the host and private networks, except DNS and replies; the Docker proxy refuses tenant networks outside the pool. Remaining: DNS to private resolvers stays open, the guard must run on every cell host, and IPv6 is not guarded (tenant networks are IPv4 only). | Restrict DNS to the configured resolvers; alert when a cell host runs without the guard. |
 | R6 | Mail data is not encrypted per tenant at rest in running cells; volume destruction is the erasure. | Per-tenant volume encryption (Phase 6). |
 | R7 | The cell's certificate is not verified on the edge-to-cell hop. | Pin each cell's certificate (fingerprint recorded when the cell is provisioned). |
 | R8 | A database superuser can rewrite the audit log. | Ship signed exports to WORM storage on a schedule. |

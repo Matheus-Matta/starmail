@@ -18,6 +18,7 @@ pub mod mail_dns;
 pub mod metrics;
 pub mod migration;
 pub mod model;
+pub mod netguard;
 pub mod provisioner;
 pub mod rate_limit;
 pub mod rbac;

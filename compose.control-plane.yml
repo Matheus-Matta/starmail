@@ -45,6 +45,10 @@ x-control-plane-environment: &control-plane-environment
   # The edge also serves mail clients (IMAP, submission, POP3): the API then
   # suggests SRV records for them.
   STARMAIL_MAIL_CLIENT_ACCESS: ${STARMAIL_MAIL_CLIENT_ACCESS:-false}
+  # Tenant networks take a /28 each from this pool; netguard below keeps the
+  # pool away from the host and private networks. Same value for the worker,
+  # the Docker proxy and netguard.
+  STARMAIL_TENANT_SUBNETS: ${STARMAIL_TENANT_SUBNETS:-10.240.0.0/12}
   # API request budgets (token bucket, N/s|m|h): per client address, per
   # bearer token, for expensive operations (exports, imports, backups,
   # restores, migrations, live DNS checks) per token, and failed sign-ins
@@ -157,6 +161,8 @@ services:
         condition: service_healthy
       docker-proxy:
         condition: service_started
+      netguard:
+        condition: service_healthy
     restart: unless-stopped
 
   # The only holder of the Docker socket. It forwards the worker's calls on
@@ -176,6 +182,8 @@ services:
       STARMAIL_DOCKER_PROXY_IMAGES: ${STARMAIL_CELL_IMAGE:-starmail/stalwart-oss:1.3.2}
       # Containers that may be inspected and attached to tenant networks.
       STARMAIL_DOCKER_PROXY_PEERS: starmail-control-plane-control-plane-worker-1,starmail-control-plane-mail-edge-1
+      # Tenant networks must take their subnet from this pool.
+      STARMAIL_TENANT_SUBNETS: ${STARMAIL_TENANT_SUBNETS:-10.240.0.0/12}
       RUST_LOG: starmail_control_plane=info,starmail_docker_proxy=info
       RUST_LOG_FORMAT: json
     volumes:
@@ -186,6 +194,37 @@ services:
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  # Keeps tenant networks away from the host: an nftables table in the
+  # host's network namespace drops what the tenant pool opens to the host
+  # and to private addresses, except DNS and replies
+  # (control-plane/src/netguard.rs). It stays when the guard stops; the
+  # worker does not start cells without it. In production, run it (or the
+  # same binary as a host service) on every Docker host with cells.
+  netguard:
+    image: starmail/control-plane:dev
+    build:
+      context: ./control-plane
+    entrypoint: ["/usr/local/bin/starmail-netguard"]
+    environment:
+      STARMAIL_TENANT_SUBNETS: ${STARMAIL_TENANT_SUBNETS:-10.240.0.0/12}
+      # Private destinations cells may still reach (CIDRs, comma-separated).
+      STARMAIL_TENANT_EGRESS_ALLOW: ${STARMAIL_TENANT_EGRESS_ALLOW:-}
+      RUST_LOG: starmail_control_plane=info
+      RUST_LOG_FORMAT: json
+    network_mode: host
+    user: "0:0"
+    cap_drop: ["ALL"]
+    cap_add: ["NET_ADMIN"]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "nft", "list", "table", "inet", "starmail_netguard"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
     restart: unless-stopped
 
   # The public SMTP endpoint (MX) for every tenant domain: routes each

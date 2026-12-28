@@ -337,6 +337,10 @@ pub struct DockerProvisionerConfig {
     /// tenant network so it reaches the cell's SMTP port; the cell trusts
     /// PROXY protocol headers from that network on port 25.
     pub edge_container: Option<String>,
+    /// `STARMAIL_TENANT_SUBNETS`: the pool tenant networks take a /28 from,
+    /// which `starmail-netguard` keeps away from the host. Unset, Docker
+    /// picks the addresses and no guard can tell tenant traffic apart.
+    pub tenant_subnets: Option<crate::netguard::TenantSubnets>,
 }
 
 impl Config {
@@ -404,6 +408,13 @@ impl Config {
                 .ok()
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty()),
+            tenant_subnets: match optional("STARMAIL_TENANT_SUBNETS", "").trim() {
+                "" => None,
+                value => Some(
+                    crate::netguard::TenantSubnets::parse(value)
+                        .map_err(|_| ConfigError::Invalid("STARMAIL_TENANT_SUBNETS"))?,
+                ),
+            },
         };
         let mut docker = docker;
         docker.validate()?;
@@ -939,6 +950,7 @@ mod tests {
             public_url: CellPublicUrl::Disabled,
             mail_hostname: None,
             edge_container: None,
+            tenant_subnets: None,
         }
     }
 

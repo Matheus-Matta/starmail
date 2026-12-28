@@ -9,8 +9,9 @@ use bollard::{
     errors::Error as DockerError,
     models::{
         ContainerCreateBody, ContainerInspectResponse, HealthStatusEnum, HostConfig,
-        HostConfigLogConfig, NetworkConnectRequest, NetworkCreateRequest, NetworkDisconnectRequest,
-        PortBinding, RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
+        HostConfigLogConfig, Ipam, IpamConfig, NetworkConnectRequest, NetworkCreateRequest,
+        NetworkDisconnectRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum,
+        VolumeCreateRequest,
     },
     query_parameters::{
         CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
@@ -156,6 +157,7 @@ impl DockerProvisioner {
         let labels = resource_labels(tenant_id);
 
         self.ensure_image().await?;
+        self.move_network_into_pool(&names, tenant_id).await?;
         self.ensure_network(&names.network, tenant_id, &labels)
             .await?;
         self.ensure_volume(&names.config_volume, tenant_id, &labels)
@@ -822,18 +824,116 @@ impl DockerProvisioner {
         {
             Ok(network) => verify_owned(name, network.labels.as_ref(), tenant_id),
             Err(error) if is_not_found(&error) => {
-                self.docker
-                    .create_network(NetworkCreateRequest {
-                        name: name.to_owned(),
-                        driver: Some("bridge".to_owned()),
-                        labels: Some(labels.clone()),
-                        ..Default::default()
-                    })
-                    .await?;
-                Ok(())
+                self.create_network(name, tenant_id, labels).await
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Creates the tenant's network, on a free /28 of the pool when one is
+    /// configured: the search starts at a slot spread by tenant id and moves
+    /// on while Docker reports the subnet as taken.
+    async fn create_network(
+        &self,
+        name: &str,
+        tenant_id: Uuid,
+        labels: &HashMap<String, String>,
+    ) -> Result<(), ProvisionerError> {
+        let request = |subnet: Option<String>| NetworkCreateRequest {
+            name: name.to_owned(),
+            driver: Some("bridge".to_owned()),
+            labels: Some(labels.clone()),
+            ipam: subnet.map(|subnet| Ipam {
+                config: Some(vec![IpamConfig {
+                    subnet: Some(subnet),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let Some(pool) = self.config.tenant_subnets else {
+            self.docker.create_network(request(None)).await?;
+            return Ok(());
+        };
+        const ATTEMPTS: u32 = 64;
+        let first = pool.first_slot(tenant_id);
+        for attempt in 0..ATTEMPTS.min(pool.slots()) {
+            let subnet = pool.subnet(first.wrapping_add(attempt)).to_string();
+            match self.docker.create_network(request(Some(subnet))).await {
+                Ok(_) => return Ok(()),
+                Err(error) if is_subnet_taken(&error) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(ProvisionerError::NoFreeSubnet)
+    }
+
+    /// A tenant network created before the pool was configured (or on
+    /// another pool) is outside the guard's reach: it is removed, with the
+    /// cell container (its volumes stay), so that it is created again inside
+    /// the pool. The cell is down until it is recreated, moments later.
+    async fn move_network_into_pool(
+        &self,
+        names: &ResourceNames,
+        tenant_id: Uuid,
+    ) -> Result<(), ProvisionerError> {
+        let Some(pool) = self.config.tenant_subnets else {
+            return Ok(());
+        };
+        let network = match self
+            .docker
+            .inspect_network(&names.network, None::<InspectNetworkOptions>)
+            .await
+        {
+            Ok(network) => network,
+            Err(error) if is_not_found(&error) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        verify_owned(&names.network, network.labels.as_ref(), tenant_id)?;
+        let subnets: Vec<String> = network
+            .ipam
+            .and_then(|ipam| ipam.config)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|config| config.subnet)
+            .collect();
+        if !subnets.is_empty() && subnets.iter().all(|subnet| pool.contains(subnet)) {
+            return Ok(());
+        }
+        tracing::info!(%tenant_id, network = names.network, ?subnets,
+            "moving the tenant network into the guarded pool");
+        if let Some(container) = self.inspect_container(&names.container).await? {
+            verify_owned(
+                &names.container,
+                container
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.labels.as_ref()),
+                tenant_id,
+            )?;
+            self.docker
+                .remove_container(
+                    &names.container,
+                    Some(
+                        RemoveContainerOptionsBuilder::default()
+                            .force(true)
+                            .v(false)
+                            .build(),
+                    ),
+                )
+                .await
+                .or_else(ignore_not_found)?;
+        }
+        self.detach_self(&names.network).await?;
+        if let Some(edge) = self.config.edge_container.as_deref() {
+            self.detach(edge, &names.network).await?;
+        }
+        self.docker
+            .remove_network(&names.network)
+            .await
+            .or_else(ignore_not_found)?;
+        Ok(())
     }
 
     async fn ensure_volume(
@@ -1391,6 +1491,17 @@ pub enum ProvisionerError {
         "STARMAIL_DOCKER_CELL_ACCESS=network requires the worker container name (STARMAIL_DOCKER_SELF_CONTAINER)"
     )]
     SelfContainerUnknown,
+    #[error("no free tenant subnet found in STARMAIL_TENANT_SUBNETS")]
+    NoFreeSubnet,
+}
+
+/// Docker refused a network because its subnet overlaps one in use.
+fn is_subnet_taken(error: &DockerError) -> bool {
+    matches!(
+        error,
+        DockerError::DockerResponseServerError { status_code: 400 | 403 | 409, message }
+            if message.contains("overlap")
+    )
 }
 
 /// Whether a network-disconnect error only means the worker was not
@@ -1450,6 +1561,20 @@ mod tests {
         assert!(!is_already_detached(&error(401, "unauthorized")));
     }
 
+    #[test]
+    fn an_overlapping_subnet_is_taken() {
+        let error = |status_code: u16, message: &str| DockerError::DockerResponseServerError {
+            status_code,
+            message: message.to_owned(),
+        };
+        assert!(is_subnet_taken(&error(
+            403,
+            "Pool overlaps with other one on this address space"
+        )));
+        assert!(!is_subnet_taken(&error(403, "forbidden")));
+        assert!(!is_subnet_taken(&error(500, "overlaps")));
+    }
+
     use super::*;
 
     fn config() -> DockerProvisionerConfig {
@@ -1468,6 +1593,7 @@ mod tests {
             public_url: CellPublicUrl::Disabled,
             mail_hostname: None,
             edge_container: None,
+            tenant_subnets: None,
         }
     }
 

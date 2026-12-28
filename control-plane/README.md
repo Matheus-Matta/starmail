@@ -933,6 +933,47 @@ control-plane-worker:9187`), which resolves to its Compose-network address.
 The worker also joins every tenant network, but the listener is not on those
 addresses, so a cell cannot reach it (R2).
 
+### Tenant network guard
+
+Docker keeps tenant networks apart from each other, but not from the host.
+A cell could otherwise reach the bridge gateway, any host service listening
+on all interfaces (in Docker Desktop, the Windows or macOS host through
+`host.docker.internal`), ports published there, and private networks the
+host routes to.
+
+- **One pool.** Tenant networks take a /28 each from
+  `STARMAIL_TENANT_SUBNETS` (Compose: `10.240.0.0/12`, room for 65,536
+  tenants). The first slot tried is spread by tenant id, and the next is
+  tried while Docker reports a subnet as taken. The Docker proxy refuses
+  any tenant network that is not on exactly one subnet of the pool.
+- **`netguard`** (`starmail-netguard`, same image) runs in the host's network
+  namespace with `NET_ADMIN` only. It keeps its own nftables table,
+  `inet starmail_netguard`, replaced atomically and re-applied every 30 s.
+  For traffic coming from the pool:
+  - to the host itself, only DNS and replies pass;
+  - to private, loopback, link-local, shared, multicast and reserved
+    addresses, only replies, DNS, the pool itself and
+    `STARMAIL_TENANT_EGRESS_ALLOW` pass;
+  - the public internet is untouched (cells send mail).
+
+  The pool itself stays open because the worker and the edge sit on each
+  tenant network; Docker still drops traffic between two tenant networks.
+  Docker's iptables rules and this table are evaluated independently, so
+  nothing Docker accepts gets past a drop here.
+- **Fails closed.** The table stays when the guard stops, and the worker
+  waits for a healthy guard before it starts (Compose `depends_on`).
+- **Existing networks.** A tenant network created before the pool existed
+  is moved at the tenant's next reconcile (provision, resume or credential
+  rotation): the cell container and the network are removed and created
+  again inside the pool, with the volumes kept. The cell is down for those
+  moments. Suspend and resume a tenant to move it on purpose.
+
+In production run the guard on every Docker host with cells, as the
+Compose service or as a host service (`starmail-netguard`, root or
+`CAP_NET_ADMIN`, with `nft` installed). `starmail-netguard print` shows the
+ruleset without applying it. Tenant networks are IPv4 only. If the host
+needs an IPv6 path into a cell network, extend the guard first.
+
 Useful commands:
 
 ```powershell
