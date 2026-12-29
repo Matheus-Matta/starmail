@@ -77,6 +77,9 @@ pub struct AppState {
     /// The images a cell upgrade may target, the default first (none until
     /// `with_cell_images`).
     pub cell_images: Arc<[String]>,
+    /// Cell data volumes are encrypted (`STARMAIL_CELL_ENCRYPTION=luks`):
+    /// report the cells that are not yet.
+    pub cell_encryption: bool,
 }
 
 impl AppState {
@@ -102,6 +105,7 @@ impl AppState {
             dns: crate::dns::DomainVerifier::AcceptAll,
             rate_limiter: None,
             cell_images: Arc::from(Vec::new()),
+            cell_encryption: false,
         }
     }
 
@@ -124,6 +128,7 @@ impl AppState {
             dns: crate::dns::DomainVerifier::AcceptAll,
             rate_limiter: None,
             cell_images: Arc::from(Vec::new()),
+            cell_encryption: false,
         }
     }
 
@@ -169,6 +174,11 @@ impl AppState {
 
     pub fn with_alertmanager_token(mut self, token: Option<String>) -> Self {
         self.alertmanager_token = token.map(Arc::from);
+        self
+    }
+
+    pub fn with_cell_encryption(mut self, enabled: bool) -> Self {
+        self.cell_encryption = enabled;
         self
     }
 

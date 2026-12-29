@@ -8025,3 +8025,35 @@ async fn cell_upgrades_canary_promote_halt_and_rollback() {
     worker.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Every purpose the worker stores a tenant secret under is allowed by
+/// the database (the mock provisioner never stores some of them).
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn every_tenant_secret_purpose_is_storable() {
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let tenant = h
+        .create_tenant("tenant-secret-purposes", "secret-purposes")
+        .await;
+    for purpose in [
+        "cell_admin",
+        starmail_control_plane::cell_tls::PURPOSE,
+        starmail_control_plane::cellcrypt::KEY_PURPOSE,
+    ] {
+        let sealed = h
+            .secrets
+            .seal(tenant.parse().unwrap(), purpose, b"x")
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO tenant_secrets (tenant_id, purpose, sealed) VALUES ($1::uuid, $2, $3)
+             ON CONFLICT (tenant_id, purpose) DO UPDATE SET sealed = EXCLUDED.sealed",
+        )
+        .bind(&tenant)
+        .bind(purpose)
+        .bind(&sealed)
+        .execute(&h.pool)
+        .await
+        .unwrap_or_else(|error| panic!("{purpose}: {error}"));
+    }
+}

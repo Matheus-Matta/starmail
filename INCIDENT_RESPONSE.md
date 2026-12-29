@@ -205,6 +205,20 @@ previous image automatically and the upgrade halts.
 4. Before retrying the release, reproduce the failure on a staging cell
    restored from the same safety backup.
 
+### Cell host lost, stolen or reimaged
+
+SEV2 when cell data volumes are encrypted (`STARMAIL_CELL_ENCRYPTION=luks`),
+SEV1 otherwise. The disk holds each tenant's mail in its own LUKS2 image
+whose key is only in the control-plane database, sealed under the master
+key: an image is useless without both. A running host holds open keys in
+kernel memory, so a host taken while running counts as compromised.
+
+1. Rotate the master key (control-plane/README.md, "Rotating the master
+   key") if the database or its backups may have gone too.
+2. Restore the affected tenants on a new host from their backups.
+3. A running host's theft or a plain volume: treat as data exposure and
+   notify the tenants.
+
 ### Credential stuffing against mail clients
 
 SEV2. Many failed logins (`StarMailTenantSignInFailures`, the edge's
@@ -342,6 +356,21 @@ before: its tenant's mail is likely down. Restore the cell's
 `pre_upgrade` safety backup (step 3 of
 [A cell upgrade goes wrong](#a-cell-upgrade-goes-wrong)). The alert
 clears once a later rollback or upgrade of that cell succeeds.
+
+### StarMailCellVolumeUnencrypted
+
+Cell encryption is on (`STARMAIL_CELL_ENCRYPTION=luks`) but some cells
+still have a plain data volume. The worker checks every minute and
+reconciles such cells: it stops the cell, copies its data into a new
+encrypted volume, removes the plaintext and starts it again.
+
+1. Worker log: `provision_tenant` failures naming `cellcrypt`; cellcrypt
+   log (`docker logs starmail-control-plane-cellcrypt-1`).
+2. `plaintext_present`: the worker always allows the move, so this means
+   another client; `foreign_mount`: something else is mounted on the
+   volume, investigate before touching it.
+3. Not enough space on the host for the copy: free some, the next
+   reconciliation retries.
 
 ### StarMailJobQueueLag
 

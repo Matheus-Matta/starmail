@@ -1041,6 +1041,47 @@ The edge-to-cell SMTP hop (port 25, inbound mail) stays plain on the
 tenant's private network: it carries no credentials, and the message is
 already public to the sender.
 
+### Encrypted cell volumes
+
+With `STARMAIL_CELL_ENCRYPTION=luks` each cell's mail is encrypted at rest
+with a key of its tenant's own (THREAT_MODEL.md, R6):
+
+- The worker keeps a random 256-bit key per tenant, sealed under the
+  master key in `tenant_secrets` (purpose `cell_volume_key`). No key is
+  ever written to a cell host's disk.
+- `starmail-cellcrypt` (`src/cellcrypt.rs`; Compose service `cellcrypt`,
+  `--profile encryption`) runs on the cell host, privileged, on the
+  internal docker-control network with `STARMAIL_CELLCRYPT_TOKEN`. For each
+  data volume it keeps a sparse LUKS2 image (aes-xts-plain64, 512-bit key)
+  of `STARMAIL_CELL_VOLUME_BYTES` (default 20 GiB; raising it grows images
+  on their next opening) in `/var/lib/starmail-cellcrypt`, and mounts its
+  ext4 filesystem over the Docker volume's directory. It touches only
+  volumes named like cell data volumes.
+- Before starting a cell, the worker sends the key to open its volume.
+  The cell is stopped while the volume opens; the directory underneath is
+  left empty and closed (mode 000). So a cell that Docker starts before
+  its volume is open (after a host reboot) fails instead of writing
+  plaintext. Every minute the worker reconciles active cells whose volume
+  is not mounted: it opens the volume and starts the cell again.
+- Turning encryption on moves existing cells: each one is stopped, its
+  data copied into a new encrypted volume, the plaintext removed and the
+  cell started again. On flash storage the removed blocks may linger until
+  the device reuses them.
+- A restore replaces the image with a fresh one. Deleting a tenant
+  unmounts its volume, erases the LUKS header's key slots, deletes the
+  image and the key: the data cannot be recovered (crypto-shredding).
+  Backups are encrypted separately (see "Backups").
+- Cells record `volumeEncryption: luks2` in their metadata; with
+  encryption on, `starmail_cell_volumes{encryption}` counts cells by state
+  and `StarMailCellVolumeUnencrypted` fires for a cell left plain.
+
+This protects mail on a host that is powered off, a disk removed or
+discarded, and a deleted tenant's data. While a host runs, the keys of its
+open volumes are in its kernel's memory. Encryption needs a Linux host
+with dm-crypt and loop devices, and the Docker volumes directory
+(`/var/lib/docker/volumes`) shared into the service (mount propagation
+`rshared`); rootless Docker is not supported.
+
 ### Cell upgrades
 
 Every cell is pinned to the image it runs (`tenants.cell_image`, set

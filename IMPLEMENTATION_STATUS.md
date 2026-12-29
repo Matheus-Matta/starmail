@@ -2078,3 +2078,77 @@ Validation:
 Remaining: per-tenant encryption at rest (R6), HA and cell placement with a
 shared rate-limit store, DNS restricted to configured resolvers, shipping
 the audit log on commit, external penetration test and licence review.
+
+## 2026-12-29 — Per-tenant encryption at rest (R6)
+
+- `starmail-cellcrypt` (`src/cellcrypt.rs`, new binary in the image; Compose
+  service `cellcrypt`, profile `encryption`): a privileged daemon on the cell
+  host, on the internal docker-control network behind a bearer token.
+  - It keeps one sparse LUKS2 image per cell data volume (aes-xts-plain64,
+    512-bit key).
+  - It opens the image with the key it is sent (on stdin, never on disk),
+    formats it on first use, grows it when asked, and mounts it over the
+    Docker volume's directory through `rshared` propagation.
+  - The directory underneath is left empty with mode 000, so a cell that
+    starts early cannot write plaintext.
+  - Plaintext is moved in when allowed.
+  - Volumes are closed, and destroyed by erasing the header's key slots
+    and deleting the image.
+  - It touches only volumes named like cell data volumes and refuses
+    foreign mounts.
+- Worker (`STARMAIL_CELL_ENCRYPTION=luks`, `STARMAIL_CELLCRYPT_URL`,
+  `STARMAIL_CELLCRYPT_TOKEN`, `STARMAIL_CELL_VOLUME_BYTES`):
+  - Keys: a random per-tenant key sealed in `tenant_secrets` (purpose
+    `cell_volume_key`, migration `0020`), deleted with the tenant.
+  - Opening: before a cell starts, its volume is opened with the cell
+    stopped. Offline backups open it first. A restore replaces it with a
+    fresh image. Deleting the tenant crypto-shreds it.
+  - Reboot recovery: every minute, active cells whose volume is not mounted
+    are reconciled. This covers a host reboot, and the move of existing
+    plaintext cells when encryption is turned on.
+  - Cells record `volumeEncryption: luks2`.
+  - Containers in a restart loop count as running when stopping.
+- API metric `starmail_cell_volumes{encryption}` (with encryption on) and
+  alert `StarMailCellVolumeUnencrypted`. Runbooks for that alert and for a
+  lost or stolen cell host.
+- Docs: README "Encrypted cell volumes", THREAT_MODEL R6 mitigated (a cell
+  host's disk), `.env.example`, compose.
+
+Validation:
+
+- `cellcrypt` unit tests (8), using a fake system that records commands:
+  - only data volume names are accepted;
+  - the key goes on stdin;
+  - formatting happens once, and reopening does not reformat;
+  - a wrong key is refused;
+  - migration needs permission and removes the plaintext;
+  - destroy erases and deletes;
+  - foreign mounts are left alone;
+  - mountinfo is parsed;
+  - the token is required.
+  Unit tests total 147.
+- Integration: a new test stores every secret purpose. The live run found
+  the purpose constraint missing `cell_volume_key`, which the mock
+  provisioner never stores. Full suite 21/21.
+- Probe on the Docker Desktop host (kernel 6.18 WSL2): dm-crypt, loop and
+  mount propagation into the Docker daemon all work.
+- promtool: the new alert is tested. Runbook check: 31 alerts.
+- Live `e2e_crypt`, 39/39: a plain phase (3) then a luks phase (36),
+  against real Stalwart cells and the mail edge:
+  - turning encryption on moved an existing plain cell into an encrypted
+    volume, with its earlier mail intact;
+  - a new cell was encrypted from the start;
+  - RocksDB's files are readable through the mount, but the image holds no
+    plaintext and starts with a LUKS header;
+  - the key is sealed in the database, and no key file is on the host;
+  - simulated reboot: with the volume closed and the cell started anyway,
+    nothing was written underneath. The worker reopened the volume and the
+    cell recovered in 40 s with its mail;
+  - an online backup and a restore into a fresh encrypted image worked;
+  - the metric showed every cell encrypted;
+  - deleting each tenant removed its image, its key and its mapping.
+- Mail E2E with encryption on: 28/28.
+
+Remaining: HA and cell placement with a shared rate-limit store, DNS
+restricted to configured resolvers, shipping the audit log on commit,
+external penetration test and licence review.

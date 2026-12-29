@@ -170,6 +170,15 @@ place and the test that holds it.
 - **E — container escape from a cell.** Cells run with all capabilities
   dropped except NET_BIND_SERVICE, no-new-privileges, a read-only root
   filesystem, noexec tmpfs, and memory, CPU and PID limits.
+- **I — a cell host's disk.** With `STARMAIL_CELL_ENCRYPTION=luks`, each
+  cell's data volume is a LUKS2 image keyed per tenant
+  (`starmail-cellcrypt`); keys are sealed in the database and sent to the
+  host only to open a volume. A powered-off or discarded disk, or a deleted
+  tenant's image, gives nothing without the database and the master key.
+  *Tests:* `cellcrypt` unit tests (name allow-list, key on stdin, no
+  reformat on reopening, wrong key, migration, crypto-shred, token); live
+  `e2e_crypt` (migration of a plain cell, no plaintext in the image, reboot
+  recovery without plaintext written, backup and restore, deletion).
 - **T/D — a bad cell image.** A new Stalwart image (compromised or just
   broken) reaches cells only through a cell upgrade. The image must be
   pinned to a tag or digest and listed in `STARMAIL_CELL_UPGRADE_IMAGES`,
@@ -239,7 +248,7 @@ Ranked by impact. Each is tracked until closed.
 | R3 | *Mitigated 2026-12-28.* The derivation root rotates with a grace period: what was issued under the previous root keeps working until it is retired, and retirement waits for its dependents (or is forced). Remaining: tenants must act to move their webhook secrets and SCIM tokens, and a leaked root stays useful until it is retired. | Notify tenant administrators of secrets to rotate (console banner, webhook event). |
 | R4 | *Mitigated 2026-12-28.* The API meters requests per address, per token, for expensive operations, and failed authentications per address (`429` with `Retry-After`). Remaining: budgets are per process (multiplied by replicas, lost on restart), and a token that has not yet authenticated is refused from an address that has spent its failure budget, until it refills. | A shared budget store (Postgres or Redis) when the API runs as several replicas. |
 | R5 | *Mitigated 2026-12-28.* Tenant networks come from one pool that `starmail-netguard` (nftables, host network namespace) keeps away from the host and private networks, except DNS and replies; the Docker proxy refuses tenant networks outside the pool. Remaining: DNS to private resolvers stays open, the guard must run on every cell host, and IPv6 is not guarded (tenant networks are IPv4 only). | Restrict DNS to the configured resolvers; alert when a cell host runs without the guard. |
-| R6 | Mail data is not encrypted per tenant at rest in running cells; volume destruction is the erasure. | Per-tenant volume encryption (Phase 6). |
+| R6 | *Mitigated 2026-12-29.* With `STARMAIL_CELL_ENCRYPTION=luks`, each cell's data volume is a LUKS2 image keyed by a random per-tenant key sealed in the database, never on the host's disk; a cell cannot write plaintext before its volume is open; deleting a tenant erases its header and key (crypto-shredding). Remaining: while a host runs, its open volumes' keys are in kernel memory; the key passes over the internal docker-control network in plain HTTP; cellcrypt is privileged; no integrity protection (dm-integrity) against an attacker who writes to the disk. | TLS between worker and cellcrypt; authenticated encryption (dm-integrity) when its write cost is acceptable. |
 | R7 | *Closed 2026-12-28.* The edge pins each cell's certificate (SHA-256, recorded when the worker installs the cell's own key) and withholds logins from any other server. The SMTP hop carries no credentials and stays plain on the private network. | — |
 | R8 | *Mitigated 2026-12-28.* The worker ships the audit log in signed, chained segments to a bucket with S3 Object Lock (Compliance mode), checking each lock. Remaining: events not shipped yet (at most one interval, 5 minutes by default) can still be rewritten by a superuser, and verification must read each segment's original version. | Ship on commit (logical replication) to close the window; scheduled verification against the archive. |
 | R9 | No external penetration test or independent licence review yet. | Phase 6 exit criterion. |

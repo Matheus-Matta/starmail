@@ -107,6 +107,33 @@ tests:
                 image they ran before; their tenants' mail is likely down.
                 Restore the cell's pre_upgrade safety backup.
 
+  # Encryption at rest: a plain cell is moved in within 30 minutes.
+  - interval: 5m
+    input_series:
+      - series: 'starmail_cell_volumes{encryption="none"}'
+        values: "2 2 2 2 2 2 2 2 2 0"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: StarMailCellVolumeUnencrypted
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: StarMailCellVolumeUnencrypted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              audience: platform
+              encryption: none
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellvolumeunencrypted
+              summary: Cells still keep their mail unencrypted
+              description: >-
+                2 cell(s) have a plain data volume although cell
+                encryption is on. The worker moves each into an encrypted volume
+                on its next reconciliation; check the worker and cellcrypt logs.
+      - eval_time: 45m
+        alertname: StarMailCellVolumeUnencrypted
+        exp_alerts: []
+
   # Job queue: lag, stall and failures.
   - interval: 1m
     input_series:

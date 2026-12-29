@@ -348,6 +348,11 @@ pub struct DockerProvisionerConfig {
     /// which `starmail-netguard` keeps away from the host. Unset, Docker
     /// picks the addresses and no guard can tell tenant traffic apart.
     pub tenant_subnets: Option<crate::netguard::TenantSubnets>,
+    /// `STARMAIL_CELL_ENCRYPTION=luks`: cell data volumes are encrypted per
+    /// tenant by `starmail-cellcrypt` (`STARMAIL_CELLCRYPT_URL`,
+    /// `STARMAIL_CELLCRYPT_TOKEN`, `STARMAIL_CELL_VOLUME_BYTES`). `off`
+    /// (default) leaves them plain.
+    pub cell_crypt: Option<crate::cellcrypt::CellCryptConfig>,
 }
 
 impl Config {
@@ -415,6 +420,29 @@ impl Config {
                 .ok()
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty()),
+            cell_crypt: match optional("STARMAIL_CELL_ENCRYPTION", "off").as_str() {
+                "off" => None,
+                "luks" => {
+                    let url = optional("STARMAIL_CELLCRYPT_URL", "");
+                    if !(url.starts_with("http://") || url.starts_with("https://")) {
+                        return Err(ConfigError::Invalid("STARMAIL_CELLCRYPT_URL"));
+                    }
+                    let token = optional("STARMAIL_CELLCRYPT_TOKEN", "");
+                    if !valid_token(&token) {
+                        return Err(ConfigError::Invalid("STARMAIL_CELLCRYPT_TOKEN"));
+                    }
+                    let volume_bytes = parse("STARMAIL_CELL_VOLUME_BYTES", "21474836480")?;
+                    if !crate::cellcrypt::CellCryptConfig::volume_bytes_valid(volume_bytes) {
+                        return Err(ConfigError::Invalid("STARMAIL_CELL_VOLUME_BYTES"));
+                    }
+                    Some(crate::cellcrypt::CellCryptConfig {
+                        url,
+                        token,
+                        volume_bytes,
+                    })
+                }
+                _ => return Err(ConfigError::Invalid("STARMAIL_CELL_ENCRYPTION")),
+            },
             tenant_subnets: match optional("STARMAIL_TENANT_SUBNETS", "").trim() {
                 "" => None,
                 value => Some(
@@ -1081,6 +1109,7 @@ mod tests {
             mail_hostname: None,
             edge_container: None,
             tenant_subnets: None,
+            cell_crypt: None,
         }
     }
 

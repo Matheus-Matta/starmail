@@ -82,6 +82,18 @@ groups:
             image they ran before; their tenants' mail is likely down.
             Restore the cell's pre_upgrade safety backup.
 
+      - alert: StarMailCellVolumeUnencrypted
+        expr: starmail_cell_volumes{encryption="none"} > 0
+        for: 30m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellvolumeunencrypted
+          summary: Cells still keep their mail unencrypted
+          description: >-
+            {{ $value }} cell(s) have a plain data volume although cell
+            encryption is on. The worker moves each into an encrypted volume
+            on its next reconciliation; check the worker and cellcrypt logs.
+
       - alert: StarMailJobQueueLag
         expr: starmail_jobs_oldest_pending_age_seconds > 600
         for: 10m

@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::{
     cell_admin::ONLINE_BACKUP_DIR,
+    cellcrypt::{CellCryptClient, Owner},
     config::{CellAccess, CellPublicUrl, DockerProvisionerConfig, ProvisionerMode},
 };
 
@@ -134,7 +135,18 @@ pub const MOCK_IMAGE: &str = "mock";
 pub struct DockerProvisioner {
     docker: Docker,
     config: DockerProvisionerConfig,
+    /// Encrypts data volumes (`STARMAIL_CELL_ENCRYPTION=luks`).
+    crypt: Option<CellCryptClient>,
 }
+
+/// A tenant's data volume key (`cellcrypt::KEY_PURPOSE`).
+pub type VolumeKey = [u8; 32];
+
+/// The cell's user owns a new encrypted filesystem.
+const CELL_OWNER: Owner = Owner {
+    uid: STALWART_UID as u32,
+    gid: STALWART_UID as u32,
+};
 
 #[derive(Debug, Clone)]
 pub struct CellRuntime {
@@ -152,9 +164,15 @@ struct ResourceNames {
 
 impl DockerProvisioner {
     fn connect(config: DockerProvisionerConfig) -> Result<Self, ProvisionerError> {
+        let crypt = config
+            .cell_crypt
+            .clone()
+            .map(CellCryptClient::new)
+            .transpose()?;
         Ok(Self {
             docker: Docker::connect_with_defaults()?,
             config,
+            crypt,
         })
     }
 
@@ -167,6 +185,7 @@ impl DockerProvisioner {
         slug: &str,
         admin_secret: &str,
         image: &str,
+        volume_key: Option<&VolumeKey>,
     ) -> Result<CellRuntime, ProvisionerError> {
         let names = self.names(tenant_id);
         let labels = resource_labels(tenant_id);
@@ -214,6 +233,17 @@ impl DockerProvisioner {
             }
             None => true,
         };
+        // An encrypted volume is opened (created, or after a host reboot)
+        // with the cell stopped, never under a running one.
+        if let Some(crypt) = &self.crypt {
+            let key = volume_key.ok_or(ProvisionerError::VolumeKeyMissing)?;
+            if !crypt.state(&names.data_volume).await?.mounted {
+                self.stop_if_running(&names.container).await?;
+            }
+            crypt
+                .open(&names.data_volume, key, CELL_OWNER, true, false)
+                .await?;
+        }
 
         let published =
             self.config.public_url == CellPublicUrl::Published && self.config.publish_admin_port;
@@ -263,7 +293,54 @@ impl DockerProvisioner {
                 container = self.start_until_ready(&names).await?;
             }
         }
-        self.runtime(&names, image, container, &spec_hash)
+        let mut runtime = self.runtime(&names, image, container, &spec_hash)?;
+        if self.crypt.is_some() {
+            runtime.metadata["volumeEncryption"] = serde_json::json!("luks2");
+        }
+        Ok(runtime)
+    }
+
+    /// Whether data volumes are encrypted (a volume key is needed).
+    pub fn encrypts_volumes(&self) -> bool {
+        self.crypt.is_some()
+    }
+
+    /// The tenant's data volume name.
+    pub fn data_volume(&self, tenant_id: Uuid) -> String {
+        self.names(tenant_id).data_volume
+    }
+
+    /// The encrypted data volumes and whether each is mounted; `None`
+    /// without encryption.
+    pub async fn volume_states(
+        &self,
+    ) -> Result<
+        Option<std::collections::BTreeMap<String, crate::cellcrypt::VolumeState>>,
+        ProvisionerError,
+    > {
+        match &self.crypt {
+            Some(crypt) => Ok(Some(crypt.list().await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Opens the tenant's encrypted data volume if it is not (after a host
+    /// reboot), for work on a stopped cell such as an offline backup. The
+    /// cell must be stopped.
+    pub async fn open_volume(
+        &self,
+        tenant_id: Uuid,
+        volume_key: Option<&VolumeKey>,
+    ) -> Result<(), ProvisionerError> {
+        let Some(crypt) = &self.crypt else {
+            return Ok(());
+        };
+        let key = volume_key.ok_or(ProvisionerError::VolumeKeyMissing)?;
+        let names = self.names(tenant_id);
+        crypt
+            .open(&names.data_volume, key, CELL_OWNER, true, false)
+            .await?;
+        Ok(())
     }
 
     async fn start_until_ready(
@@ -349,6 +426,13 @@ impl DockerProvisioner {
             match self.docker.inspect_volume(volume).await {
                 Ok(found) => {
                     verify_owned(volume, Some(&found.labels), tenant_id)?;
+                    // Unmount, then erase the image's key slots and delete
+                    // it: the data cannot be recovered after this.
+                    if volume == &names.data_volume
+                        && let Some(crypt) = &self.crypt
+                    {
+                        crypt.destroy(volume).await?;
+                    }
                     self.docker
                         .remove_volume(
                             volume,
@@ -713,12 +797,14 @@ impl DockerProvisioner {
     /// An online backup (`ArchiveFormat::StalwartBackup`) is not unpacked
     /// into the volume: a one-off container of the cell image, without
     /// network, runs Stalwart's own offline restore into the empty volume.
+    #[allow(clippy::too_many_arguments)]
     pub async fn replace_data(
         &self,
         tenant_id: Uuid,
         slug: &str,
         admin_secret: &str,
         image: &str,
+        volume_key: Option<&VolumeKey>,
         format: ArchiveFormat,
         archive: impl futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static,
     ) -> Result<(), ProvisionerError> {
@@ -747,6 +833,10 @@ impl DockerProvisioner {
         match self.docker.inspect_volume(&names.data_volume).await {
             Ok(found) => {
                 verify_owned(&names.data_volume, Some(&found.labels), tenant_id)?;
+                // The old data's image goes with it.
+                if let Some(crypt) = &self.crypt {
+                    crypt.destroy(&names.data_volume).await?;
+                }
                 self.docker
                     .remove_volume(
                         &names.data_volume,
@@ -766,6 +856,12 @@ impl DockerProvisioner {
             .await?;
         self.ensure_volume(&names.data_volume, tenant_id, &labels)
             .await?;
+        if let Some(crypt) = &self.crypt {
+            let key = volume_key.ok_or(ProvisionerError::VolumeKeyMissing)?;
+            crypt
+                .open(&names.data_volume, key, CELL_OWNER, false, true)
+                .await?;
+        }
         let public_url = self.config.public_url.templated(slug, tenant_id);
         let spec_hash = self.spec_hash(&names, image, admin_secret, public_url.as_deref());
         let published =
@@ -1252,12 +1348,11 @@ impl DockerProvisioner {
         let Some(container) = self.inspect_container(container_name).await? else {
             return Ok(());
         };
-        if container
-            .state
-            .as_ref()
-            .and_then(|state| state.running)
-            .unwrap_or(false)
-        {
+        // A cell in a restart loop counts as running: Docker would start it
+        // again in the middle of what the caller does next.
+        if container.state.as_ref().is_some_and(|state| {
+            state.running.unwrap_or(false) || state.restarting.unwrap_or(false)
+        }) {
             self.docker
                 .stop_container(
                     container_name,
@@ -1517,6 +1612,10 @@ pub enum ProvisionerError {
         "STARMAIL_DOCKER_CELL_ACCESS=network requires the worker container name (STARMAIL_DOCKER_SELF_CONTAINER)"
     )]
     SelfContainerUnknown,
+    #[error("the cell's data volume is encrypted but no volume key was given")]
+    VolumeKeyMissing,
+    #[error("{0}")]
+    CellCrypt(#[from] crate::cellcrypt::ClientError),
     #[error("no free tenant subnet found in STARMAIL_TENANT_SUBNETS")]
     NoFreeSubnet,
 }
@@ -1620,6 +1719,7 @@ mod tests {
             mail_hostname: None,
             edge_container: None,
             tenant_subnets: None,
+            cell_crypt: None,
         }
     }
 
@@ -1628,6 +1728,7 @@ mod tests {
         let provisioner = DockerProvisioner {
             docker: Docker::connect_with_defaults().unwrap(),
             config: config(),
+            crypt: None,
         };
         let tenant = Uuid::parse_str("018f22d2-83f0-7c2b-9f73-846c52da9068").unwrap();
         let names = provisioner.names(tenant);

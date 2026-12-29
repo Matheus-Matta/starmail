@@ -362,6 +362,9 @@ impl Worker {
                 if let Err(error) = self.schedule_reconciliation().await {
                     warn!(%error, "account reconciliation scheduling failed");
                 }
+                if let Err(error) = self.schedule_volume_unlocks().await {
+                    warn!(%error, "encrypted volume check failed");
+                }
                 if let Err(error) = self.schedule_backups().await {
                     warn!(%error, "backup scheduling failed");
                 }
@@ -493,6 +496,63 @@ impl Worker {
         .rows_affected();
         if scheduled > 0 {
             info!(scheduled, "scheduled tenant usage collection");
+        }
+        Ok(())
+    }
+
+    /// With encrypted volumes: reconcile every active cell whose data volume
+    /// is not mounted, after a host reboot (the cell cannot run until it is
+    /// opened) or when encryption was just turned on (its plaintext is
+    /// moved in). The reconciliation stops the cell, opens the volume and
+    /// starts the cell again.
+    async fn schedule_volume_unlocks(&self) -> Result<(), WorkerError> {
+        let Provisioner::Docker(docker) = &self.provisioner else {
+            return Ok(());
+        };
+        let Some(volumes) = docker.volume_states().await? else {
+            return Ok(());
+        };
+        let tenants: Vec<Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT t.id FROM tenants t
+            JOIN cells c ON c.tenant_id = t.id AND c.provider = 'docker' AND c.status = 'ready'
+            WHERE t.status = 'active'
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let locked: Vec<Uuid> = tenants
+            .into_iter()
+            .filter(|tenant| {
+                !volumes
+                    .get(&docker.data_volume(*tenant))
+                    .is_some_and(|state| state.mounted)
+            })
+            .collect();
+        if locked.is_empty() {
+            return Ok(());
+        }
+        let scheduled = sqlx::query(
+            r#"
+            INSERT INTO jobs (id, tenant_id, kind)
+            SELECT gen_random_uuid(), t, 'provision_tenant'
+            FROM unnest($1::uuid[]) AS t
+            WHERE NOT EXISTS (
+                SELECT 1 FROM jobs j
+                WHERE j.tenant_id = t AND j.kind = 'provision_tenant'
+                  AND j.status IN ('pending', 'running')
+            )
+            "#,
+        )
+        .bind(&locked)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if scheduled > 0 {
+            warn!(
+                scheduled,
+                "cells with a closed or unencrypted data volume queued for reconciliation"
+            );
         }
         Ok(())
     }
@@ -695,7 +755,10 @@ impl Worker {
         purge_trash: bool,
         sso: Option<&SsoConfig>,
     ) -> Result<CellRuntime, WorkerError> {
-        let mut runtime = docker.ensure_tenant(tenant_id, slug, secret, image).await?;
+        let volume_key = self.volume_key(docker, tenant_id).await?;
+        let mut runtime = docker
+            .ensure_tenant(tenant_id, slug, secret, image, volume_key.as_ref())
+            .await?;
         // Short-lived management tokens: the cell reads the token settings
         // at start, so a change is followed by a restart (which may move the
         // published port, hence the new runtime).
@@ -711,7 +774,9 @@ impl Worker {
         }
         if restart {
             docker.restart_tenant(tenant_id).await?;
-            runtime = docker.ensure_tenant(tenant_id, slug, secret, image).await?;
+            runtime = docker
+                .ensure_tenant(tenant_id, slug, secret, image, volume_key.as_ref())
+                .await?;
         }
         // The mail policy is cell configuration too: a new or resumed cell
         // gets the current one before it is ready.
@@ -749,6 +814,56 @@ impl Worker {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// The tenant's data volume key when volumes are encrypted, created on
+    /// first use and kept sealed under the master key. Concurrent creators
+    /// converge on whichever row is inserted first.
+    async fn volume_key(
+        &self,
+        docker: &DockerProvisioner,
+        tenant_id: Uuid,
+    ) -> Result<Option<crate::provisioner::VolumeKey>, WorkerError> {
+        if !docker.encrypts_volumes() {
+            return Ok(None);
+        }
+        let load = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT sealed FROM tenant_secrets WHERE tenant_id = $1 AND purpose = $2",
+            )
+            .bind(tenant_id)
+            .bind(crate::cellcrypt::KEY_PURPOSE)
+            .fetch_optional(&self.pool)
+            .await
+        };
+        let sealed = match load().await? {
+            Some(sealed) => sealed,
+            None => {
+                let mut key = [0_u8; 32];
+                getrandom::fill(&mut key).map_err(|_| WorkerError::DependencyNotReady)?;
+                let sealed = self
+                    .secrets
+                    .seal(tenant_id, crate::cellcrypt::KEY_PURPOSE, &key)?;
+                sqlx::query(
+                    "INSERT INTO tenant_secrets (tenant_id, purpose, sealed)
+                     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                )
+                .bind(tenant_id)
+                .bind(crate::cellcrypt::KEY_PURPOSE)
+                .bind(&sealed)
+                .execute(&self.pool)
+                .await?;
+                load().await?.ok_or(WorkerError::DependencyNotReady)?
+            }
+        };
+        let key = self
+            .secrets
+            .open(tenant_id, crate::cellcrypt::KEY_PURPOSE, &sealed)?;
+        let key: crate::provisioner::VolumeKey = key
+            .as_slice()
+            .try_into()
+            .map_err(|_| WorkerError::DependencyNotReady)?;
+        Ok(Some(key))
     }
 
     /// The tenant cell's TLS identity, created on first use. Concurrent
@@ -1087,8 +1202,9 @@ impl Worker {
         let runtime = match &self.provisioner {
             Provisioner::Docker(docker) => {
                 let image = self.cell_image(job.tenant_id).await?;
+                let volume_key = self.volume_key(docker, job.tenant_id).await?;
                 let mut runtime = docker
-                    .ensure_tenant(job.tenant_id, &slug, &secret, &image)
+                    .ensure_tenant(job.tenant_id, &slug, &secret, &image, volume_key.as_ref())
                     .await?;
                 // The recreated container keeps its registry, and with it
                 // the certificate: the pin stays with the cell.
@@ -1369,6 +1485,10 @@ impl Worker {
                 } else {
                     let copy = async {
                         docker.stop_tenant(tenant_id).await?;
+                        // After a host reboot the volume may not be open yet:
+                        // the copy would read the empty directory beneath.
+                        let volume_key = self.volume_key(docker, tenant_id).await?;
+                        docker.open_volume(tenant_id, volume_key.as_ref()).await?;
                         let archive = docker.data_archive(tenant_id).await?;
                         futures_util::pin_mut!(archive);
                         while let Some(block) =
@@ -1750,8 +1870,17 @@ impl Worker {
                     }
                 });
                 let image = self.cell_image(job.tenant_id).await?;
+                let volume_key = self.volume_key(docker, job.tenant_id).await?;
                 docker
-                    .replace_data(job.tenant_id, &slug, &secret, &image, format, archive)
+                    .replace_data(
+                        job.tenant_id,
+                        &slug,
+                        &secret,
+                        &image,
+                        volume_key.as_ref(),
+                        format,
+                        archive,
+                    )
                     .await?;
                 // Tokens the old store issued mean nothing to the restored one.
                 self.tokens

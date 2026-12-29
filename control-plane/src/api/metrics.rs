@@ -310,6 +310,25 @@ async fn database_metrics(state: &AppState, out: &mut String) -> Result<(), sqlx
     for (image, count) in &images {
         family.sample(&[("image", image)], *count as f64);
     }
+    if state.cell_encryption {
+        let (encrypted, plain): (i64, i64) = sqlx::query_as(
+            r#"
+            SELECT count(*) FILTER (WHERE c.metadata->>'volumeEncryption' = 'luks2'),
+                   count(*) FILTER (WHERE c.metadata->>'volumeEncryption' IS DISTINCT FROM 'luks2')
+            FROM tenants t JOIN cells c ON c.tenant_id = t.id AND c.provider = 'docker'
+            WHERE t.status IN ('active', 'suspended')
+            "#,
+        )
+        .fetch_one(pool)
+        .await?;
+        let mut family = Family::gauge(
+            &mut body,
+            "starmail_cell_volumes",
+            "Tenant cells by data volume encryption (reported with STARMAIL_CELL_ENCRYPTION=luks).",
+        );
+        family.sample(&[("encryption", "luks2")], encrypted as f64);
+        family.sample(&[("encryption", "none")], plain as f64);
+    }
     let upgrades: Vec<(String, i64)> =
         sqlx::query_as("SELECT status, count(*) FROM cell_upgrades GROUP BY status")
             .fetch_all(pool)

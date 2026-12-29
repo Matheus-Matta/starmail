@@ -18,6 +18,13 @@ x-control-plane-environment: &control-plane-environment
   # upgrade may target, comma separated; docker-proxy allows them too.
   STARMAIL_DOCKER_IMAGE: ${STARMAIL_CELL_IMAGE:-starmail/stalwart-oss:1.3.2}
   STARMAIL_CELL_UPGRADE_IMAGES: ${STARMAIL_CELL_UPGRADE_IMAGES:-}
+  # Per-tenant encryption at rest of cell data (control-plane/README.md,
+  # "Encrypted cell volumes"): `luks` with the cellcrypt service below
+  # (`--profile encryption`), `off` to keep volumes plain.
+  STARMAIL_CELL_ENCRYPTION: ${STARMAIL_CELL_ENCRYPTION:-off}
+  STARMAIL_CELLCRYPT_URL: http://cellcrypt:7300
+  STARMAIL_CELLCRYPT_TOKEN: ${STARMAIL_CELLCRYPT_TOKEN:-dev-cellcrypt-token-change-me-000000000000000}
+  STARMAIL_CELL_VOLUME_BYTES: ${STARMAIL_CELL_VOLUME_BYTES:-21474836480}
   # dns (default) or accept-all (development only, never with OIDC).
   STARMAIL_DOMAIN_VERIFICATION: ${STARMAIL_DOMAIN_VERIFICATION:-dns}
   # Development only: let webhooks target http:// and private addresses
@@ -213,6 +220,43 @@ services:
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  # Encrypts each cell's data volume with its tenant's key: a LUKS2 image
+  # per volume, opened with a key the worker sends (sealed in the database,
+  # never on this host's disk) and mounted over the Docker volume's
+  # directory (control-plane/src/cellcrypt.rs). Privileged: it drives
+  # dm-crypt, loop devices and mounts in the host's mount namespace.
+  # Reachable only on the internal docker-control network, with a token.
+  # Mounts and mappings outlive the container; a host reboot closes them and
+  # the worker opens them again.
+  cellcrypt:
+    image: starmail/control-plane:dev
+    build:
+      context: ./control-plane
+    profiles: ["encryption"]
+    entrypoint: ["/usr/local/bin/starmail-cellcrypt"]
+    user: "0:0"
+    privileged: true
+    environment:
+      STARMAIL_CELLCRYPT_BIND: 0.0.0.0:7300
+      STARMAIL_CELLCRYPT_TOKEN: ${STARMAIL_CELLCRYPT_TOKEN:-dev-cellcrypt-token-change-me-000000000000000}
+      STARMAIL_DOCKER_RESOURCE_PREFIX: starmail
+      RUST_LOG: starmail_control_plane=info
+      RUST_LOG_FORMAT: json
+    volumes:
+      - type: bind
+        source: /var/lib/docker/volumes
+        target: /volumes
+        bind:
+          propagation: rshared
+      - /var/lib/starmail-cellcrypt:/store
+    networks: [docker-control]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7300/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
   # Keeps tenant networks away from the host: an nftables table in the
