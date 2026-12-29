@@ -1,0 +1,2 @@
+# Workers of the single-instance deployment.
+- targets: ["control-plane-worker:9187"]

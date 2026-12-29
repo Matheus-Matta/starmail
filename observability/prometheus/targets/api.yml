@@ -1,0 +1,2 @@
+# API replicas of the single-instance deployment.
+- targets: ["control-plane-api:8088"]

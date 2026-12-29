@@ -21,8 +21,22 @@ groups:
           runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcontrolplanedown
           summary: The control plane API is not answering metrics scrapes
           description: >-
-            Prometheus cannot scrape {{ $labels.instance }}. Tenant
-            administration, login discovery and SCIM are unavailable.
+            Prometheus cannot scrape {{ $labels.instance }}. With one API
+            replica, tenant administration, login discovery and SCIM are
+            unavailable; with several, the others carry on without
+            redundancy.
+
+      - alert: StarMailRateLimitStoreFailing
+        expr: sum by (job, instance) (increase(starmail_rate_limit_store_errors_total[5m])) > 0
+        for: 5m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailratelimitstorefailing
+          summary: An API replica cannot use the shared rate-limit store
+          description: >-
+            {{ $labels.instance }} meters requests with budgets of its own
+            while the store fails: with several replicas the limits
+            multiply until it answers again.
 
       - alert: StarMailWorkerDown
         expr: up{job="starmail-worker"} == 0

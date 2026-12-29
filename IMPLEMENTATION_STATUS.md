@@ -2152,3 +2152,95 @@ Validation:
 Remaining: HA and cell placement with a shared rate-limit store, DNS
 restricted to configured resolvers, shipping the audit log on commit,
 external penetration test and licence review.
+
+## 2026-12-29 — High availability of the control plane, shared rate limits (R4)
+
+- Shared rate-limit budgets (migration `0021`):
+  - The buckets live in unlogged Postgres tables. `rate_limit_take` takes
+    from all of a request's buckets atomically: rows are locked in one
+    order, time comes from the database clock, and nothing is taken if
+    any bucket refuses. The failed-authentication guard is skipped for
+    known-good tokens. `rate_limit_spend` records a `401`.
+  - Every API replica spends the same budgets, and restarts forget
+    nothing.
+  - If the store fails, the replica meters with its own buckets and
+    counts `starmail_rate_limit_store_errors_total`. Warning alert
+    `StarMailRateLimitStoreFailing`, with a runbook.
+  - Configured with `STARMAIL_RATE_LIMIT_STORE`: `postgres` (default) or
+    `memory`.
+  - The worker prunes buckets once they are full again.
+- Several workers:
+  - The periodic tasks run under one advisory lock. A run is claimed in
+    `worker_task_runs`, so each task runs once per interval across the
+    fleet. The lock transaction writes nothing, and a dead worker
+    releases the lock with its connection.
+  - The worker id defaults to the host name plus a random suffix, so
+    replicas never share leases.
+  - Removing a tenant network detaches everything still attached to it:
+    every worker and the edge.
+- `compose.ha.yml`:
+  - a second API replica and a second worker;
+  - `api-gateway` (nginx 1.28, `127.0.0.1:8089`), which fails over between
+    the replicas. It overwrites `X-Forwarded-For` and is the only proxy
+    trusted, at a fixed address on its own network;
+  - the edge reads its routes through the gateway;
+  - Prometheus targets list every replica (`targets/` and `targets-ha/`
+    through file_sd), so a dead replica shows as down.
+  - `check-pins` covers the overlay.
+- Docs:
+  - README "High availability", and the rewritten "Rate limits";
+  - THREAT_MODEL R4 (budgets shared);
+  - the StarMailControlPlaneDown and StarMailWorkerDown runbooks, for
+    replicas;
+  - `.env.example` and compose.
+
+Validation:
+
+- Unit tests 147, routes 1, clippy and fmt clean.
+- Integration 23/23, with two new tests:
+  - two routers on one database share the token budget, and 12
+    concurrent requests over both admit exactly 6. Failures on one block
+    the address on the other, a known-good token still passes, and the
+    memory store stays per process;
+  - three workers process a tenant, a domain and 6 mailboxes with every
+    job run once. Three workers starting together schedule usage
+    collection once, and one of them ran every periodic task.
+- promtool: rules and the new alert pass, and the config passes with
+  either target set. Runbook check: 32 alerts. Licence gate passes.
+- Live `e2e_ha` against the HA overlay, with real Stalwart cells and the
+  mail edge:
+  - the gateway spread one token's requests over both replicas, which
+    admitted one budget between them (120/m) and refused on the other
+    path right after;
+  - failed sign-ins through the gateway blocked the client's address on
+    replica 1, counted by client address and not by the gateway;
+  - mail went in and out over IMAP through the edge, which reads its
+    routes through the gateway;
+  - with replica 1 stopped, reads and writes went through the gateway;
+  - a worker killed in the middle of provisioning left its job to the
+    other worker after the lease (352 s: 300 s lease plus the
+    one-minute recovery). The tenant was provisioned once, and the
+    survivor took over the periodic tasks;
+  - after the restart, new mailboxes and mail worked;
+  - deleting the tenant removed its network, which had both workers and
+    the edge attached.
+  - Result: two full runs (29 checks each; one killed worker 2, the
+    other worker 1) passed every check except one rate-limit check each.
+    Both failures came from the test topology. In run 1 the check was too
+    strict about refill timing. In run 2, after its restart, replica 1's
+    published port saw the host at another address than the gateway did.
+    The check now compares through the gateway, and also checks that both
+    replicas refused (their own counters). The rate-limit part then passed
+    14/14.
+
+Not covered yet:
+
+- Postgres is still a single instance in Compose; use a managed or
+  replicated one in production.
+- Cell metrics are discovered through the first worker.
+- Cells, docker-proxy, cellcrypt and the edge share one host: placing
+  cells on several hosts is the next step.
+
+Remaining: cell placement across hosts, DNS restricted to configured
+resolvers, shipping the audit log on commit, external penetration test
+and licence review.

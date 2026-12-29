@@ -73,7 +73,8 @@ impl Harness {
                mailboxes, domains, tenant_secrets, tenant_quotas, usage_samples,
                webhook_deliveries, webhook_endpoints, scim_tokens, alerts, mail_migrations,
                platform_secrets, audit_signing_keys, legal_holds, backups, audit_archive_segments,
-               cell_upgrade_cells, cell_upgrades, tenants
+               cell_upgrade_cells, cell_upgrades, worker_task_runs, rate_limit_buckets,
+               rate_limit_known_good, tenants
                RESTART IDENTITY CASCADE"#,
         )
         .execute(&pool)
@@ -7314,6 +7315,7 @@ async fn requests_are_rate_limited_per_token_address_and_failure() {
                 expensive: Rate::parse("2/m").unwrap(),
                 auth_failures: Rate::parse("3/m").unwrap(),
                 trusted_proxies: Vec::new(),
+                shared: true,
             })),
     );
     let send = |token: &str, uri: &str| {
@@ -8055,5 +8057,233 @@ async fn every_tenant_secret_purpose_is_storable() {
         .execute(&h.pool)
         .await
         .unwrap_or_else(|error| panic!("{purpose}: {error}"));
+    }
+}
+
+/// HA: two API replicas on one database spend the same budgets; with the
+/// per-process store they do not.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn rate_limit_budgets_are_shared_by_api_replicas() {
+    use starmail_control_plane::rate_limit::{Rate, RateLimitConfig};
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let replica = |shared: bool| {
+        let auth = Authenticator::Dev {
+            admin_token: Arc::from(ADMIN),
+            actor_tokens: Arc::from(vec![(ACME_ADMIN.to_owned(), "oidc|acme-admin".to_owned())]),
+        };
+        api::router(
+            AppState::with_auth(h.pool.clone(), auth, h.secrets.clone()).with_rate_limits(Some(
+                RateLimitConfig {
+                    per_ip: Rate::parse("100/m").unwrap(),
+                    per_token: Rate::parse("6/m").unwrap(),
+                    expensive: Rate::parse("2/m").unwrap(),
+                    auth_failures: Rate::parse("4/m").unwrap(),
+                    trusted_proxies: Vec::new(),
+                    shared,
+                },
+            )),
+        )
+    };
+    let send = |app: &axum::Router, token: &str| {
+        let app = app.clone();
+        let request = Request::builder()
+            .uri("/v1/me")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let body = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+            (
+                status,
+                body["error"]["details"]["scope"]
+                    .as_str()
+                    .map(str::to_owned),
+            )
+        }
+    };
+    let (a, b) = (replica(true), replica(true));
+
+    // Per token: six requests between the two replicas, then both refuse.
+    for index in 0..6 {
+        let app = if index % 2 == 0 { &a } else { &b };
+        assert_eq!(send(app, ADMIN).await.0, StatusCode::OK, "request {index}");
+    }
+    for app in [&a, &b] {
+        assert_eq!(
+            send(app, ADMIN).await,
+            (StatusCode::TOO_MANY_REQUESTS, Some("token".to_owned()))
+        );
+    }
+    // Concurrent requests on both replicas never overspend: of 12 at once
+    // with a fresh token, exactly six are admitted.
+    let mut racing = Vec::new();
+    for index in 0..12 {
+        let app = if index % 2 == 0 { a.clone() } else { b.clone() };
+        racing.push(tokio::spawn(async move {
+            let request = Request::builder()
+                .uri("/v1/me")
+                .header("authorization", format!("Bearer {ACME_ADMIN}"))
+                .body(Body::empty())
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        }));
+    }
+    let mut admitted = 0;
+    for handle in racing {
+        if handle.await.unwrap() == StatusCode::OK {
+            admitted += 1;
+        }
+    }
+    assert_eq!(
+        admitted, 6,
+        "one budget across replicas, even under contention"
+    );
+
+    // Failed authentications on one replica block the address on the other,
+    // but not a token known good on either.
+    sqlx::query("DELETE FROM rate_limit_buckets WHERE scope = 'token'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    for index in 0..4 {
+        let guess = format!("guess-{index}-000000000000000000000000000000");
+        let app = if index % 2 == 0 { &a } else { &b };
+        assert_eq!(send(app, &guess).await.0, StatusCode::UNAUTHORIZED);
+    }
+    for app in [&a, &b] {
+        assert_eq!(
+            send(app, "guess-x-000000000000000000000000000000").await,
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Some("auth_failures".to_owned())
+            )
+        );
+    }
+    assert_eq!(
+        send(&b, ADMIN).await.0,
+        StatusCode::OK,
+        "known good via replica a"
+    );
+
+    // Expired buckets are pruned; a replica without the store keeps its own.
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM rate_limit_buckets")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert!(rows >= 2, "{rows}");
+    sqlx::query("TRUNCATE rate_limit_buckets, rate_limit_known_good")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (c, d) = (replica(false), replica(false));
+    for app in [&c, &d] {
+        for _ in 0..6 {
+            assert_eq!(send(app, ADMIN).await.0, StatusCode::OK);
+        }
+        assert_eq!(send(app, ADMIN).await.0, StatusCode::TOO_MANY_REQUESTS);
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM rate_limit_buckets")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "the per-process store writes nothing shared");
+}
+
+/// HA: several workers on one queue process every job once, and run each
+/// periodic task once per interval between them.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn several_workers_share_the_queue_and_the_periodic_tasks() {
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let spawn = |id: &str| {
+        let worker = h
+            .worker(id)
+            .with_usage_interval(Duration::from_secs(3600))
+            .with_private_webhooks(true);
+        tokio::spawn(async move {
+            let _ = worker.run().await;
+        })
+    };
+    let workers: Vec<_> = ["ha-worker-a", "ha-worker-b", "ha-worker-c"]
+        .into_iter()
+        .map(spawn)
+        .collect();
+
+    let tenant = h.create_tenant("tenant-ha", "ha-test").await;
+    h.wait_tenant(&tenant, "active").await;
+    let domain = h.create_domain(&tenant, "ha-test.example").await;
+    h.wait_for(
+        "the domain to be active",
+        "SELECT EXISTS (SELECT 1 FROM domains WHERE id = $1::uuid AND status = 'active')",
+        &domain,
+    )
+    .await;
+    let mut mailboxes = Vec::new();
+    for local in ["ann", "bob", "cid", "dee", "eve", "fay"] {
+        let (status, body) = h.create_mailbox(&tenant, &domain, local).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        mailboxes.push(body["data"]["id"].as_str().unwrap().to_owned());
+    }
+    for mailbox in &mailboxes {
+        h.wait_mailbox(mailbox, "active").await;
+    }
+    for handle in &workers {
+        handle.abort();
+    }
+    // Every job ran once, in order per tenant, whichever worker took it.
+    let (provisioned, retried): (i64, i64) = sqlx::query_as(
+        r#"
+        SELECT (SELECT count(*) FROM audit_events
+                WHERE tenant_id = $1::uuid AND action = 'tenant.provisioned'),
+               (SELECT count(*) FROM jobs WHERE tenant_id = $1::uuid AND attempts > 1)
+        "#,
+    )
+    .bind(&tenant)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!((provisioned, retried), (1, 0));
+
+    // Three workers start at once with the tenant active: one schedules
+    // usage collection, once per interval, not once per worker.
+    sqlx::query("TRUNCATE worker_task_runs")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM jobs WHERE kind = 'collect_usage'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let workers: Vec<_> = ["ha-worker-d", "ha-worker-e", "ha-worker-f"]
+        .into_iter()
+        .map(spawn)
+        .collect();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let usage_jobs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind = 'collect_usage'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(usage_jobs, 1, "usage scheduled once across three workers");
+    let runs: Vec<(String, String)> =
+        sqlx::query_as("SELECT task, last_worker FROM worker_task_runs ORDER BY task")
+            .fetch_all(&h.pool)
+            .await
+            .unwrap();
+    let tasks: Vec<&str> = runs.iter().map(|(task, _)| task.as_str()).collect();
+    assert_eq!(tasks, ["expiry", "reconcile", "recovery", "usage"]);
+    // One worker held the maintenance lock for that pass.
+    let leaders: std::collections::BTreeSet<&str> =
+        runs.iter().map(|(_, worker)| worker.as_str()).collect();
+    assert_eq!(leaders.len(), 1, "{runs:?}");
+    for handle in &workers {
+        handle.abort();
     }
 }

@@ -30,11 +30,40 @@ tests:
               runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcontrolplanedown
               summary: The control plane API is not answering metrics scrapes
               description: >-
-                Prometheus cannot scrape control-plane-api:8088. Tenant
-                administration, login discovery and SCIM are unavailable.
+                Prometheus cannot scrape control-plane-api:8088. With one API
+                replica, tenant administration, login discovery and SCIM are
+                unavailable; with several, the others carry on without
+                redundancy.
       - eval_time: 10m
         alertname: StarMailWorkerDown
         exp_alerts: []
+
+  # Shared rate-limit store failing on one replica.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_rate_limit_store_errors_total{job="starmail-control-plane", instance="control-plane-api-2:8088", operation="take"}'
+        values: "0 0 0 5+5x20"
+      - series: 'starmail_rate_limit_store_errors_total{job="starmail-control-plane", instance="control-plane-api:8088", operation="take"}'
+        values: "0x23"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: StarMailRateLimitStoreFailing
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: StarMailRateLimitStoreFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              audience: platform
+              job: starmail-control-plane
+              instance: control-plane-api-2:8088
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailratelimitstorefailing
+              summary: An API replica cannot use the shared rate-limit store
+              description: >-
+                control-plane-api-2:8088 meters requests with budgets of its own
+                while the store fails: with several replicas the limits
+                multiply until it answers again.
 
   # Audit archive backlog.
   - interval: 1m

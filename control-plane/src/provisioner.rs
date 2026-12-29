@@ -407,12 +407,7 @@ impl DockerProvisioner {
         {
             Ok(network) => {
                 verify_owned(&names.network, network.labels.as_ref(), tenant_id)?;
-                if self.config.cell_access == CellAccess::Network {
-                    self.detach_self(&names.network).await?;
-                }
-                if let Some(edge) = self.config.edge_container.as_deref() {
-                    self.detach(edge, &names.network).await?;
-                }
+                self.detach_all(&names.network).await?;
                 self.docker
                     .remove_network(&names.network)
                     .await
@@ -504,6 +499,30 @@ impl DockerProvisioner {
             return Ok(());
         };
         self.detach(container, network).await
+    }
+
+    /// Detaches every container still on a tenant network (this worker,
+    /// the other worker replicas, the mail edge) so that it can be removed.
+    async fn detach_all(&self, network: &str) -> Result<(), ProvisionerError> {
+        self.detach_self(network).await?;
+        if let Some(edge) = self.config.edge_container.as_deref() {
+            self.detach(edge, network).await?;
+        }
+        let attached = match self
+            .docker
+            .inspect_network(network, None::<InspectNetworkOptions>)
+            .await
+        {
+            Ok(inspect) => inspect.containers.unwrap_or_default(),
+            Err(error) if is_not_found(&error) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for endpoint in attached.into_values() {
+            if let Some(name) = endpoint.name {
+                self.detach(&name, network).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn detach(&self, container: &str, network: &str) -> Result<(), ProvisionerError> {
@@ -1042,10 +1061,7 @@ impl DockerProvisioner {
                 .await
                 .or_else(ignore_not_found)?;
         }
-        self.detach_self(&names.network).await?;
-        if let Some(edge) = self.config.edge_container.as_deref() {
-            self.detach(edge, &names.network).await?;
-        }
+        self.detach_all(&names.network).await?;
         self.docker
             .remove_network(&names.network)
             .await

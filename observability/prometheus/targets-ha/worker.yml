@@ -1,0 +1,2 @@
+# Workers of the HA overlay (compose.ha.yml).
+- targets: ["control-plane-worker:9187", "control-plane-worker-2:9187"]

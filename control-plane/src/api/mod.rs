@@ -158,11 +158,14 @@ impl AppState {
         .map(|token| token.as_ref())
         .collect();
         self.rate_limiter = config.map(|config| {
-            Arc::new(crate::rate_limit::RateLimiter::new(
-                config,
-                self.http_metrics.clone(),
-                &machine,
-            ))
+            let shared = config.shared;
+            let limiter =
+                crate::rate_limit::RateLimiter::new(config, self.http_metrics.clone(), &machine);
+            Arc::new(if shared {
+                limiter.shared(self.pool.clone())
+            } else {
+                limiter
+            })
         });
         self
     }

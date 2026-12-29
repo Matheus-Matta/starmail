@@ -1,0 +1,92 @@
+# High-availability overlay of the control plane (control-plane/README.md,
+# "High availability"):
+#
+#   docker compose -f compose.control-plane.yml -f compose.ha.yml up -d
+#
+# Two API replicas behind api-gateway (http://127.0.0.1:8089), which fails
+# over between them, and two workers on one job queue. Request budgets are
+# shared through Postgres (STARMAIL_RATE_LIMIT_STORE=postgres), so they do
+# not grow with the replicas; job leases and the maintenance lock keep the
+# workers from doing anything twice. Postgres itself stays one instance
+# here: in production use a managed or replicated Postgres.
+name: starmail-control-plane
+
+services:
+  # Both replicas believe X-Forwarded-For from the gateway only (it
+  # overwrites the header with the address it saw), so per-address budgets
+  # count clients, not the gateway.
+  control-plane-api:
+    environment:
+      STARMAIL_TRUSTED_PROXIES: ${STARMAIL_API_GATEWAY_IP:-10.239.255.2}/32
+    networks:
+      default: {}
+      api-front:
+        aliases: [cp-api-1]
+
+  control-plane-api-2:
+    extends:
+      file: compose.control-plane.yml
+      service: control-plane-api
+    # The first replica keeps 127.0.0.1:8088; this one is reached through
+    # the gateway only.
+    ports: !reset []
+    environment:
+      STARMAIL_TRUSTED_PROXIES: ${STARMAIL_API_GATEWAY_IP:-10.239.255.2}/32
+    networks:
+      default: {}
+      api-front:
+        aliases: [cp-api-2]
+
+  api-gateway:
+    image: nginx:1.28.0-alpine
+    volumes:
+      - ./ha/api-gateway.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "${STARMAIL_API_GATEWAY_PUBLISH:-127.0.0.1:8089}:8080"
+    networks:
+      default: {}
+      api-front:
+        ipv4_address: ${STARMAIL_API_GATEWAY_IP:-10.239.255.2}
+    read_only: true
+    tmpfs: ["/var/cache/nginx", "/var/run", "/tmp"]
+    depends_on: [control-plane-api, control-plane-api-2]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health/live"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  control-plane-worker-2:
+    extends:
+      file: compose.control-plane.yml
+      service: control-plane-worker
+    environment:
+      STARMAIL_WORKER_ID: compose-docker-worker-2
+      STARMAIL_DOCKER_SELF_CONTAINER: starmail-control-plane-control-plane-worker-2-1
+      STARMAIL_METRICS_BIND: control-plane-worker-2:9187
+
+  # Both workers join tenant networks to reach their cells.
+  docker-proxy:
+    environment:
+      STARMAIL_DOCKER_PROXY_PEERS: starmail-control-plane-control-plane-worker-1,starmail-control-plane-control-plane-worker-2-1,starmail-control-plane-mail-edge-1
+
+  # The edge reads its routes through the gateway: either replica answers.
+  mail-edge:
+    environment:
+      STARMAIL_EDGE_ROUTES_URL: http://api-gateway:8080/internal/v1/mail-routes
+
+  prometheus:
+    volumes:
+      - ./observability/prometheus/targets-ha:/etc/prometheus/targets:ro
+
+networks:
+  # Gateway to API replicas. The replicas see the gateway at its fixed
+  # address, the one they trust for X-Forwarded-For.
+  api-front:
+    ipam:
+      config:
+        - subnet: ${STARMAIL_API_FRONT_SUBNET:-10.239.255.0/28}
+          # Replicas take addresses from here; the gateway's fixed one
+          # stays outside it.
+          ip_range: ${STARMAIL_API_FRONT_RANGE:-10.239.255.8/29}

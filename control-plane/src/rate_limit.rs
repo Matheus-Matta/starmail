@@ -1,4 +1,4 @@
-//! Request rate limits of the API (token buckets, per process).
+//! Request rate limits of the API (token buckets, shared by every replica).
 //!
 //! Four buckets, each `<requests>/<period>`: a burst of that many requests,
 //! refilled evenly over the period.
@@ -19,8 +19,15 @@
 //! A refused request gets `429` with `Retry-After`. The client address is the
 //! peer, or with `STARMAIL_TRUSTED_PROXIES` (CIDRs) the right-most
 //! `X-Forwarded-For` entry that is not a trusted proxy. Health checks are not
-//! limited. Limits are per API process; behind several replicas the
-//! effective limit is multiplied by their number.
+//! limited.
+//!
+//! The buckets live in Postgres (`STARMAIL_RATE_LIMIT_STORE=postgres`, the
+//! default): one atomic call per request takes from all of a request's
+//! buckets on the database clock, so every API replica spends the same
+//! budgets and adding replicas does not multiply them. If the store fails,
+//! the replica falls back to buckets of its own (counted in
+//! `starmail_rate_limit_store_errors_total`) rather than refusing or
+//! waiving every request. `memory` keeps them per process (one replica).
 
 use std::{
     collections::HashMap,
@@ -39,6 +46,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use tracing::warn;
 
 use crate::metrics::HttpMetrics;
 
@@ -46,6 +55,8 @@ use crate::metrics::HttpMetrics;
 const MAX_BUCKETS: usize = 100_000;
 /// How long a token that succeeded is exempt from address blocks.
 const KNOWN_GOOD: Duration = Duration::from_secs(15 * 60);
+/// A shared known-good mark younger than this is not written again.
+const KNOWN_GOOD_REFRESH: f64 = 60.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rate {
@@ -132,6 +143,8 @@ pub struct RateLimitConfig {
     pub expensive: Rate,
     pub auth_failures: Rate,
     pub trusted_proxies: Vec<Cidr>,
+    /// Buckets in Postgres, shared by every replica (otherwise per process).
+    pub shared: bool,
 }
 
 impl Default for RateLimitConfig {
@@ -142,6 +155,7 @@ impl Default for RateLimitConfig {
             expensive: Rate::parse("30/m").expect("rate"),
             auth_failures: Rate::parse("20/m").expect("rate"),
             trusted_proxies: Vec::new(),
+            shared: true,
         }
     }
 }
@@ -163,6 +177,12 @@ impl Scope {
             Self::AuthFailures => "auth_failures",
         }
     }
+
+    fn from_label(label: &str) -> Option<Self> {
+        [Self::Ip, Self::Token, Self::Expensive, Self::AuthFailures]
+            .into_iter()
+            .find(|scope| scope.label() == label)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -179,6 +199,10 @@ struct Tables {
 
 pub struct RateLimiter {
     config: RateLimitConfig,
+    /// The shared store; `None`: per process.
+    store: Option<PgPool>,
+    /// The buckets of this process: all of them without a store, else the
+    /// fallback while the store fails.
     tables: Mutex<Tables>,
     metrics: Arc<HttpMetrics>,
     /// Digests of the configured machine tokens (metrics, Alertmanager, mail
@@ -194,10 +218,139 @@ impl RateLimiter {
     ) -> Self {
         Self {
             config,
+            store: None,
             tables: Mutex::new(Tables::default()),
             metrics,
             machine: machine_tokens.iter().map(|token| digest(token)).collect(),
         }
+    }
+
+    /// Keeps the buckets in Postgres, shared with every replica on it.
+    pub fn shared(mut self, pool: PgPool) -> Self {
+        self.store = Some(pool);
+        self
+    }
+
+    fn is_machine(&self, token: &str) -> bool {
+        self.machine.iter().any(|machine| machine == token)
+    }
+
+    /// Decides on a request: `Err` with the refusing scope and the wait, or
+    /// `Ok` with the age of the token's shared known-good mark.
+    async fn admit(
+        &self,
+        ip: &str,
+        token: Option<&str>,
+        keys: &[(Scope, String)],
+    ) -> Result<Option<f64>, (Scope, Duration)> {
+        if let Some(pool) = &self.store {
+            match self.admit_shared(pool, ip, token, keys).await {
+                Ok(decision) => return decision,
+                Err(error) => self.store_failed("take", &error),
+            }
+        }
+        let now = Instant::now();
+        let known_good = token.is_some_and(|token| self.is_known_good(token, now));
+        if !known_good && let Some(wait) = self.blocked(ip, now) {
+            return Err((Scope::AuthFailures, wait));
+        }
+        self.take(keys, now).map(|()| None)
+    }
+
+    async fn admit_shared(
+        &self,
+        pool: &PgPool,
+        ip: &str,
+        token: Option<&str>,
+        keys: &[(Scope, String)],
+    ) -> Result<Result<Option<f64>, (Scope, Duration)>, sqlx::Error> {
+        let machine = token.is_some_and(|token| self.is_machine(token));
+        // The address's failed-authentication allowance guards the request
+        // (cost 0) unless the token is a machine token or known good.
+        let guard = (!machine).then(|| (Scope::AuthFailures, ip.to_owned(), 0.0));
+        let entries: Vec<(Scope, String, f64)> = guard
+            .into_iter()
+            .chain(keys.iter().map(|(scope, key)| (*scope, key.clone(), 1.0)))
+            .collect();
+        let rates: Vec<Rate> = entries
+            .iter()
+            .map(|(scope, ..)| self.rate(*scope))
+            .collect();
+        let (refused, wait, known_good_age): (Option<String>, Option<f64>, Option<f64>) =
+            sqlx::query_as("SELECT * FROM rate_limit_take($1, $2, $3, $4, $5, $6, $7)")
+                .bind(
+                    entries
+                        .iter()
+                        .map(|(scope, ..)| scope.label())
+                        .collect::<Vec<_>>(),
+                )
+                .bind(
+                    entries
+                        .iter()
+                        .map(|(_, key, _)| key.as_str())
+                        .collect::<Vec<_>>(),
+                )
+                .bind(rates.iter().map(|rate| rate.per_second).collect::<Vec<_>>())
+                .bind(rates.iter().map(|rate| rate.burst).collect::<Vec<_>>())
+                .bind(entries.iter().map(|(.., cost)| *cost).collect::<Vec<_>>())
+                .bind(token.filter(|_| !machine))
+                .bind(KNOWN_GOOD.as_secs_f64())
+                .fetch_one(pool)
+                .await?;
+        Ok(match refused {
+            None => Ok(if machine { Some(0.0) } else { known_good_age }),
+            Some(label) => {
+                let scope = Scope::from_label(&label).unwrap_or(Scope::Ip);
+                let wait = wait.unwrap_or(1.0).max(0.0);
+                Err((scope, Duration::from_secs_f64(wait)))
+            }
+        })
+    }
+
+    /// A failed authentication from the address.
+    async fn failed(&self, ip: &str) {
+        if let Some(pool) = &self.store {
+            let rate = self.config.auth_failures;
+            let result = sqlx::query("SELECT rate_limit_spend($1, $2, $3, $4)")
+                .bind(Scope::AuthFailures.label())
+                .bind(ip)
+                .bind(rate.per_second)
+                .bind(rate.burst)
+                .execute(pool)
+                .await;
+            match result {
+                Ok(_) => return,
+                Err(error) => self.store_failed("spend", &error),
+            }
+        }
+        self.record_failure(ip, Instant::now());
+    }
+
+    /// The authenticator accepted the token.
+    async fn succeeded(&self, token: &str, known_good_age: Option<f64>) {
+        // Kept locally too: the fallback keeps exempting it if the store fails.
+        self.record_success(token, Instant::now());
+        let Some(pool) = &self.store else {
+            return;
+        };
+        if known_good_age.is_some_and(|age| age < KNOWN_GOOD_REFRESH) {
+            return;
+        }
+        let result = sqlx::query(
+            "INSERT INTO rate_limit_known_good (token_digest, seen_at) VALUES ($1, clock_timestamp())
+             ON CONFLICT (token_digest) DO UPDATE SET seen_at = EXCLUDED.seen_at",
+        )
+        .bind(token)
+        .execute(pool)
+        .await;
+        if let Err(error) = result {
+            self.store_failed("known_good", &error);
+        }
+    }
+
+    fn store_failed(&self, operation: &str, error: &sqlx::Error) {
+        self.metrics.rate_limit_store_errors.inc(&[operation]);
+        warn!(%error, operation, "shared rate-limit store failed; using this replica's limits");
     }
 
     fn rate(&self, scope: Scope) -> Rate {
@@ -282,7 +435,7 @@ impl RateLimiter {
     }
 
     fn is_known_good(&self, token: &str, now: Instant) -> bool {
-        if self.machine.iter().any(|machine| machine == token) {
+        if self.is_machine(token) {
             return true;
         }
         let tables = self.tables.lock().expect("rate limit tables");
@@ -395,16 +548,9 @@ pub async fn limit(
     if path.starts_with("/health/") {
         return next.run(request).await;
     }
-    let now = Instant::now();
     let ip = limiter.client_ip(&request);
     let token = token_key(&request);
 
-    let known_good = token
-        .as_deref()
-        .is_some_and(|token| limiter.is_known_good(token, now));
-    if !known_good && let Some(wait) = limiter.blocked(&ip, now) {
-        return refuse(&limiter, Scope::AuthFailures, wait);
-    }
     let mut keys = vec![(Scope::Ip, ip.clone())];
     if let Some(token) = &token {
         keys.push((Scope::Token, token.clone()));
@@ -415,22 +561,23 @@ pub async fn limit(
             token.clone().unwrap_or_else(|| ip.clone()),
         ));
     }
-    if let Err((scope, wait)) = limiter.take(&keys, now) {
-        return refuse(&limiter, scope, wait);
-    }
+    let known_good_age = match limiter.admit(&ip, token.as_deref(), &keys).await {
+        Ok(age) => age,
+        Err((scope, wait)) => return refuse(&limiter, scope, wait),
+    };
 
     let authenticated = Authenticated::default();
     let mut request = request;
     request.extensions_mut().insert(authenticated.clone());
     let response = next.run(request).await;
     if response.status() == StatusCode::UNAUTHORIZED {
-        limiter.record_failure(&ip, Instant::now());
+        limiter.failed(&ip).await;
     } else if let Some(token) = &token
         && authenticated.0.load(Ordering::Relaxed)
     {
         // Only a token the authenticator accepted becomes known good: an
         // unknown route or a public endpoint proves nothing about it.
-        limiter.record_success(token, Instant::now());
+        limiter.succeeded(token, known_good_age).await;
     }
     response
 }

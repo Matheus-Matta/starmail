@@ -1,0 +1,2 @@
+# API replicas of the HA overlay (compose.ha.yml).
+- targets: ["control-plane-api:8088", "control-plane-api-2:8088"]

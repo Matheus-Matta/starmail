@@ -305,8 +305,11 @@ cell did not present the cell's certificate, so logins were withheld.
 
 ### StarMailControlPlaneDown
 
-The API does not answer scrapes. Tenant administration, login discovery
-and SCIM are down, and the edge keeps its last routes.
+An API replica does not answer scrapes. With a single replica, tenant
+administration, login discovery and SCIM are down, and the edge keeps its
+last routes. With several (`compose.ha.yml`), the gateway sends requests to
+the others: nothing is down, but there is no redundancy left until it is
+back.
 
 1. Container state and log (`docker compose ps`, `docker logs`). Startup
    errors are printed plainly: a wrong master key, the database
@@ -319,9 +322,29 @@ and SCIM are down, and the edge keeps its last routes.
 The worker does not answer scrapes. No jobs run (provisioning, backups,
 policy, usage), and webhooks and the audit archive stop.
 
+With several workers, the others keep taking jobs and take over the
+periodic tasks within seconds; only the jobs the dead worker held wait for
+their lease.
+
 1. Container log. Netguard must be healthy before the worker starts.
 2. Jobs resume where they were: leases of a crashed worker expire after 5
-   minutes.
+   minutes, and stale-job recovery (every minute) hands them to a live
+   worker. Each worker needs its own `STARMAIL_WORKER_ID`.
+3. Cell metrics are discovered through the first worker: while it is down,
+   cell scrapes stop even if another worker runs.
+
+### StarMailRateLimitStoreFailing
+
+An API replica cannot use the shared rate-limit budgets in Postgres
+(`starmail_rate_limit_store_errors_total{operation}`) and meters with
+budgets of its own: requests are still limited, but with several replicas
+each one grants the full budget.
+
+1. The replica's log names the error (`shared rate-limit store failed`).
+2. Usual causes: the database is down or out of connections
+   (`STARMAIL_DATABASE_MAX_CONNECTIONS`), or migration `0021` was not
+   applied (the API applies migrations at start).
+3. It recovers on its own when the store answers; nothing to replay.
 
 ### StarMailMetricsDatabaseErrors
 

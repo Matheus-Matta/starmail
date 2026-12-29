@@ -134,7 +134,7 @@ subjects, so the permission matrix can be exercised locally.
 ### Rate limits
 
 The API meters every request (except `/health/*`) with token buckets kept
-in the process:
+in Postgres and shared by every API replica:
 
 | Budget | Default | Key |
 |---|---|---|
@@ -160,8 +160,60 @@ so list the console's address there, and any reverse proxy in front of the
 API. `STARMAIL_RATE_LIMIT=off` disables metering, for example behind a
 gateway that does its own.
 
-The buckets are per API process: with several replicas the effective limit
-is multiplied, and a restart forgets them.
+The buckets live in two unlogged tables (`rate_limit_buckets`,
+`rate_limit_known_good`). One call of `rate_limit_take` per request takes
+from all of the request's buckets at once, under row locks, on the
+database clock: replicas spend one budget between them, concurrent
+requests never overspend it, and restarting a replica forgets nothing.
+The worker prunes buckets that are full again. If the store fails, the
+replica keeps metering with buckets of its own rather than refusing or
+waiving every request, and counts
+`starmail_rate_limit_store_errors_total{operation}`. A Postgres crash
+empties the unlogged tables, which only hands every client a full
+allowance. `STARMAIL_RATE_LIMIT_STORE=memory` keeps the buckets in the
+process instead (one replica only: with several, the limits multiply).
+
+### High availability
+
+The API and the worker run as several replicas on one Postgres:
+
+- **API.** Replicas keep no state of their own: requests, idempotency keys
+  and rate budgets (above) are all in Postgres, so any replica answers any
+  request and a load balancer may send each request anywhere.
+- **Workers.** Jobs are claimed with `FOR UPDATE SKIP LOCKED` under a
+  lease that a heartbeat extends (`locked_by` is the worker id); a worker
+  that dies leaves its job to be recovered when the lease lapses (5
+  minutes), and per-tenant order holds across workers. The periodic tasks
+  (break-glass expiry, alert and rate-limit pruning, re-sealing, stale-job
+  recovery, usage, reconciliation, volume unlocks, scheduled backups and
+  their retention sweep) run under one advisory lock: whichever worker
+  holds it runs each task when it is due, once per interval across the
+  fleet (`worker_task_runs`), and another takes over within seconds when
+  it dies. Without `STARMAIL_WORKER_ID` a worker names itself after its
+  host plus a random suffix; replicas must never share an id.
+- **Tenant networks.** Every worker joins the tenant networks it works on,
+  and a tenant's network is emptied of every worker and of the edge before
+  it is removed.
+
+`compose.ha.yml` is the overlay for one host:
+
+```bash
+docker compose -f compose.control-plane.yml -f compose.ha.yml up -d
+```
+
+It adds a second API replica and a second worker, and `api-gateway`
+(nginx, `http://127.0.0.1:8089`, `STARMAIL_API_GATEWAY_PUBLISH`), which balances the replicas and fails
+over when one stops answering. It overwrites `X-Forwarded-For` with the
+client it saw and is the only proxy the replicas trust, at a fixed address
+on its own network (`STARMAIL_API_GATEWAY_IP`, `STARMAIL_API_FRONT_SUBNET`).
+The mail edge reads its routes through the gateway. Prometheus scrapes
+every replica (`observability/prometheus/targets-ha/`), so a replica that
+dies shows as down instead of vanishing.
+
+Not covered yet: Postgres stays one instance in Compose (use a managed or
+replicated one in production), the cell metrics discovery is served by the
+first worker, and cells, docker-proxy and the mail edge still live on one
+host (cell placement across hosts is the next step).
 
 ### Secrets
 

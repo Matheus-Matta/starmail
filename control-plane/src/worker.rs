@@ -54,6 +54,12 @@ const MAILBOX_PASSWORD_PURPOSE: &str = "mailbox_password";
 const LEASE_SECONDS: i64 = 300;
 const HEARTBEAT: Duration = Duration::from_secs(30);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
+/// How often a worker checks whether a periodic task is due.
+const MAINTENANCE_CHECK: Duration = Duration::from_secs(5);
+/// The advisory lock of periodic maintenance; different from every other
+/// advisory lock StarMail takes.
+const MAINTENANCE_LOCK: i64 = 0x5354_4152_4d41_494e; // "STARMAIN"
+
 const SUPPORTED_KINDS: &[&str] = &[
     "upgrade_cell",
     "rollback_cell",
@@ -313,52 +319,85 @@ impl Worker {
         self.provisioner.check_ready().await?;
         self.recover_stale_jobs().await?;
         info!(worker_id = %self.worker_id, "job worker started");
-        let mut last_recovery = Instant::now();
-        let mut last_usage_schedule: Option<Instant> = None;
-        let mut last_reconcile_schedule: Option<Instant> = None;
-        let mut last_expiry: Option<Instant> = None;
+        let mut last_maintenance: Option<Instant> = None;
+        let maintenance_check = MAINTENANCE_CHECK.min(self.usage_interval);
 
         loop {
-            // Expired access already grants nothing; this removes it and
-            // records the expiry, and runs even without a provisioner.
-            if last_expiry.is_none_or(|at| at.elapsed() >= RECOVERY_INTERVAL) {
-                if let Err(error) = self.expire_access().await {
-                    warn!(%error, "break-glass expiry sweep failed");
+            if last_maintenance.is_none_or(|at| at.elapsed() >= maintenance_check) {
+                if let Err(error) = self.maintain().await {
+                    warn!(%error, "periodic maintenance failed");
                 }
-                match crate::api::prune_alerts(&self.pool).await {
-                    Ok(0) => {}
-                    Ok(pruned) => info!(pruned, "resolved alerts past retention deleted"),
-                    Err(error) => warn!(%error, "alert retention sweep failed"),
-                }
-                // After a master-key rotation, move every stored value to
-                // the current key (a no-op scan otherwise).
-                match crate::keys::reseal_all(&self.pool, &self.secrets).await {
-                    Ok(report) if report.unreadable > 0 => warn!(
-                        unreadable = report.unreadable,
-                        "some sealed values open with no configured master key"
-                    ),
-                    Ok(_) => {}
-                    Err(error) => warn!(%error, "re-sealing under the current master key failed"),
-                }
-                last_expiry = Some(Instant::now());
+                last_maintenance = Some(Instant::now());
             }
             if self.provisioner.is_disabled() {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 continue;
             }
-            if last_recovery.elapsed() >= RECOVERY_INTERVAL {
-                if let Err(error) = self.recover_stale_jobs().await {
-                    warn!(%error, "stale job recovery failed");
+
+            match self.claim_job().await {
+                Ok(Some(job)) => self.execute(job).await,
+                Ok(None) => tokio::time::sleep(self.poll_interval).await,
+                Err(error) => {
+                    warn!(%error, "job claim failed");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
-                last_recovery = Instant::now();
             }
-            if last_usage_schedule.is_none_or(|at| at.elapsed() >= self.usage_interval) {
-                if let Err(error) = self.schedule_usage_collection().await {
-                    warn!(%error, "usage collection scheduling failed");
-                }
-                last_usage_schedule = Some(Instant::now());
+        }
+    }
+
+    /// The periodic tasks: sweeps and schedulers. However many workers
+    /// run, one at a time holds the maintenance lock, and each task runs
+    /// once per interval across all of them (`worker_task_runs`). A worker
+    /// that dies releases the lock with its connection, and the next one to
+    /// check takes over.
+    async fn maintain(&self) -> Result<(), sqlx::Error> {
+        // Held by this transaction, which only takes the lock: it writes
+        // nothing, so it holds back no vacuum while the tasks run.
+        let mut lock = self.pool.begin().await?;
+        let held: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            .bind(MAINTENANCE_LOCK)
+            .fetch_one(&mut *lock)
+            .await?;
+        if !held {
+            return Ok(());
+        }
+        if self.due("expiry", RECOVERY_INTERVAL).await? {
+            // Expired access already grants nothing; this removes it and
+            // records the expiry, and runs even without a provisioner.
+            if let Err(error) = self.expire_access().await {
+                warn!(%error, "break-glass expiry sweep failed");
             }
-            if last_reconcile_schedule.is_none_or(|at| at.elapsed() >= RECONCILE_INTERVAL) {
+            match crate::api::prune_alerts(&self.pool).await {
+                Ok(0) => {}
+                Ok(pruned) => info!(pruned, "resolved alerts past retention deleted"),
+                Err(error) => warn!(%error, "alert retention sweep failed"),
+            }
+            if let Err(error) = prune_rate_limits(&self.pool).await {
+                warn!(%error, "rate-limit bucket pruning failed");
+            }
+            // After a master-key rotation, move every stored value to
+            // the current key (a no-op scan otherwise).
+            match crate::keys::reseal_all(&self.pool, &self.secrets).await {
+                Ok(report) if report.unreadable > 0 => warn!(
+                    unreadable = report.unreadable,
+                    "some sealed values open with no configured master key"
+                ),
+                Ok(_) => {}
+                Err(error) => warn!(%error, "re-sealing under the current master key failed"),
+            }
+        }
+        if !self.provisioner.is_disabled() {
+            if self.due("recovery", RECOVERY_INTERVAL).await?
+                && let Err(error) = self.recover_stale_jobs().await
+            {
+                warn!(%error, "stale job recovery failed");
+            }
+            if self.due("usage", self.usage_interval).await?
+                && let Err(error) = self.schedule_usage_collection().await
+            {
+                warn!(%error, "usage collection scheduling failed");
+            }
+            if self.due("reconcile", RECONCILE_INTERVAL).await? {
                 if let Err(error) = self.schedule_reconciliation().await {
                     warn!(%error, "account reconciliation scheduling failed");
                 }
@@ -371,18 +410,31 @@ impl Worker {
                 if let Err(error) = self.sweep_backups().await {
                     warn!(%error, "backup retention sweep failed");
                 }
-                last_reconcile_schedule = Some(Instant::now());
-            }
-
-            match self.claim_job().await {
-                Ok(Some(job)) => self.execute(job).await,
-                Ok(None) => tokio::time::sleep(self.poll_interval).await,
-                Err(error) => {
-                    warn!(%error, "job claim failed");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
             }
         }
+        lock.commit().await
+    }
+
+    /// Claims a run of a periodic task when its interval has passed since
+    /// the last run by any worker.
+    async fn due(&self, task: &str, interval: Duration) -> Result<bool, sqlx::Error> {
+        let claimed: Option<String> = sqlx::query_scalar(
+            r#"
+            INSERT INTO worker_task_runs (task, last_run_at, last_worker)
+            VALUES ($1, clock_timestamp(), $3)
+            ON CONFLICT (task) DO UPDATE
+                SET last_run_at = EXCLUDED.last_run_at, last_worker = EXCLUDED.last_worker
+                WHERE worker_task_runs.last_run_at
+                    <= clock_timestamp() - make_interval(secs => $2)
+            RETURNING task
+            "#,
+        )
+        .bind(task)
+        .bind(interval.as_secs_f64())
+        .bind(&self.worker_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(claimed.is_some())
     }
 
     async fn execute(&self, job: ClaimedJob) {
@@ -3107,4 +3159,18 @@ pub enum WorkerRunError {
     WebhookClient(#[from] reqwest::Error),
     #[error("metrics listener failed: {0}")]
     MetricsListener(std::io::Error),
+}
+
+/// Drops rate-limit buckets that are full again (indistinguishable from
+/// missing ones) and lapsed known-good marks.
+async fn prune_rate_limits(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM rate_limit_buckets WHERE full_at < clock_timestamp()")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "DELETE FROM rate_limit_known_good WHERE seen_at < clock_timestamp() - interval '15 minutes'",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }

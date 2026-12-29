@@ -280,6 +280,7 @@ pub struct HttpMetrics {
     pub requests: CounterVec,
     pub duration: HistogramVec,
     pub rate_limited: CounterVec,
+    pub rate_limit_store_errors: CounterVec,
 }
 
 impl Default for HttpMetrics {
@@ -301,6 +302,11 @@ impl Default for HttpMetrics {
                 "Requests refused with 429, by the limit that refused them.",
                 &["scope"],
             ),
+            rate_limit_store_errors: CounterVec::new(
+                "starmail_rate_limit_store_errors_total",
+                "Shared rate-limit store failures; the replica fell back to its own limits.",
+                &["operation"],
+            ),
         }
     }
 }
@@ -310,6 +316,7 @@ impl HttpMetrics {
         self.requests.render(out);
         self.duration.render(out);
         self.rate_limited.render(out);
+        self.rate_limit_store_errors.render(out);
     }
 }
 

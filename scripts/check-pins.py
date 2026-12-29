@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Every image StarMail deploys is pinned, and the pins agree.
 
-* Every `image:` in the Compose file names a fixed tag or digest, never
+* Every `image:` in the Compose files (base and HA overlay) names a fixed tag or digest, never
   `latest` or no tag at all.
 * The default cell image is the Stalwart version in the tree: the tag in
   Compose, the control plane's built-in default and `stalwart/crates/main`
@@ -25,12 +25,16 @@ def pinned(image):
 
 
 compose = (ROOT / "compose.control-plane.yml").read_text(encoding="utf-8")
-images = re.findall(r"^\s*image:\s*(\S+)\s*$", compose, re.MULTILINE)
-# Defaults of `${VAR:-image}` references count too.
-images += re.findall(r"\$\{[A-Z_]+_IMAGE:-([^}]+)\}", compose)
-for image in images:
-    if not pinned(image):
-        problems.append(f"compose.control-plane.yml: {image} is not pinned to a tag or digest")
+images = []
+for name in ("compose.control-plane.yml", "compose.ha.yml"):
+    text = (ROOT / name).read_text(encoding="utf-8")
+    found = re.findall(r"^\s*image:\s*(\S+)\s*$", text, re.MULTILINE)
+    # Defaults of `${VAR:-image}` references count too.
+    found += re.findall(r"\$\{[A-Z_]+_IMAGE:-([^}]+)\}", text)
+    for image in found:
+        if not pinned(image):
+            problems.append(f"{name}: {image} is not pinned to a tag or digest")
+    images += found
 
 stalwart = re.search(
     r'^version\s*=\s*"([^"]+)"',

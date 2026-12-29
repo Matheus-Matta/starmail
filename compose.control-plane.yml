@@ -73,6 +73,9 @@ x-control-plane-environment: &control-plane-environment
   STARMAIL_RATE_LIMIT_EXPENSIVE: ${STARMAIL_RATE_LIMIT_EXPENSIVE:-30/m}
   STARMAIL_RATE_LIMIT_AUTH_FAILURES: ${STARMAIL_RATE_LIMIT_AUTH_FAILURES:-20/m}
   STARMAIL_TRUSTED_PROXIES: ${STARMAIL_TRUSTED_PROXIES:-}
+  # postgres: budgets shared by every API replica (compose.ha.yml);
+  # memory: per process.
+  STARMAIL_RATE_LIMIT_STORE: ${STARMAIL_RATE_LIMIT_STORE:-postgres}
   # Audit archive (THREAT_MODEL.md, R8): the worker ships the audit log to
   # a bucket with S3 Object Lock; the API reports the backlog. Empty bucket:
   # not archived. See control-plane/README.md, "Audit archive".
@@ -355,6 +358,7 @@ services:
     volumes:
       - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./observability/prometheus/rules:/etc/prometheus/rules:ro
+      - ./observability/prometheus/targets:/etc/prometheus/targets:ro
       - starmail-prometheus-data:/prometheus
     ports:
       - "127.0.0.1:9090:9090"

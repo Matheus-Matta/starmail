@@ -583,7 +583,7 @@ impl Config {
             runtime_mode,
             provisioner,
             docker,
-            worker_id: optional("STARMAIL_WORKER_ID", "worker-1"),
+            worker_id: worker_id(),
             worker_poll_ms: parse("STARMAIL_WORKER_POLL_MS", "1000")?,
             job_max_attempts: parse("STARMAIL_JOB_MAX_ATTEMPTS", "5")?,
             log_format: optional("RUST_LOG_FORMAT", "pretty"),
@@ -861,8 +861,9 @@ fn parse_s3(env: &S3Env, dev: bool) -> Result<Option<crate::s3::S3Config>, Confi
     }))
 }
 
-/// `STARMAIL_RATE_LIMIT` (`on` by default, or `off`), the four rates and
-/// `STARMAIL_TRUSTED_PROXIES`.
+/// `STARMAIL_RATE_LIMIT` (`on` by default, or `off`), the four rates,
+/// `STARMAIL_TRUSTED_PROXIES` and `STARMAIL_RATE_LIMIT_STORE` (`postgres`,
+/// shared by every replica, by default; or `memory`, per process).
 fn rate_limits() -> Result<Option<crate::rate_limit::RateLimitConfig>, ConfigError> {
     use crate::rate_limit::{Cidr, Rate, RateLimitConfig};
     if !parse_switch("STARMAIL_RATE_LIMIT", true)? {
@@ -887,7 +888,25 @@ fn rate_limits() -> Result<Option<crate::rate_limit::RateLimitConfig>, ConfigErr
         expensive: rate("STARMAIL_RATE_LIMIT_EXPENSIVE", defaults.expensive)?,
         auth_failures: rate("STARMAIL_RATE_LIMIT_AUTH_FAILURES", defaults.auth_failures)?,
         trusted_proxies,
+        shared: match optional("STARMAIL_RATE_LIMIT_STORE", "postgres").trim() {
+            "postgres" => true,
+            "memory" => false,
+            _ => return Err(ConfigError::Invalid("STARMAIL_RATE_LIMIT_STORE")),
+        },
     }))
+}
+
+/// `STARMAIL_WORKER_ID`, or the host name with a random suffix: job leases
+/// are held by worker id, so replicas must never share one.
+fn worker_id() -> String {
+    match optional("STARMAIL_WORKER_ID", "").trim() {
+        "" => {
+            let host = env::var("HOSTNAME").unwrap_or_else(|_| "worker".to_owned());
+            let suffix = uuid::Uuid::new_v4().simple().to_string();
+            format!("{}-{}", host.trim(), &suffix[..8])
+        }
+        id => id.to_owned(),
+    }
 }
 
 /// `on`/`off` (also true/false, 1/0).

@@ -32,14 +32,17 @@ scrape_configs:
   - job_name: starmail-control-plane
     authorization:
       credentials: dev-metrics-token-change-me-00000000000000000
-    static_configs:
-      - targets: ["control-plane-api:8088"]
+    # One target per API replica: targets/ lists the single-instance
+    # deployment, targets-ha/ the HA overlay (compose.ha.yml), so a replica
+    # that dies shows as up == 0 instead of vanishing.
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/api.yml"]
 
   - job_name: starmail-worker
     authorization:
       credentials: dev-metrics-token-change-me-00000000000000000
-    static_configs:
-      - targets: ["control-plane-worker:9187"]
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/worker.yml"]
 
   - job_name: starmail-edge
     authorization:
