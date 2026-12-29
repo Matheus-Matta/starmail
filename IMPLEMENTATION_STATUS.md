@@ -2378,3 +2378,109 @@ Not covered yet:
 Remaining: DNS restricted to configured resolvers (R5), shipping the
 audit log on commit (R8), per-host credentials (R10), external
 penetration test and licence review.
+
+## 2026-12-29 — Tenant DNS restricted to the configured resolvers, guard reported per host (R5)
+
+Delivered:
+
+- `STARMAIL_TENANT_DNS`: up to 3 IPv4 resolvers (not loopback, unspecified,
+  multicast or broadcast). Compose default: `1.1.1.1,1.0.0.1`. Setting it
+  empty leaves DNS open.
+  - The worker gives each cell these resolvers (`HostConfig.Dns`). They
+    are part of the cell's specification and recorded in the cell's
+    metadata (`dns`).
+  - The Docker proxy refuses a networked cell without exactly these
+    resolvers, and refuses resolvers when none are configured.
+    `DnsOptions` and `DnsSearch` stay refused.
+  - `starmail-netguard` lets port 53 reach only these resolvers, towards
+    the host and everywhere else, and drops DNS to any other address,
+    public or private. The DNS rule is checked before the pool and the
+    allowlist.
+- Existing cells follow a change of the value. The host's periodic task
+  queues `provision_tenant` for running cells whose recorded resolvers
+  differ. It skips a cell that already has a job queued that recreates,
+  stops or moves it. The cell is recreated with its volumes kept.
+- The guard is reported per host (migration `0023`):
+  - After each successful application, netguard writes
+    `STARMAIL_NETGUARD_STATUS` (time applied, pool, resolvers), atomically.
+    The file lives on a volume shared read-only with the worker.
+  - Each worker check-in records the guard's age (in the database's clock)
+    and both sets of resolvers.
+  - `GET /v1/platform/cell-hosts[/{host}]` shows `guardAppliedAt`,
+    `guarded`, `guardResolvers`, `cellResolvers` and `dnsRestricted`.
+  - Metrics: `starmail_cell_host_guarded`,
+    `starmail_cell_host_guard_age_seconds` and
+    `starmail_cell_host_guard_dns_restricted`.
+  - Alerts:
+    - `StarMailCellHostUnguarded` (critical): a host that is up with cells
+      and has no fresh guard status for 5 minutes.
+    - `StarMailTenantDnsUnrestricted` (warning, 1 h): DNS is open, or the
+      worker and the guard name different resolvers.
+    - Both have runbooks.
+- Compose: both deployment files carry the new variables and the status
+  volume. Also updated: README, THREAT_MODEL (B6, R5), `.env.example` and
+  OpenAPI.
+
+Validation:
+
+- `cargo fmt`, `cargo clippy --all-targets`: clean.
+- Unit tests: 155 passed. New ones cover:
+  - resolver parsing;
+  - the ruleset with and without resolvers (rule order, no open DNS rule
+    left);
+  - the status file round trip (absent, malformed, too large);
+  - proxy refusals for other, missing, partial and malformed resolvers;
+  - the spec hash changing with resolvers.
+- Routes test: passed.
+- Integration suite: 25 passed, including the new
+  `cell_hosts_report_their_network_guard`. It covers a worker reading the
+  guard file, and stale, missing, disagreeing and unrestricted reports in
+  the API and the metrics.
+- promtool: the new rule tests pass. `check-runbooks.py`: 37 alerts, 0
+  problems.
+- Live `e2e_dns`: 30 of 30 checks passed.
+  - With DNS unrestricted:
+    - the cell had Docker's default resolvers and resolved names;
+    - DNS was open to 8.8.8.8 and to the host's own resolver;
+    - the host reported guarded and unrestricted.
+  - After restarting with `1.1.1.1,1.0.0.1`:
+    - the guard's table held the resolvers;
+    - the existing cell was recreated with them within a minute, and kept
+      its data;
+    - it resolved names through them;
+    - DNS to 1.1.1.1 was open, and DNS to 8.8.8.8 and to the host's
+      resolver was dropped;
+    - a container given 8.8.8.8 could not resolve, and one given 1.0.0.1
+      could;
+    - HTTPS to the internet still worked;
+    - the API and the metrics reported restricted DNS.
+  - The proxy refused a cell with another resolver and one without
+    resolvers. It let the configured ones through.
+  - With netguard stopped, its rules stayed (DNS still dropped). The host
+    turned unguarded within the window, and the guard's age kept growing.
+    Once netguard was restarted, the host reported guarded again.
+  - Earlier runs failed in three ways:
+    - The scratch start script was not found, twice: the runner first
+      reached a different `bash`, then needed Git Bash named explicitly.
+    - The re-provisioning queued nothing. It skipped tenants with any
+      pending job, and a tenant almost always has a pending
+      `collect_usage`. It now skips only jobs that recreate, stop or move
+      the cell.
+    - One check assumed a container with Docker's default resolvers could
+      not resolve. Docker Desktop's engine forwards default upstreams
+      outside the container's network. Cells always have explicit
+      resolvers, so the check now gives a container another resolver.
+- Regression: `e2e_netguard` with DNS restricted, 20 of 20.
+- The full integration suite ran before the change that narrowed the
+  skipped jobs. That query only runs with the Docker provisioner, so the
+  live run exercised it, and clippy checked the code afterwards.
+
+Not covered yet:
+
+- DNS can still carry data out through the allowed resolvers, as through
+  any public resolver.
+- IPv6 stays unguarded (tenant networks are IPv4 only).
+
+Remaining: shipping the audit log on commit (R8), per-host credentials
+(R10), the tenant notice of known limits (R3), external penetration test
+and licence review.

@@ -17,15 +17,31 @@
 //!   from another), DNS, and `STARMAIL_TENANT_EGRESS_ALLOW`;
 //! - but never replies to connections made to the cell.
 //!
+//! With `STARMAIL_TENANT_DNS` (the resolvers cells are given, which Docker's
+//! embedded DNS forwards to from the cell's network), DNS passes only to
+//! those resolvers: port 53 to any other address, private or public, is
+//! dropped.
+//!
+//! After each successful application the guard writes a status file
+//! (`STARMAIL_NETGUARD_STATUS`): the worker reads it and reports, per cell
+//! host, when the guard last applied and whether DNS is restricted.
+//!
 //! The table is its own (`inet starmail_netguard`), replaced atomically and
 //! re-applied periodically, and left in place when the guard stops: the
 //! guard fails closed. nftables and iptables (Docker's) tables are evaluated
 //! independently, so a drop here holds whatever Docker accepts.
 
-use std::{fmt, net::Ipv4Addr, str::FromStr, time::Duration};
+use std::{
+    fmt,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
+use serde::{Deserialize, Serialize};
 use tokio::{io::AsyncWriteExt, process::Command};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 /// The prefix length of one tenant network.
 pub const TENANT_PREFIX: u8 = 28;
@@ -177,6 +193,92 @@ impl TenantSubnets {
     }
 }
 
+/// At most this many resolvers, as in `resolv.conf`.
+pub const MAX_RESOLVERS: usize = 3;
+
+/// `STARMAIL_TENANT_DNS`: the IPv4 resolvers cells use, comma-separated.
+/// Empty: DNS is not restricted. Loopback, unspecified, multicast and
+/// broadcast addresses are refused: a cell's loopback is its own, and Docker
+/// forwards to a host loopback resolver from outside the cell's network,
+/// where the guard cannot see it.
+pub fn parse_resolvers(value: &str) -> Result<Vec<Ipv4Addr>, String> {
+    let mut resolvers: Vec<Ipv4Addr> = Vec::new();
+    for entry in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let address: Ipv4Addr = entry
+            .parse()
+            .map_err(|_| format!("{entry} is not an IPv4 address"))?;
+        if address.is_loopback()
+            || address.is_unspecified()
+            || address.is_multicast()
+            || address.is_broadcast()
+        {
+            return Err(format!("{entry} cannot be a resolver"));
+        }
+        if !resolvers.contains(&address) {
+            resolvers.push(address);
+        }
+    }
+    if resolvers.len() > MAX_RESOLVERS {
+        return Err(format!("at most {MAX_RESOLVERS} resolvers"));
+    }
+    Ok(resolvers)
+}
+
+/// What the guard last applied, written after each success.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardStatus {
+    /// Seconds since the Unix epoch.
+    pub applied_at: u64,
+    pub pool: String,
+    /// Empty: DNS is not restricted.
+    pub resolvers: Vec<String>,
+}
+
+impl GuardStatus {
+    /// Seconds since it was applied (never negative).
+    pub fn age_secs(&self) -> u64 {
+        unix_now().saturating_sub(self.applied_at)
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
+/// Replaces the status file: written aside, then renamed over it, so a
+/// reader never sees half of it. Readable by the worker's user.
+pub fn write_status(path: &Path, status: &GuardStatus) -> std::io::Result<()> {
+    let body = serde_json::to_vec(status).map_err(std::io::Error::other)?;
+    let partial = path.with_extension("partial");
+    std::fs::write(&partial, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o644))?;
+    }
+    std::fs::rename(&partial, path)
+}
+
+/// The status file, if the guard has written one. A file too large or not
+/// in the expected shape is an error, not a status.
+pub fn read_status(path: &Path) -> std::io::Result<Option<GuardStatus>> {
+    let body = match std::fs::read(path) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if body.len() > 4096 {
+        return Err(std::io::Error::other("guard status too large"));
+    }
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(std::io::Error::other)
+}
+
 /// The guard's configuration.
 #[derive(Debug, Clone)]
 pub struct GuardConfig {
@@ -184,6 +286,10 @@ pub struct GuardConfig {
     /// Private destinations tenants may still reach (an internal relay,
     /// an identity provider on a private address).
     pub allow: Vec<Ipv4Net>,
+    /// The only resolvers DNS may reach; empty, DNS is not restricted.
+    pub resolvers: Vec<Ipv4Addr>,
+    /// Where the status is written after each application.
+    pub status: Option<PathBuf>,
     pub interval: Duration,
 }
 
@@ -210,6 +316,18 @@ impl GuardConfig {
                     .map_err(|error| format!("STARMAIL_TENANT_EGRESS_ALLOW: {error}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let resolvers = parse_resolvers(&var("STARMAIL_TENANT_DNS").unwrap_or_default())
+            .map_err(|error| format!("STARMAIL_TENANT_DNS: {error}"))?;
+        if let Some(inside) = resolvers.iter().find(|resolver| {
+            subnets.pool().contains_net(&Ipv4Net {
+                address: **resolver,
+                prefix: 32,
+            })
+        }) {
+            return Err(format!(
+                "STARMAIL_TENANT_DNS: {inside} is inside the tenant pool"
+            ));
+        }
         let interval = var("STARMAIL_NETGUARD_INTERVAL_SECS")
             .map(|value| value.parse::<u64>())
             .transpose()
@@ -219,8 +337,26 @@ impl GuardConfig {
         Ok(Self {
             subnets,
             allow,
+            resolvers,
+            status: var("STARMAIL_NETGUARD_STATUS").map(PathBuf::from),
             interval: Duration::from_secs(interval),
         })
+    }
+}
+
+/// DNS rules, egress then towards the host: open to any address when no
+/// resolver is configured, else to the resolvers only.
+fn dns_rules(restricted: bool) -> (&'static str, &'static str) {
+    if restricted {
+        (
+            "        meta l4proto { tcp, udp } th dport 53 ip daddr @resolvers return\n        meta l4proto { tcp, udp } th dport 53 counter drop\n",
+            "        meta l4proto { tcp, udp } th dport 53 ip daddr @resolvers return\n",
+        )
+    } else {
+        (
+            "        meta l4proto { tcp, udp } th dport 53 return\n",
+            "        meta l4proto { tcp, udp } th dport 53 return\n",
+        )
     }
 }
 
@@ -252,20 +388,16 @@ pub fn ruleset(config: &GuardConfig) -> String {
     script.push_str(&set("tenants", &[pool]));
     script.push_str(&set("private", &private));
     script.push_str(&set("allowed", &allow));
+    let resolvers: Vec<String> = config.resolvers.iter().map(ToString::to_string).collect();
+    script.push_str(&set("resolvers", &resolvers));
+    let (egress_dns, host_dns) = dns_rules(!resolvers.is_empty());
+    // Port 53 is matched before the allowlist and the pool: with resolvers
+    // configured, DNS reaches nothing else.
+    script.push_str(&format!(
+        "    chain tenant_egress {{\n        ct state established,related return\n{egress_dns}        ip daddr @tenants return\n        ip daddr @allowed return\n        ip daddr @private counter drop\n    }}\n    chain tenant_to_host {{\n        ct state established,related return\n{host_dns}        counter drop\n    }}\n"
+    ));
     script.push_str(
-        r#"    chain tenant_egress {
-        ct state established,related return
-        ip daddr @tenants return
-        ip daddr @allowed return
-        meta l4proto { tcp, udp } th dport 53 return
-        ip daddr @private counter drop
-    }
-    chain tenant_to_host {
-        ct state established,related return
-        meta l4proto { tcp, udp } th dport 53 return
-        counter drop
-    }
-    chain forward {
+        r#"    chain forward {
         type filter hook forward priority filter - 10; policy accept;
         ip saddr @tenants jump tenant_egress
     }
@@ -308,23 +440,46 @@ pub async fn apply(script: &str) -> Result<(), String> {
     }
 }
 
+/// Records a successful application in the status file, if configured.
+fn report(config: &GuardConfig) {
+    let Some(path) = &config.status else {
+        return;
+    };
+    let status = GuardStatus {
+        applied_at: unix_now(),
+        pool: config.subnets.pool().to_string(),
+        resolvers: config.resolvers.iter().map(ToString::to_string).collect(),
+    };
+    if let Err(cause) = write_status(path, &status) {
+        warn!(error = %cause, path = %path.display(), "writing the guard status failed");
+    }
+}
+
 /// Applies the ruleset now and again every interval, forever. The first
 /// failure is returned, so a guard that cannot work does not look healthy.
+/// The status file is refreshed only after a success: a guard that stops
+/// applying goes stale and is reported.
 pub async fn run(config: GuardConfig) -> Result<(), String> {
     let script = ruleset(&config);
     apply(&script).await?;
+    report(&config);
     info!(
         pool = %config.subnets.pool(),
         allow = ?config.allow.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        resolvers = ?config.resolvers.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "tenant network guard applied"
     );
+    if config.resolvers.is_empty() {
+        warn!("STARMAIL_TENANT_DNS is not set: cells may send DNS to any address");
+    }
     let mut interval = tokio::time::interval(config.interval);
     interval.tick().await;
     loop {
         interval.tick().await;
         // Re-applied in case something flushed the ruleset.
-        if let Err(cause) = apply(&script).await {
-            error!(error = %cause, "re-applying the tenant network guard failed");
+        match apply(&script).await {
+            Ok(()) => report(&config),
+            Err(cause) => error!(error = %cause, "re-applying the tenant network guard failed"),
         }
     }
 }
@@ -377,6 +532,8 @@ mod tests {
                 "192.168.10.5/32".parse().unwrap(),
                 "10.241.0.0/16".parse().unwrap(),
             ],
+            resolvers: Vec::new(),
+            status: None,
             interval: Duration::from_secs(30),
         };
         let script = ruleset(&config);
@@ -395,9 +552,9 @@ mod tests {
         let egress = script.split("chain tenant_egress").nth(1).unwrap();
         let order: Vec<usize> = [
             "established,related return",
+            "dport 53 return",
             "@tenants return",
             "@allowed return",
-            "dport 53 return",
             "@private counter drop",
         ]
         .iter()
@@ -406,6 +563,7 @@ mod tests {
         assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
         assert!(script.contains("hook input priority filter - 10; policy accept;"));
         assert!(script.contains("ip saddr @tenants jump tenant_to_host"));
+        assert!(!script.contains("@resolvers return"), "DNS unrestricted");
         // Without exceptions the set is declared empty.
         let bare = ruleset(&GuardConfig {
             allow: Vec::new(),
@@ -414,5 +572,94 @@ mod tests {
         assert!(
             bare.contains("set allowed {\n        type ipv4_addr\n        flags interval\n    }")
         );
+    }
+
+    #[test]
+    fn with_resolvers_dns_reaches_them_only() {
+        let config = GuardConfig {
+            subnets: TenantSubnets::parse("10.240.0.0/12").unwrap(),
+            allow: vec!["192.168.10.5/32".parse().unwrap()],
+            resolvers: parse_resolvers("1.1.1.1, 192.168.1.53").unwrap(),
+            status: None,
+            interval: Duration::from_secs(30),
+        };
+        let script = ruleset(&config);
+        assert!(
+            script.contains("set resolvers {\n        type ipv4_addr\n        flags interval\n        elements = { 1.1.1.1, 192.168.1.53 }\n"),
+            "{script}"
+        );
+        let egress = script
+            .split("chain tenant_egress")
+            .nth(1)
+            .unwrap()
+            .split("chain tenant_to_host")
+            .next()
+            .unwrap();
+        let order: Vec<usize> = [
+            "established,related return",
+            "th dport 53 ip daddr @resolvers return",
+            "th dport 53 counter drop",
+            "@tenants return",
+            "@allowed return",
+            "@private counter drop",
+        ]
+        .iter()
+        .map(|rule| egress.find(rule).unwrap_or_else(|| panic!("{rule}")))
+        .collect();
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
+        assert!(!egress.contains("dport 53 return"), "no open DNS rule");
+        let host = script
+            .split("chain tenant_to_host")
+            .nth(1)
+            .unwrap()
+            .split("chain forward")
+            .next()
+            .unwrap();
+        assert!(host.contains("th dport 53 ip daddr @resolvers return"));
+        assert!(!host.contains("th dport 53 return"), "{host}");
+    }
+
+    #[test]
+    fn resolvers_are_plain_unicast_ipv4() {
+        assert_eq!(
+            parse_resolvers(" 1.1.1.1 ,9.9.9.9,1.1.1.1,").unwrap(),
+            vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)]
+        );
+        assert!(parse_resolvers("").unwrap().is_empty());
+        for bad in [
+            "127.0.0.53",
+            "0.0.0.0",
+            "224.0.0.251",
+            "255.255.255.255",
+            "dns.example",
+            "2606:4700::1111",
+            "1.1.1.1/32",
+            "1.1.1.1,1.0.0.1,9.9.9.9,8.8.8.8",
+        ] {
+            assert!(parse_resolvers(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_status_file_round_trips() {
+        let dir = std::env::temp_dir().join(format!("netguard-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("status.json");
+        assert_eq!(read_status(&path).unwrap(), None, "absent");
+        let status = GuardStatus {
+            applied_at: unix_now() - 5,
+            pool: "10.240.0.0/12".to_owned(),
+            resolvers: vec!["1.1.1.1".to_owned()],
+        };
+        write_status(&path, &status).unwrap();
+        let read = read_status(&path).unwrap().unwrap();
+        assert_eq!(read, status);
+        assert!((5..=10).contains(&read.age_secs()));
+        assert!(!path.with_extension("partial").exists());
+        std::fs::write(&path, b"{not json").unwrap();
+        assert!(read_status(&path).is_err());
+        std::fs::write(&path, vec![b' '; 5000]).unwrap();
+        assert!(read_status(&path).is_err(), "too large");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

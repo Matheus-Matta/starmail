@@ -116,6 +116,22 @@ impl Provisioner {
         Ok(())
     }
 
+    /// The resolvers this host's cells use (`STARMAIL_TENANT_DNS`), as
+    /// reported with the host's check-in; `None` without Docker.
+    pub fn cell_resolvers(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Docker(provisioner) => Some(
+                provisioner
+                    .config
+                    .tenant_dns
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            ),
+            Self::Mock | Self::Disabled => None,
+        }
+    }
+
     pub fn is_disabled(&self) -> bool {
         matches!(self, Self::Disabled)
     }
@@ -1144,6 +1160,15 @@ impl DockerProvisioner {
             pids_limit: Some(self.config.pids_limit),
             init: Some(true),
             log_config: Some(log_config),
+            // Docker's embedded DNS forwards to these from the cell's
+            // network: the resolvers the guard lets DNS reach.
+            dns: (!self.config.tenant_dns.is_empty()).then(|| {
+                self.config
+                    .tenant_dns
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect()
+            }),
             ..Default::default()
         };
         self.docker
@@ -1432,6 +1457,14 @@ impl DockerProvisioner {
                 "managementUrl": management_url,
                 "specHash": spec_hash,
                 "dataStore": "rocksdb",
+                // The resolvers the cell was given: a host whose
+                // STARMAIL_TENANT_DNS changed re-provisions the others.
+                "dns": self
+                    .config
+                    .tenant_dns
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
             }),
         })
     }
@@ -1481,6 +1514,19 @@ impl DockerProvisioner {
         if let Some(hostname) = &self.config.mail_hostname {
             value.push_str("\0mail\0");
             value.push_str(hostname);
+        }
+        // Likewise: setting resolvers recreates cells once, to take them.
+        if !self.config.tenant_dns.is_empty() {
+            value.push_str("\0dns\0");
+            value.push_str(
+                &self
+                    .config
+                    .tenant_dns
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
         }
         hex::encode(Sha256::digest(value.as_bytes()))
     }
@@ -1735,6 +1781,7 @@ mod tests {
             mail_hostname: None,
             edge_container: None,
             tenant_subnets: None,
+            tenant_dns: Vec::new(),
             cell_crypt: None,
         }
     }
@@ -1769,6 +1816,19 @@ mod tests {
             provisioner.spec_hash(&names, image, "a", None),
             provisioner.spec_hash(&names, image, "a", Some("https://acme.mail.example.com")),
             "a new public address must recreate the cell, which reads it at start"
+        );
+        let resolved = DockerProvisioner {
+            docker: Docker::connect_with_defaults().unwrap(),
+            config: DockerProvisionerConfig {
+                tenant_dns: crate::netguard::parse_resolvers("1.1.1.1").unwrap(),
+                ..config()
+            },
+            crypt: None,
+        };
+        assert_ne!(
+            provisioner.spec_hash(&names, image, "a", None),
+            resolved.spec_hash(&names, image, "a", None),
+            "setting resolvers must recreate the cell to take them"
         );
     }
 

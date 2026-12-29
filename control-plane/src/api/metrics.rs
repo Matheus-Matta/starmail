@@ -261,6 +261,45 @@ async fn database_metrics(state: &AppState, out: &mut String) -> Result<(), sqlx
             family.sample(&[("host", host)], f64::from(*capacity));
         }
     }
+    // The tenant network guard on each host, as its workers report it.
+    let guards: Vec<(String, Option<f64>, bool)> = sqlx::query_as(
+        r#"
+            SELECT id, EXTRACT(EPOCH FROM now() - guard_applied_at)::float8,
+                   COALESCE(cardinality(guard_resolvers) > 0
+                            AND cardinality(cell_resolvers) > 0
+                            AND cell_resolvers <@ guard_resolvers, false)
+            FROM cell_hosts ORDER BY id
+            "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_cell_host_guard_age_seconds",
+        "Time since the host's tenant network guard last applied its rules.",
+    );
+    for (host, age, _) in &guards {
+        if let Some(age) = age {
+            family.sample(&[("host", host)], age.max(0.0));
+        }
+    }
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_cell_host_guarded",
+        "1 when the host's tenant network guard applied its rules lately.",
+    );
+    for (host, age, _) in &guards {
+        let guarded = age.is_some_and(|age| age <= crate::placement::GUARD_FRESH.as_secs_f64());
+        family.sample(&[("host", host)], if guarded { 1.0 } else { 0.0 });
+    }
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_cell_host_guard_dns_restricted",
+        "1 when cells on the host send DNS only to resolvers the guard allows.",
+    );
+    for (host, _, restricted) in &guards {
+        family.sample(&[("host", host)], if *restricted { 1.0 } else { 0.0 });
+    }
     let (moving, oldest_move): (i64, f64) = sqlx::query_as(
         r#"
         SELECT (SELECT count(*) FROM tenants WHERE cell_host_previous IS NOT NULL),

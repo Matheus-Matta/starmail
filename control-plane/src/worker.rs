@@ -131,6 +131,9 @@ pub struct Worker {
     /// The local backup directory is shared by every host
     /// (`STARMAIL_BACKUP_DIR_SHARED`), so a cell can move with local backups.
     backups_shared: bool,
+    /// The tenant network guard's status file on this host
+    /// (`STARMAIL_NETGUARD_STATUS`), reported with each check-in.
+    netguard_status: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, FromRow)]
@@ -238,6 +241,7 @@ impl Worker {
             migration_slice: Duration::from_secs(120),
             cell_host: crate::placement::DEFAULT_HOST.to_owned(),
             backups_shared: false,
+            netguard_status: None,
         }
     }
 
@@ -245,6 +249,19 @@ impl Worker {
     pub fn with_cell_host(mut self, host: impl Into<String>) -> Self {
         self.cell_host = host.into();
         self
+    }
+
+    /// The guard's status file on this host (`STARMAIL_NETGUARD_STATUS`).
+    pub fn with_netguard_status(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.netguard_status = path;
+        self
+    }
+
+    fn host_report(&self) -> crate::placement::HostReport {
+        crate::placement::HostReport::read(
+            self.netguard_status.as_deref(),
+            self.provisioner.cell_resolvers(),
+        )
     }
 
     fn token_slot(&self, tenant_id: Uuid) -> TokenSlot {
@@ -345,7 +362,14 @@ impl Worker {
 
     async fn run_jobs(&self) -> Result<(), WorkerRunError> {
         self.provisioner.check_ready().await?;
-        crate::placement::check_in(&self.pool, &self.cell_host, &self.worker_id, true).await?;
+        crate::placement::check_in(
+            &self.pool,
+            &self.cell_host,
+            &self.worker_id,
+            true,
+            &self.host_report(),
+        )
+        .await?;
         self.recover_stale_jobs().await?;
         info!(worker_id = %self.worker_id, cell_host = %self.cell_host, "job worker started");
         let mut last_maintenance: Option<Instant> = None;
@@ -353,9 +377,14 @@ impl Worker {
 
         loop {
             if last_maintenance.is_none_or(|at| at.elapsed() >= maintenance_check) {
-                if let Err(error) =
-                    crate::placement::check_in(&self.pool, &self.cell_host, &self.worker_id, false)
-                        .await
+                if let Err(error) = crate::placement::check_in(
+                    &self.pool,
+                    &self.cell_host,
+                    &self.worker_id,
+                    false,
+                    &self.host_report(),
+                )
+                .await
                 {
                     warn!(%error, "cell host check-in failed");
                 }
@@ -465,6 +494,11 @@ impl Worker {
             }
             if let Err(error) = self.remove_backup_files().await {
                 warn!(%error, "backup file removal failed");
+            }
+            match self.schedule_resolver_updates().await {
+                Ok(0) => {}
+                Ok(scheduled) => info!(scheduled, "cells re-provisioned for new resolvers"),
+                Err(error) => warn!(%error, "resolver update scheduling failed"),
             }
         }
         Ok(())
@@ -663,6 +697,43 @@ impl Worker {
             );
         }
         Ok(())
+    }
+
+    /// Queue `provision_tenant` for this host's running cells that were
+    /// given other resolvers than `STARMAIL_TENANT_DNS` names now: once the
+    /// guard allows only the new ones, the old ones' DNS would be dropped.
+    /// The cell is recreated with its volumes.
+    pub async fn schedule_resolver_updates(&self) -> Result<u64, sqlx::Error> {
+        let Some(resolvers) = self.provisioner.cell_resolvers() else {
+            return Ok(0);
+        };
+        let scheduled = sqlx::query(
+            r#"
+            INSERT INTO jobs (id, tenant_id, kind, cell_host)
+            SELECT gen_random_uuid(), t.id, 'provision_tenant', $1
+            FROM tenants t
+            JOIN cells c ON c.tenant_id = t.id
+            WHERE t.status = 'active' AND t.cell_host = $1
+              AND c.provider = 'docker' AND c.status = 'ready'
+              AND COALESCE(c.metadata->'dns', '[]'::jsonb) <> $2
+              -- Not twice, and not behind a job that recreates, stops or
+              -- moves the cell anyway. Other jobs (usage, backups) are
+              -- run before it in the tenant's order.
+              AND NOT EXISTS (
+                  SELECT 1 FROM jobs j
+                  WHERE j.tenant_id = t.id AND j.status IN ('pending', 'running')
+                    AND j.kind IN ('provision_tenant', 'suspend_tenant', 'delete_tenant',
+                                   'upgrade_cell', 'rollback_cell', 'rotate_cell_credentials',
+                                   'restore_tenant', 'move_tenant', 'move_tenant_in')
+              )
+            "#,
+        )
+        .bind(&self.cell_host)
+        .bind(serde_json::json!(resolvers))
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(scheduled)
     }
 
     /// Queue `reconcile_accounts` for active tenants whose cell runs SSO.

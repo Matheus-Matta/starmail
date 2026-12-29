@@ -61,6 +61,9 @@ pub struct Config {
     /// `STARMAIL_CELL_HOST`: the host this worker runs cells on (default
     /// `default`). Each host's workers claim only its tenants' jobs.
     pub cell_host: String,
+    /// `STARMAIL_NETGUARD_STATUS`: the status file `starmail-netguard`
+    /// writes on this host; the worker reports it with the host's check-in.
+    pub netguard_status: Option<std::path::PathBuf>,
     /// `STARMAIL_METRICS_TOKEN`: bearer token of every metrics endpoint;
     /// without it they answer 404.
     pub metrics_token: Option<String>,
@@ -354,6 +357,9 @@ pub struct DockerProvisionerConfig {
     /// which `starmail-netguard` keeps away from the host. Unset, Docker
     /// picks the addresses and no guard can tell tenant traffic apart.
     pub tenant_subnets: Option<crate::netguard::TenantSubnets>,
+    /// `STARMAIL_TENANT_DNS`: the resolvers cells forward DNS to, the only
+    /// ones `starmail-netguard` lets DNS reach. Empty: Docker's default.
+    pub tenant_dns: Vec<std::net::Ipv4Addr>,
     /// `STARMAIL_CELL_ENCRYPTION=luks`: cell data volumes are encrypted per
     /// tenant by `starmail-cellcrypt` (`STARMAIL_CELLCRYPT_URL`,
     /// `STARMAIL_CELLCRYPT_TOKEN`, `STARMAIL_CELL_VOLUME_BYTES`). `off`
@@ -456,6 +462,8 @@ impl Config {
                         .map_err(|_| ConfigError::Invalid("STARMAIL_TENANT_SUBNETS"))?,
                 ),
             },
+            tenant_dns: crate::netguard::parse_resolvers(&optional("STARMAIL_TENANT_DNS", ""))
+                .map_err(|_| ConfigError::Invalid("STARMAIL_TENANT_DNS"))?,
         };
         let mut docker = docker;
         docker.validate()?;
@@ -551,6 +559,10 @@ impl Config {
             host if crate::placement::valid_id(host) => host.to_owned(),
             _ => return Err(ConfigError::Invalid("STARMAIL_CELL_HOST")),
         };
+        let netguard_status = match optional("STARMAIL_NETGUARD_STATUS", "").trim() {
+            "" => None,
+            path => Some(std::path::PathBuf::from(path)),
+        };
         let metrics_token = optional_token("STARMAIL_METRICS_TOKEN")?;
         let metrics_bind = match optional("STARMAIL_METRICS_BIND", "").trim() {
             "" => None,
@@ -617,6 +629,7 @@ impl Config {
             backup_online,
             backup_dir_shared,
             cell_host,
+            netguard_status,
             metrics_token,
             metrics_bind,
             alertmanager_token,
@@ -1142,6 +1155,7 @@ mod tests {
             mail_hostname: None,
             edge_container: None,
             tenant_subnets: None,
+            tenant_dns: Vec::new(),
             cell_crypt: None,
         }
     }

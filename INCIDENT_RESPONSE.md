@@ -390,6 +390,38 @@ creating a tenant fails with `no_cell_host_available`. Add a host (start a
 worker with a new `STARMAIL_CELL_HOST`), raise the capacity, or move cells
 away (`POST /v1/tenants/{id}/move`).
 
+### StarMailCellHostUnguarded
+
+A host with cells is up, but its tenant network guard (`starmail-netguard`)
+has not applied its rules for two minutes, or the worker finds no guard
+status at all. Treat it as a security incident until shown otherwise: if
+the rules are gone, cells can reach the host and private networks (R5).
+
+1. On the host: `nft list table inet starmail_netguard`. If the table is
+   there, the guard's rules still hold (it fails closed), and the problem
+   is the guard process or its status file.
+2. `netguard` container: running and healthy? Its log shows each failed
+   re-application (`re-applying the tenant network guard failed`).
+3. The worker reads `STARMAIL_NETGUARD_STATUS`, from the volume it shares
+   with netguard. A worker without it, or a host that never ran the guard,
+   reports no status (`GET /v1/platform/cell-hosts/{host}`:
+   `guardAppliedAt` null).
+4. If the table is missing and the guard cannot be restarted at once,
+   cordon the host (`PATCH /v1/platform/cell-hosts/{host}`,
+   `{"state": "cordoned"}`) and stop the cells there, or drain the host to
+   another one (`POST /v1/platform/cell-hosts/{host}/drain`).
+
+### StarMailTenantDnsUnrestricted
+
+The host's guard is running, but cells may send DNS to any address. Either
+the guard allows no resolvers (`STARMAIL_TENANT_DNS` empty), or the worker
+gives cells resolvers the guard does not allow: then their DNS is dropped
+and outgoing mail is deferred. `GET /v1/platform/cell-hosts/{host}` shows
+`guardResolvers` and `cellResolvers`. Set the same `STARMAIL_TENANT_DNS`
+for the worker, the Docker proxy and netguard, and restart them. Cells
+take the resolvers the next time they are reconciled: the container is
+recreated, and the volumes are kept.
+
 ### StarMailMetricsDatabaseErrors
 
 The API cannot read the database for metrics. The database is probably

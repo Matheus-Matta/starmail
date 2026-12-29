@@ -15,6 +15,10 @@ use sqlx::{PgPool, Postgres, Transaction};
 pub const DEFAULT_HOST: &str = "default";
 /// A host whose workers have not checked in for this long gets no new cells.
 pub const ONLINE_WINDOW: Duration = Duration::from_secs(120);
+/// A guard that applied its rules this recently counts as running: it
+/// re-applies every 30 s and a worker reports it at most 30 s later. The
+/// same window as `ONLINE_WINDOW`, which the host queries share.
+pub const GUARD_FRESH: Duration = ONLINE_WINDOW;
 /// How often a worker records that its host is alive.
 const CHECK_IN_EVERY: Duration = Duration::from_secs(30);
 /// Placements are made one at a time, so capacities hold.
@@ -31,21 +35,62 @@ pub fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-/// Record that `host` has a live worker. The row is created on the first
-/// check-in (active, no capacity limit); afterwards it is written at most
-/// every 30 seconds, unless `force`.
+/// What a worker reports about its host with each check-in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostReport {
+    /// The tenant network guard's last status on this host, if any.
+    pub guard: Option<crate::netguard::GuardStatus>,
+    /// The resolvers cells on this host are given; `None` without Docker.
+    pub cell_resolvers: Option<Vec<String>>,
+}
+
+impl HostReport {
+    /// Reads the guard's status file (`STARMAIL_NETGUARD_STATUS`). A file
+    /// that cannot be read reports no guard, so the host shows unguarded.
+    pub fn read(
+        status_path: Option<&std::path::Path>,
+        cell_resolvers: Option<Vec<String>>,
+    ) -> Self {
+        let guard = status_path.and_then(|path| match crate::netguard::read_status(path) {
+            Ok(status) => status,
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "cannot read the tenant network guard status");
+                None
+            }
+        });
+        Self {
+            guard,
+            cell_resolvers,
+        }
+    }
+}
+
+/// Record that `host` has a live worker, with what it reports. The row is
+/// created on the first check-in (active, no capacity limit); afterwards it
+/// is written at most every 30 seconds, unless `force`.
 pub async fn check_in(
     pool: &PgPool,
     host: &str,
     worker_id: &str,
     force: bool,
+    report: &HostReport,
 ) -> Result<(), sqlx::Error> {
+    // The guard's age, not its time: the database's clock decides.
+    let guard_age = report
+        .guard
+        .as_ref()
+        .map(|guard| guard.age_secs().min(10 * 365 * 86_400) as f64);
+    let guard_resolvers = report.guard.as_ref().map(|guard| guard.resolvers.clone());
     sqlx::query(
         r#"
-        INSERT INTO cell_hosts (id, last_seen_at, last_worker)
-        VALUES ($1, now(), $2)
+        INSERT INTO cell_hosts (id, last_seen_at, last_worker, guard_applied_at,
+                                guard_resolvers, cell_resolvers)
+        VALUES ($1, now(), $2, now() - make_interval(secs => $5), $6, $7)
         ON CONFLICT (id) DO UPDATE
-            SET last_seen_at = now(), last_worker = EXCLUDED.last_worker
+            SET last_seen_at = now(), last_worker = EXCLUDED.last_worker,
+                guard_applied_at = EXCLUDED.guard_applied_at,
+                guard_resolvers = EXCLUDED.guard_resolvers,
+                cell_resolvers = EXCLUDED.cell_resolvers
             WHERE $3 OR cell_hosts.last_seen_at IS NULL
                OR cell_hosts.last_seen_at < now() - make_interval(secs => $4)
         "#,
@@ -54,6 +99,9 @@ pub async fn check_in(
     .bind(worker_id)
     .bind(force)
     .bind(CHECK_IN_EVERY.as_secs_f64())
+    .bind(guard_age)
+    .bind(guard_resolvers)
+    .bind(&report.cell_resolvers)
     .execute(pool)
     .await?;
     Ok(())

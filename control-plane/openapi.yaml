@@ -2007,6 +2007,11 @@ components:
         online: { type: boolean, description: A worker of the host checked in within two minutes. }
         cells: { type: integer, description: Cells placed on the host. }
         cellsLeaving: { type: integer, description: Cells moving away whose resources are still there. }
+        guardAppliedAt: { type: [string, 'null'], format: date-time, description: "When the host's tenant network guard last applied its rules, as its workers report." }
+        guarded: { type: boolean, description: The guard applied its rules within the last two minutes. }
+        guardResolvers: { type: [array, 'null'], items: { type: string }, description: 'The resolvers the guard lets DNS reach; empty, DNS is unrestricted.' }
+        cellResolvers: { type: [array, 'null'], items: { type: string }, description: The resolvers the host's worker gives cells (STARMAIL_TENANT_DNS); null without Docker. }
+        dnsRestricted: { type: boolean, description: Cells send DNS only to resolvers the guard allows. }
         version: { type: integer }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }

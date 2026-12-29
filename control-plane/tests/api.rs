@@ -8705,3 +8705,128 @@ async fn cells_are_placed_on_hosts_and_move_between_them() {
     assert!(audited >= 8, "{audited}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Each cell host reports its tenant network guard with its check-ins: when
+/// the guard last applied its rules (from the status file it writes) and
+/// whether cells send DNS only to the resolvers it allows. The API and the
+/// metrics show it per host, so a host without a running guard is seen.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn cell_hosts_report_their_network_guard() {
+    use starmail_control_plane::{
+        netguard::{self, GuardStatus},
+        placement::{self, HostReport},
+    };
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let root = std::env::temp_dir().join(format!("starmail-it-guard-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("status.json");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let status = |age: u64, resolvers: &[&str]| GuardStatus {
+        applied_at: now - age,
+        pool: "10.240.0.0/12".to_owned(),
+        resolvers: resolvers.iter().map(|r| (*r).to_owned()).collect(),
+    };
+    netguard::write_status(&path, &status(2, &["1.1.1.1"])).unwrap();
+
+    // A worker reads the guard's file on its host.
+    let worker = h
+        .worker("guarded-worker")
+        .with_cell_host("host-g")
+        .with_netguard_status(Some(path.clone()))
+        .with_usage_interval(Duration::from_secs(3600));
+    let worker = tokio::spawn(async move {
+        let _ = worker.run().await;
+    });
+    h.wait_for(
+        "the host to check in",
+        "SELECT count(*) = 1 FROM cell_hosts WHERE id = $1 AND guard_applied_at IS NOT NULL",
+        "host-g",
+    )
+    .await;
+    let (status_code, body) = h
+        .admin("GET", "/v1/platform/cell-hosts/host-g", None, None)
+        .await;
+    assert_eq!(status_code, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["guarded"], true, "{body}");
+    assert_eq!(body["data"]["guardResolvers"], json!(["1.1.1.1"]));
+    assert_eq!(body["data"]["cellResolvers"], Value::Null, "no Docker");
+    assert_eq!(body["data"]["dnsRestricted"], false);
+
+    // Other hosts' reports: a stale guard whose resolvers match the cells',
+    // no guard at all, and a fresh guard the cells' resolvers disagree with.
+    let report = |guard: Option<GuardStatus>, cells: Option<&[&str]>| HostReport {
+        guard,
+        cell_resolvers: cells.map(|cells| cells.iter().map(|c| (*c).to_owned()).collect()),
+    };
+    for (host, report) in [
+        (
+            "host-h",
+            report(
+                Some(status(600, &["1.1.1.1", "9.9.9.9"])),
+                Some(&["9.9.9.9"]),
+            ),
+        ),
+        ("host-i", report(None, Some(&["1.1.1.1"]))),
+        (
+            "host-j",
+            report(Some(status(1, &["1.1.1.1"])), Some(&["9.9.9.9"])),
+        ),
+        ("host-k", report(Some(status(1, &[])), Some(&[]))),
+    ] {
+        placement::check_in(&h.pool, host, "test", true, &report)
+            .await
+            .unwrap();
+    }
+    let (_, body) = h.admin("GET", "/v1/platform/cell-hosts", None, None).await;
+    let hosts: std::collections::HashMap<&str, &Value> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|host| (host["id"].as_str().unwrap(), host))
+        .collect();
+    assert_eq!(hosts["host-h"]["guarded"], false, "stale");
+    assert_eq!(hosts["host-h"]["dnsRestricted"], true);
+    assert_eq!(hosts["host-i"]["guarded"], false);
+    assert_eq!(hosts["host-i"]["guardAppliedAt"], Value::Null);
+    assert_eq!(hosts["host-i"]["dnsRestricted"], false);
+    assert_eq!(hosts["host-j"]["guarded"], true);
+    assert_eq!(
+        hosts["host-j"]["dnsRestricted"], false,
+        "resolvers disagree"
+    );
+    assert_eq!(hosts["host-k"]["guarded"], true);
+    assert_eq!(hosts["host-k"]["dnsRestricted"], false, "DNS unrestricted");
+
+    let (status_code, _, metrics) = h.call_raw(METRICS_TOKEN, "/metrics").await;
+    assert_eq!(status_code, StatusCode::OK);
+    let metrics = String::from_utf8(metrics).unwrap();
+    for line in [
+        "starmail_cell_host_guarded{host=\"host-g\"} 1",
+        "starmail_cell_host_guarded{host=\"host-h\"} 0",
+        "starmail_cell_host_guarded{host=\"host-i\"} 0",
+        "starmail_cell_host_guard_dns_restricted{host=\"host-h\"} 1",
+        "starmail_cell_host_guard_dns_restricted{host=\"host-j\"} 0",
+    ] {
+        assert!(metrics.contains(line), "{line}\n{metrics}");
+    }
+    let age = metrics
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("starmail_cell_host_guard_age_seconds{host=\"host-h\"} ")
+        })
+        .and_then(|value| value.parse::<f64>().ok())
+        .expect("age of host-h's guard");
+    assert!((600.0..700.0).contains(&age), "{age}");
+    assert!(
+        !metrics.contains("starmail_cell_host_guard_age_seconds{host=\"host-i\"}"),
+        "no age without a guard"
+    );
+    worker.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}

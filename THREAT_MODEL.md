@@ -209,15 +209,23 @@ place and the test that holds it.
   `e2e_pin` (wrong pin, no pin, worker repair, credential rotation) and
   `e2e_clients`.
 - **E — a compromised cell attacking the platform.** A cell can reach the
-  internet (it must send mail), DNS, and the worker and edge on its own
-  network. Tenant networks come from one pool (`STARMAIL_TENANT_SUBNETS`,
+  internet (it must send mail), its configured resolvers, and the worker
+  and edge on its own network. Tenant networks come from one pool (`STARMAIL_TENANT_SUBNETS`,
   enforced by the Docker proxy), and `starmail-netguard` drops everything
   else the pool opens: to the host (the bridge gateway, services on all
   interfaces, published ports, `host.docker.internal`) and to private
-  addresses. Replies to connections made to the cell still pass. *Tests:*
-  `netguard` and `docker_proxy` unit tests; live `e2e_netguard` (blocked
+  addresses. Replies to connections made to the cell still pass. DNS goes
+  only to the resolvers in `STARMAIL_TENANT_DNS`: cells are given them
+  (the Docker proxy refuses any other), and the guard drops port 53 to
+  every other address, private or public. The guard writes a status after
+  each successful application, each host's worker reports it, and
+  `StarMailCellHostUnguarded` pages when a host with cells has no fresh
+  guard status (`StarMailTenantDnsUnrestricted` warns when DNS is open).
+  *Tests:* `netguard` and `docker_proxy` unit tests; integration
+  `cell_hosts_report_their_network_guard`; live `e2e_netguard` (blocked
   with the guard on and open with it off, proxy refusals, an old network
-  moved into the pool). PostgreSQL and the API are on the Compose network
+  moved into the pool) and `e2e_dns` (resolvers only, status reported,
+  existing cells re-provisioned). PostgreSQL and the API are on the Compose network
   and published on loopback only. The worker and the edge sit on every tenant network and
   listen on all interfaces, so a compromised cell reaches the edge's public
   ports (no more than any internet client can). The worker's metrics
@@ -277,7 +285,7 @@ Ranked by impact. Each is tracked until closed.
 | R2 | *Closed 2026-12-28.* The worker's metrics listener is bound to its Compose-network address, out of reach of tenant networks. | — |
 | R3 | *Mitigated 2026-12-28.* The derivation root rotates with a grace period: what was issued under the previous root keeps working until it is retired, and retirement waits for its dependents (or is forced). Remaining: tenants must act to move their webhook secrets and SCIM tokens, and a leaked root stays useful until it is retired. | Notify tenant administrators of secrets to rotate (console banner, webhook event). |
 | R4 | *Mitigated 2026-12-28; budgets shared 2026-12-29.* The API meters requests per address, per token, for expensive operations, and failed authentications per address (`429` with `Retry-After`). The budgets live in Postgres and every API replica spends the same ones, atomically and on the database clock, so adding replicas does not multiply them and a restart forgets nothing. Remaining: if Postgres fails, each replica falls back to budgets of its own (counted in `starmail_rate_limit_store_errors_total`); a spread flood from many addresses still costs one bucket row per address until pruned; and a token that has not yet authenticated is refused from an address that has spent its failure budget, until it refills. | Volumetric floods belong in front of the API (a CDN or the load balancer's own limits). |
-| R5 | *Mitigated 2026-12-28.* Tenant networks come from one pool that `starmail-netguard` (nftables, host network namespace) keeps away from the host and private networks, except DNS and replies; the Docker proxy refuses tenant networks outside the pool. Remaining: DNS to private resolvers stays open, the guard must run on every cell host, and IPv6 is not guarded (tenant networks are IPv4 only). | Restrict DNS to the configured resolvers; alert when a cell host runs without the guard. |
+| R5 | *Mitigated 2026-12-28; DNS and reporting 2026-12-29.* Tenant networks come from one pool that `starmail-netguard` (nftables, host network namespace) keeps away from the host and private networks, except replies; the Docker proxy refuses tenant networks outside the pool. DNS reaches only the resolvers in `STARMAIL_TENANT_DNS`: cells are given them (the proxy refuses any other) and the guard drops port 53 to every other address. Each host reports its guard (status file → worker check-in → API and metrics), and `StarMailCellHostUnguarded` pages when a host with cells has no fresh guard status. Remaining: DNS itself can still carry data out through the allowed resolvers (as through any public resolver), an empty `STARMAIL_TENANT_DNS` leaves DNS open (warned), and IPv6 is not guarded (tenant networks are IPv4 only). | Extend the guard before giving tenant networks IPv6. |
 | R6 | *Mitigated 2026-12-29.* With `STARMAIL_CELL_ENCRYPTION=luks`, each cell's data volume is a LUKS2 image keyed by a random per-tenant key sealed in the database, never on the host's disk; a cell cannot write plaintext before its volume is open; deleting a tenant erases its header and key (crypto-shredding). Remaining: while a host runs, its open volumes' keys are in kernel memory; the key passes over the internal docker-control network in plain HTTP; cellcrypt is privileged; no integrity protection (dm-integrity) against an attacker who writes to the disk. | TLS between worker and cellcrypt; authenticated encryption (dm-integrity) when its write cost is acceptable. |
 | R7 | *Closed 2026-12-28.* The edge pins each cell's certificate (SHA-256, recorded when the worker installs the cell's own key) and withholds logins from any other server. The SMTP hop carries no credentials and stays plain on the private network. | — |
 | R8 | *Mitigated 2026-12-28.* The worker ships the audit log in signed, chained segments to a bucket with S3 Object Lock (Compliance mode), checking each lock. Remaining: events not shipped yet (at most one interval, 5 minutes by default) can still be rewritten by a superuser, and verification must read each segment's original version. | Ship on commit (logical replication) to close the window; scheduled verification against the archive. |

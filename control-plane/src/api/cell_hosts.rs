@@ -55,7 +55,12 @@ const HOST_COLUMNS: &str = r#"
     COALESCE(h.last_seen_at > now() - make_interval(secs => $1), false) AS online,
     (SELECT count(*) FROM tenants t WHERE t.cell_host = h.id AND t.status <> 'deleted') AS cells,
     (SELECT count(*) FROM tenants t
-     WHERE t.cell_host_previous = h.id AND t.status <> 'deleted') AS cells_leaving
+     WHERE t.cell_host_previous = h.id AND t.status <> 'deleted') AS cells_leaving,
+    h.guard_applied_at,
+    COALESCE(h.guard_applied_at > now() - make_interval(secs => $1), false) AS guarded,
+    h.guard_resolvers, h.cell_resolvers,
+    COALESCE(cardinality(h.guard_resolvers) > 0 AND cardinality(h.cell_resolvers) > 0
+             AND h.cell_resolvers <@ h.guard_resolvers, false) AS dns_restricted
 "#;
 
 #[derive(Debug, FromRow, Serialize)]
@@ -78,6 +83,17 @@ pub struct CellHost {
     cells: i64,
     /// Cells moving away whose resources are still here.
     cells_leaving: i64,
+    /// When the host's tenant network guard last applied its rules.
+    guard_applied_at: Option<DateTime<Utc>>,
+    /// The guard applied its rules within the last two minutes
+    /// (`placement::GUARD_FRESH`, the same window as `online`).
+    guarded: bool,
+    /// The resolvers the guard lets DNS reach; empty, DNS is unrestricted.
+    guard_resolvers: Option<Vec<String>>,
+    /// The resolvers the host's worker gives cells.
+    cell_resolvers: Option<Vec<String>>,
+    /// Cells send DNS only to resolvers the guard allows.
+    dns_restricted: bool,
 }
 
 async fn list(State(state): State<AppState>, actor: Actor) -> Result<Json<Value>, ApiError> {

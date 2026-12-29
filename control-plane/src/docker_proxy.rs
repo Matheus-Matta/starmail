@@ -94,6 +94,10 @@ pub struct Policy {
     /// `STARMAIL_TENANT_SUBNETS`: when set, every tenant network must take
     /// exactly one subnet inside it, where `starmail-netguard` applies.
     pub subnets: Option<crate::netguard::TenantSubnets>,
+    /// `STARMAIL_TENANT_DNS`: the resolvers every networked cell must be
+    /// given, the only ones the guard lets DNS reach. Empty: cells keep
+    /// Docker's default and may not name any.
+    pub dns: Vec<String>,
 }
 
 /// A request the policy allows, and what the proxy must do with it.
@@ -383,6 +387,7 @@ impl Policy {
                 "PidsLimit",
                 "Init",
                 "LogConfig",
+                "Dns",
             ],
         )?;
         if strings(host, "CapDrop")? != ["ALL"] {
@@ -410,6 +415,18 @@ impl Policy {
             .unwrap_or_default();
         if network != "none" && self.tenant_of("net", network) != Some(tenant) {
             return Err("NetworkMode must be none or the tenant's network".into());
+        }
+        let mut dns = strings(host, "Dns")?;
+        dns.sort();
+        let mut expected = self.dns.clone();
+        expected.sort();
+        let dns_given = present(host, "Dns").is_some();
+        if (dns_given || network != "none") && dns != expected {
+            return Err(if expected.is_empty() {
+                "Dns is not allowed".into()
+            } else {
+                "Dns must be the configured tenant resolvers".into()
+            });
         }
         for bind in strings(host, "Binds")? {
             let mut fields = bind.splitn(3, ':');
@@ -1053,6 +1070,13 @@ impl ProxyConfig {
                     .map(|value| crate::netguard::TenantSubnets::parse(&value))
                     .transpose()
                     .map_err(|error| format!("STARMAIL_TENANT_SUBNETS: {error}"))?,
+                dns: crate::netguard::parse_resolvers(
+                    &var("STARMAIL_TENANT_DNS").unwrap_or_default(),
+                )
+                .map_err(|error| format!("STARMAIL_TENANT_DNS: {error}"))?
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
             },
         })
     }
@@ -1074,6 +1098,7 @@ mod tests {
             images: vec!["starmail/stalwart-oss:1.3.2".into()],
             peers: vec!["worker-1".into(), "edge-1".into()],
             subnets: None,
+            dns: Vec::new(),
         }
     }
 
@@ -1273,6 +1298,46 @@ mod tests {
         }));
         // The restore helper: no network, the tenant's volumes.
         assert!(!refused(&|b| b["HostConfig"]["NetworkMode"] = json!("none")));
+        // Without configured resolvers, a cell names none.
+        assert!(refused(&|b| b["HostConfig"]["Dns"] = json!(["10.0.0.53"])));
+        assert!(refused(
+            &|b| b["HostConfig"]["DnsOptions"] = json!(["ndots:0"])
+        ));
+        assert!(refused(
+            &|b| b["HostConfig"]["DnsSearch"] = json!(["corp.internal"])
+        ));
+        // With them, every networked cell is given exactly those.
+        let resolved = Policy {
+            dns: vec!["1.1.1.1".into(), "9.9.9.9".into()],
+            ..policy()
+        };
+        let check = |change: &dyn Fn(&mut Value)| {
+            let mut body = cell();
+            change(&mut body);
+            resolved.check_body(&container_check(), &body)
+        };
+        assert!(check(&|_| {}).is_err(), "resolvers are required");
+        assert_eq!(
+            check(&|b| b["HostConfig"]["Dns"] = json!(["9.9.9.9", "1.1.1.1"])),
+            Ok(())
+        );
+        for dns in [
+            json!(["1.1.1.1"]),
+            json!(["1.1.1.1", "9.9.9.9", "10.0.0.53"]),
+            json!(["10.0.0.53", "9.9.9.9"]),
+            json!([]),
+            json!("1.1.1.1"),
+        ] {
+            assert!(
+                check(&|b| b["HostConfig"]["Dns"] = dns.clone()).is_err(),
+                "{dns}"
+            );
+        }
+        // A helper without a network needs none.
+        assert_eq!(
+            check(&|b| b["HostConfig"]["NetworkMode"] = json!("none")),
+            Ok(())
+        );
     }
 
     #[test]

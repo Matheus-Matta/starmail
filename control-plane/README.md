@@ -1291,7 +1291,30 @@ host routes to.
   - to private, loopback, link-local, shared, multicast and reserved
     addresses, only replies, DNS, the pool itself and
     `STARMAIL_TENANT_EGRESS_ALLOW` pass;
-  - the public internet is untouched (cells send mail).
+  - the public internet is untouched (cells send mail), except DNS below.
+- **DNS to the configured resolvers only.** `STARMAIL_TENANT_DNS` (up to
+  three IPv4 addresses; Compose default `1.1.1.1,1.0.0.1`) names the
+  resolvers cells use. The worker gives each cell those resolvers (Docker's
+  embedded DNS forwards to them from the cell's network), and the Docker
+  proxy refuses a cell with any other resolver. The guard lets port 53
+  reach only those addresses: DNS to any other address, private or public,
+  is dropped, before the pool and the allowlist are considered. To use an
+  internal resolver, name it here, not in `STARMAIL_TENANT_EGRESS_ALLOW`.
+  Use the same value for the worker, the Docker proxy and netguard. When
+  the value changes, the host's worker re-provisions its running cells at
+  its next periodic pass (each cell is recreated, with its volumes kept).
+  Leave it empty to leave DNS unrestricted, and the host is reported.
+- **Reported per host.** After each successful application the guard
+  writes its status (`STARMAIL_NETGUARD_STATUS`, on a volume it shares with
+  the worker). Each worker check-in reports it:
+  `GET /v1/platform/cell-hosts/{host}` shows `guardAppliedAt`, `guarded`
+  (applied within two minutes), `guardResolvers`, `cellResolvers` and
+  `dnsRestricted`. The metrics are `starmail_cell_host_guarded`,
+  `starmail_cell_host_guard_age_seconds` and
+  `starmail_cell_host_guard_dns_restricted`. `StarMailCellHostUnguarded`
+  pages when a host with cells has no fresh guard status, and
+  `StarMailTenantDnsUnrestricted` warns when DNS is open on a host or the
+  worker and the guard name different resolvers.
 
   The pool itself stays open because the worker and the edge sit on each
   tenant network; Docker still drops traffic between two tenant networks.

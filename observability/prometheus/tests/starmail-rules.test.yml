@@ -125,6 +125,86 @@ tests:
         alertname: StarMailCellHostNearlyFull
         exp_alerts: []
 
+  # Cell hosts without their network guard, or with DNS unrestricted.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_cell_host_guarded{job="starmail-control-plane", instance="control-plane-api:8088", host="host-a"}'
+        values: "1x70"
+      - series: 'starmail_cell_host_guard_dns_restricted{job="starmail-control-plane", instance="control-plane-api:8088", host="host-a"}'
+        values: "1x70"
+      - series: 'starmail_cell_host_cells{job="starmail-control-plane", instance="control-plane-api:8088", host="host-a"}'
+        values: "3x70"
+      - series: 'starmail_cell_host_last_seen_age_seconds{job="starmail-control-plane", instance="control-plane-api:8088", host="host-a"}'
+        values: "10x70"
+      - series: 'starmail_cell_host_guarded{job="starmail-control-plane", instance="control-plane-api:8088", host="host-b"}'
+        values: "1 1 0x68"
+      - series: 'starmail_cell_host_guard_dns_restricted{job="starmail-control-plane", instance="control-plane-api:8088", host="host-b"}'
+        values: "0x70"
+      - series: 'starmail_cell_host_cells{job="starmail-control-plane", instance="control-plane-api:8088", host="host-b"}'
+        values: "2x70"
+      - series: 'starmail_cell_host_last_seen_age_seconds{job="starmail-control-plane", instance="control-plane-api:8088", host="host-b"}'
+        values: "10x70"
+      - series: 'starmail_cell_host_guarded{job="starmail-control-plane", instance="control-plane-api:8088", host="host-c"}'
+        values: "0x70"
+      - series: 'starmail_cell_host_guard_dns_restricted{job="starmail-control-plane", instance="control-plane-api:8088", host="host-c"}'
+        values: "0x70"
+      - series: 'starmail_cell_host_cells{job="starmail-control-plane", instance="control-plane-api:8088", host="host-c"}'
+        values: "0x70"
+      - series: 'starmail_cell_host_last_seen_age_seconds{job="starmail-control-plane", instance="control-plane-api:8088", host="host-c"}'
+        values: "10x70"
+      - series: 'starmail_cell_host_guarded{job="starmail-control-plane", instance="control-plane-api:8088", host="host-d"}'
+        values: "0x70"
+      - series: 'starmail_cell_host_cells{job="starmail-control-plane", instance="control-plane-api:8088", host="host-d"}'
+        values: "1x70"
+      - series: 'starmail_cell_host_last_seen_age_seconds{job="starmail-control-plane", instance="control-plane-api:8088", host="host-d"}'
+        values: "900+60x70"
+      - series: 'starmail_cell_host_guarded{job="starmail-control-plane", instance="control-plane-api:8088", host="host-e"}'
+        values: "1x70"
+      - series: 'starmail_cell_host_guard_dns_restricted{job="starmail-control-plane", instance="control-plane-api:8088", host="host-e"}'
+        values: "0x70"
+      - series: 'starmail_cell_host_cells{job="starmail-control-plane", instance="control-plane-api:8088", host="host-e"}'
+        values: "1x70"
+      - series: 'starmail_cell_host_last_seen_age_seconds{job="starmail-control-plane", instance="control-plane-api:8088", host="host-e"}'
+        values: "10x70"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: StarMailCellHostUnguarded
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: StarMailCellHostUnguarded
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              audience: platform
+              host: host-b
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellhostunguarded
+              summary: A cell host runs cells without its tenant network guard
+              description: >-
+                Host host-b is up with cells, but its tenant network
+                guard has not applied its rules lately or reports no status. Its
+                rules stay in place while the host keeps them, but a host that
+                restarted or never ran the guard lets cells reach the host and
+                private networks.
+      - eval_time: 30m
+        alertname: StarMailTenantDnsUnrestricted
+        exp_alerts: []
+      - eval_time: 61m
+        alertname: StarMailTenantDnsUnrestricted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              audience: platform
+              host: host-e
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailtenantdnsunrestricted
+              summary: Cells on a host may send DNS to any address
+              description: >-
+                On host host-e the guard allows no resolvers, or the
+                worker gives cells resolvers the guard does not allow (their DNS
+                then fails). Set the same STARMAIL_TENANT_DNS for the worker, the
+                Docker proxy and netguard.
+
   # Audit archive backlog.
   - interval: 1m
     input_series:

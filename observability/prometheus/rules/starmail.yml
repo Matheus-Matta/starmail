@@ -77,6 +77,39 @@ groups:
             of its capacity. New tenants go to other hosts; when all are
             full, creating a tenant fails.
 
+      - alert: StarMailCellHostUnguarded
+        expr: >-
+          min by (host) (starmail_cell_host_guarded) == 0
+          and on (host) max by (host) (starmail_cell_host_cells) > 0
+          and on (host) max by (host) (starmail_cell_host_last_seen_age_seconds) < 300
+        for: 5m
+        labels: {severity: critical, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellhostunguarded
+          summary: A cell host runs cells without its tenant network guard
+          description: >-
+            Host {{ $labels.host }} is up with cells, but its tenant network
+            guard has not applied its rules lately or reports no status. Its
+            rules stay in place while the host keeps them, but a host that
+            restarted or never ran the guard lets cells reach the host and
+            private networks.
+
+      - alert: StarMailTenantDnsUnrestricted
+        expr: >-
+          max by (host) (starmail_cell_host_guard_dns_restricted) == 0
+          and on (host) min by (host) (starmail_cell_host_guarded) == 1
+          and on (host) max by (host) (starmail_cell_host_cells) > 0
+        for: 1h
+        labels: {severity: warning, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailtenantdnsunrestricted
+          summary: Cells on a host may send DNS to any address
+          description: >-
+            On host {{ $labels.host }} the guard allows no resolvers, or the
+            worker gives cells resolvers the guard does not allow (their DNS
+            then fails). Set the same STARMAIL_TENANT_DNS for the worker, the
+            Docker proxy and netguard.
+
       - alert: StarMailWorkerDown
         expr: up{job="starmail-worker"} == 0
         for: 2m
