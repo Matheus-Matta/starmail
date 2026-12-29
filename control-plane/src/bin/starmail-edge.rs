@@ -51,6 +51,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     tasks.spawn(edge::serve(listener, config.clone(), routes.clone()));
+    if let Some(relay) = config.relay.clone() {
+        let listener = TcpListener::bind(relay.bind).await?;
+        tasks.spawn(edge::relay::serve(
+            listener,
+            relay,
+            config.clone(),
+            routes.clone(),
+        ));
+    }
     if let Some((bind, token)) = config.metrics.clone() {
         tasks.spawn(edge::metrics::serve(bind, token));
     }

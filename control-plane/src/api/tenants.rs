@@ -54,7 +54,15 @@ async fn get_cell(
     .fetch_optional(&state.pool)
     .await?
     .ok_or_else(|| ApiError::not_found("tenant cell"))?;
-    Ok(Json(json!({"data": cell})))
+    let (host, previous): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT cell_host, cell_host_previous FROM tenants WHERE id = $1")
+            .bind(tenant_id)
+            .fetch_one(&state.pool)
+            .await?;
+    let mut data = serde_json::to_value(&cell).map_err(ApiError::internal)?;
+    data["cellHost"] = json!(host);
+    data["movingFrom"] = json!(previous);
+    Ok(Json(json!({"data": data})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,10 +133,23 @@ async fn create(
     let slug = validation::slug(&request.slug)?;
     let display_name = validation::display_name(&request.display_name)?;
     let plan = validation::plan(&request.plan)?;
+    for (field, value) in [("cellHost", &request.cell_host), ("zone", &request.zone)] {
+        if value
+            .as_deref()
+            .is_some_and(|value| !crate::placement::valid_id(value))
+        {
+            return Err(ApiError::bad_request(
+                "invalid_placement",
+                format!("{field} is 1-63 lowercase letters, digits and dashes"),
+            ));
+        }
+    }
     let request = CreateTenantRequest {
         slug,
         display_name,
         plan,
+        cell_host: request.cell_host,
+        zone: request.zone,
     };
     let key = Key::from_request(&headers, "POST", "/v1/tenants", &request)?;
     let mut tx = state.pool.begin().await?;
@@ -138,11 +159,29 @@ async fn create(
         return Ok((cached.status, Json(cached.body)));
     }
 
+    use crate::placement::{Constraints, Placement};
+    let constraints = Constraints {
+        host: request.cell_host.as_deref(),
+        zone: request.zone.as_deref(),
+        exclude: None,
+    };
+    let cell_host = match crate::placement::choose(&mut tx, &constraints).await? {
+        Placement::Host(host) => Some(host),
+        // A single-host deployment whose worker has not started yet.
+        Placement::Unregistered if request.cell_host.is_none() && request.zone.is_none() => None,
+        _ => {
+            return Err(ApiError::conflict(
+                "no_cell_host_available",
+                "no cell host is active, online and below its capacity for this tenant",
+            ));
+        }
+    };
+
     let tenant_id = Uuid::now_v7();
     let insert = sqlx::query_as::<_, Tenant>(sqlx::AssertSqlSafe(format!(
         r#"
-        INSERT INTO tenants (id, slug, display_name, plan)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO tenants (id, slug, display_name, plan, cell_host)
+        VALUES ($1, $2, $3, $4, $5)
         RETURNING {TENANT_COLUMNS}
         "#
     )))
@@ -150,6 +189,7 @@ async fn create(
     .bind(&request.slug)
     .bind(&request.display_name)
     .bind(&request.plan)
+    .bind(&cell_host)
     .fetch_one(&mut *tx)
     .await;
 
@@ -188,11 +228,11 @@ async fn create(
         "tenant.created",
         "tenant",
         tenant.id.to_string(),
-        json!({"slug": tenant.slug, "plan": tenant.plan}),
+        json!({"slug": tenant.slug, "plan": tenant.plan, "cellHost": cell_host}),
     )
     .await?;
 
-    let body = json!({"data": tenant, "meta": {"jobId": job_id}});
+    let body = json!({"data": tenant, "meta": {"jobId": job_id, "cellHost": cell_host}});
     key.finish(&mut tx, &actor, StatusCode::CREATED, &body)
         .await?;
     tx.commit().await?;
@@ -262,12 +302,29 @@ async fn transition(
             r#"
             UPDATE jobs SET status = 'cancelled', payload = '{}'::jsonb,
                 last_error = 'cancelled by tenant deletion', updated_at = now()
-            WHERE tenant_id = $1 AND status = 'pending'
+            WHERE tenant_id = $1 AND status = 'pending' AND kind <> 'release_cell'
             "#,
         )
         .bind(tenant_id)
         .execute(&mut *tx)
         .await?;
+        // A cell caught in a move: the host it was leaving still has its
+        // resources (the deletion removes those on its current host).
+        sqlx::query(
+            r#"
+            INSERT INTO jobs (id, tenant_id, kind, cell_host)
+            SELECT $2, id, 'release_cell', cell_host_previous FROM tenants
+            WHERE id = $1 AND cell_host_previous IS NOT NULL
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(Uuid::now_v7())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE tenants SET cell_host_previous = NULL WHERE id = $1")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
     }
 
     let tenant = sqlx::query_as::<_, Tenant>(sqlx::AssertSqlSafe(format!(

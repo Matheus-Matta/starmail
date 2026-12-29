@@ -38,6 +38,45 @@ groups:
             while the store fails: with several replicas the limits
             multiply until it answers again.
 
+      - alert: StarMailCellHostDown
+        expr: >-
+          max by (host) (starmail_cell_host_last_seen_age_seconds) > 300
+          and on (host) max by (host) (starmail_cell_host_cells) > 0
+        for: 2m
+        labels: {severity: critical, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellhostdown
+          summary: A cell host's workers stopped checking in
+          description: >-
+            No worker of host {{ $labels.host }} has checked in for
+            {{ $value | humanizeDuration }}. Its tenants' jobs wait, and
+            if the host itself is down so is their mail.
+
+      - alert: StarMailCellMoveStuck
+        expr: max(starmail_cell_move_oldest_age_seconds) > 3600
+        for: 5m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellmovestuck
+          summary: A cell move has not finished in an hour
+          description: >-
+            A cell has been moving for {{ $value | humanizeDuration }}; its
+            mail is deferred until the move finishes or rolls back.
+
+      - alert: StarMailCellHostNearlyFull
+        expr: >-
+          max by (host) (starmail_cell_host_cells)
+          / max by (host) (starmail_cell_host_capacity) >= 0.9
+        for: 30m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellhostnearlyfull
+          summary: A cell host is nearly full
+          description: >-
+            Host {{ $labels.host }} holds {{ $value | humanizePercentage }}
+            of its capacity. New tenants go to other hosts; when all are
+            full, creating a tenant fails.
+
       - alert: StarMailWorkerDown
         expr: up{job="starmail-worker"} == 0
         for: 2m

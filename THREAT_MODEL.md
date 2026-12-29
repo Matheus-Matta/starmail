@@ -45,11 +45,12 @@ authentication path or a stored secret changes.
  worker ──cell admin credential──▶ cell management API (tenant network)
  worker ──HTTPS──▶ webhook receivers, S3, IMAP migration sources (internet)
  cell ──SMTP──▶ internet (outbound mail)
+ edge (host A) ──TLS, pinned, relay token──▶ edge relay (host B) ──▶ cell on host B
 ```
 
 B1 internet ↔ edge · B2 browser ↔ console ↔ API · B3 machine clients ↔ API ·
 B4 API/worker ↔ database · B5 worker ↔ Docker · B6 worker/edge ↔ cells ·
-B7 worker ↔ outside services · B8 tenant ↔ tenant.
+B7 worker ↔ outside services · B8 tenant ↔ tenant · B9 cell host ↔ cell host.
 
 ## Threats and controls
 
@@ -237,6 +238,35 @@ place and the test that holds it.
   per-backup data keys sealed under the master key; the S3 store sees only
   ciphertext and SHA-256 digests.
 
+### B9 — cell host ↔ cell host
+
+Cells can run on several hosts; each host's edge joins only its own
+tenant networks, and reaches other hosts' cells through their edge relay.
+
+- **S — a false relay.** An edge opens TLS to another host's relay and
+  accepts only the certificate whose SHA-256 is registered for that host
+  (`cell_hosts.relay_fingerprint`, set by a platform administrator). A
+  route naming a relay without a valid pin is deferred, never used
+  unpinned. *Tests:* `edge::relay` unit test (wrong pin refused).
+- **S — a false edge.** The relay requires the relay token
+  (`STARMAIL_EDGE_RELAY_TOKEN`, compared in constant time) before it
+  connects anywhere. *Tests:* `edge::relay` (wrong or missing token).
+- **E — the relay as a pivot.** A relay connects only to its own host's
+  cells (routes it holds without a relay), and only to their SMTP and
+  client ports, never the management port or anything else on the
+  network. *Tests:* `edge::relay` (other hosts' cells, other ports and
+  other services refused).
+- **I/T — mail between hosts.** Inside the relay's TLS the bytes are
+  what the edge would send the cell directly: plain SMTP (no credentials),
+  or TLS pinned to the cell's own certificate for mail clients, so a relay
+  never sees a client's password.
+- **Tenant isolation across hosts.** A tenant's cell, network, volumes and
+  key are on one host at a time. Only the workers of that host claim its
+  jobs. A move stops the cell before it copies the data, and removes the
+  old resources only once the new cell runs. *Tests:* integration
+  `cells_are_placed_on_hosts_and_move_between_them`; live `e2e_hosts`
+  (two Docker daemons).
+
 ## Residual risks
 
 Ranked by impact. Each is tracked until closed.
@@ -252,6 +282,7 @@ Ranked by impact. Each is tracked until closed.
 | R7 | *Closed 2026-12-28.* The edge pins each cell's certificate (SHA-256, recorded when the worker installs the cell's own key) and withholds logins from any other server. The SMTP hop carries no credentials and stays plain on the private network. | — |
 | R8 | *Mitigated 2026-12-28.* The worker ships the audit log in signed, chained segments to a bucket with S3 Object Lock (Compliance mode), checking each lock. Remaining: events not shipped yet (at most one interval, 5 minutes by default) can still be rewritten by a superuser, and verification must read each segment's original version. | Ship on commit (logical replication) to close the window; scheduled verification against the archive. |
 | R9 | No external penetration test or independent licence review yet. | Phase 6 exit criterion. |
+| R10 | *Opened 2026-12-29 (cells across hosts).* Every cell host is fully trusted: its worker holds the database credentials and the master key like any worker, and its edge holds the relay token shared by every edge. A compromised host therefore reaches every tenant through the database. With the token, it can also open relay connections to other hosts' cells with any client address in the PROXY header; those reach only SMTP and the client ports, as an internet client would, but SPF and rate limits then see that forged address. | Per-host relay credentials (mutual TLS, a key per host); scope a host's database access to its own tenants. |
 
 ## How to keep this current
 

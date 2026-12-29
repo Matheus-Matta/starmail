@@ -65,6 +65,66 @@ tests:
                 while the store fails: with several replicas the limits
                 multiply until it answers again.
 
+  # Cell hosts: a host gone silent, a move that hangs, a host filling up.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_cell_host_last_seen_age_seconds{job="starmail-control-plane", instance="control-plane-api:8088", host="host-a"}'
+        values: "10 20 10 20 10 20 10 20 10 20 10 20"
+      - series: 'starmail_cell_host_last_seen_age_seconds{job="starmail-control-plane", instance="control-plane-api:8088", host="host-b"}'
+        values: "10 70+60x11"
+      - series: 'starmail_cell_host_last_seen_age_seconds{job="starmail-control-plane", instance="control-plane-api-2:8088", host="host-b"}'
+        values: "10 70+60x11"
+      - series: 'starmail_cell_host_last_seen_age_seconds{job="starmail-control-plane", instance="control-plane-api:8088", host="host-c"}'
+        values: "900+60x11"
+      - series: 'starmail_cell_host_cells{job="starmail-control-plane", instance="control-plane-api:8088", host="host-a"}'
+        values: "9x11"
+      - series: 'starmail_cell_host_cells{job="starmail-control-plane", instance="control-plane-api:8088", host="host-b"}'
+        values: "4x11"
+      - series: 'starmail_cell_host_cells{job="starmail-control-plane", instance="control-plane-api-2:8088", host="host-b"}'
+        values: "4x11"
+      - series: 'starmail_cell_host_cells{job="starmail-control-plane", instance="control-plane-api:8088", host="host-c"}'
+        values: "0x11"
+      - series: 'starmail_cell_host_capacity{job="starmail-control-plane", instance="control-plane-api:8088", host="host-a"}'
+        values: "10x11"
+      - series: 'starmail_cell_move_oldest_age_seconds{job="starmail-control-plane", instance="control-plane-api:8088"}'
+        values: "0 0 0 3500+60x8"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: StarMailCellHostDown
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: StarMailCellHostDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              audience: platform
+              host: host-b
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellhostdown
+              summary: A cell host's workers stopped checking in
+              description: >-
+                No worker of host host-b has checked in for
+                9m 10s. Its tenants' jobs wait, and
+                if the host itself is down so is their mail.
+      - eval_time: 5m
+        alertname: StarMailCellMoveStuck
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: StarMailCellMoveStuck
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              audience: platform
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellmovestuck
+              summary: A cell move has not finished in an hour
+              description: >-
+                A cell has been moving for 1h 6m 20s; its
+                mail is deferred until the move finishes or rolls back.
+      - eval_time: 11m
+        alertname: StarMailCellHostNearlyFull
+        exp_alerts: []
+
   # Audit archive backlog.
   - interval: 1m
     input_series:

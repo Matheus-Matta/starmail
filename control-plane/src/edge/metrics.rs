@@ -69,6 +69,10 @@ pub struct EdgeMetrics {
     pub messages: CounterVec,
     pub logins: CounterVec,
     pub route_refreshes: CounterVec,
+    /// Connections this edge opened through another host's relay.
+    pub relayed: CounterVec,
+    /// Connections other hosts' edges opened on this edge's relay.
+    pub relay_accepted: CounterVec,
     routes: Mutex<Option<(Instant, usize)>>,
 }
 
@@ -95,6 +99,16 @@ impl EdgeMetrics {
             route_refreshes: CounterVec::new(
                 "starmail_edge_route_refreshes_total",
                 "Route table fetches from the control plane, by outcome.",
+                &["outcome"],
+            ),
+            relayed: CounterVec::new(
+                "starmail_edge_relayed_total",
+                "Connections to cells on other hosts through their relay, by host and outcome.",
+                &["host", "outcome"],
+            ),
+            relay_accepted: CounterVec::new(
+                "starmail_edge_relay_connections_total",
+                "Relay connections from other hosts' edges, by outcome.",
                 &["outcome"],
             ),
             routes: Mutex::new(None),
@@ -129,6 +143,8 @@ impl EdgeMetrics {
         self.messages.render(&mut out);
         self.logins.render(&mut out);
         self.route_refreshes.render(&mut out);
+        self.relayed.render(&mut out);
+        self.relay_accepted.render(&mut out);
         let routes = *self.routes.lock().unwrap_or_else(|e| e.into_inner());
         Family::gauge(
             &mut out,

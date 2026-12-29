@@ -55,6 +55,12 @@ pub struct Config {
     /// `STARMAIL_BACKUP_MODE`: `online` (default) backs running cells up
     /// while they serve; `offline` always stops the cell for the copy.
     pub backup_online: bool,
+    /// `STARMAIL_BACKUP_DIR_SHARED`: every cell host mounts the same backup
+    /// directory, so a cell can move between hosts with local backups.
+    pub backup_dir_shared: bool,
+    /// `STARMAIL_CELL_HOST`: the host this worker runs cells on (default
+    /// `default`). Each host's workers claim only its tenants' jobs.
+    pub cell_host: String,
     /// `STARMAIL_METRICS_TOKEN`: bearer token of every metrics endpoint;
     /// without it they answer 404.
     pub metrics_token: Option<String>,
@@ -539,6 +545,12 @@ impl Config {
             _ => return Err(ConfigError::Invalid("STARMAIL_BACKUP_MODE")),
         };
 
+        let backup_dir_shared = parse_switch("STARMAIL_BACKUP_DIR_SHARED", false)?;
+        let cell_host = match optional("STARMAIL_CELL_HOST", crate::placement::DEFAULT_HOST).trim()
+        {
+            host if crate::placement::valid_id(host) => host.to_owned(),
+            _ => return Err(ConfigError::Invalid("STARMAIL_CELL_HOST")),
+        };
         let metrics_token = optional_token("STARMAIL_METRICS_TOKEN")?;
         let metrics_bind = match optional("STARMAIL_METRICS_BIND", "").trim() {
             "" => None,
@@ -603,6 +615,8 @@ impl Config {
             backup_s3,
             audit_archive,
             backup_online,
+            backup_dir_shared,
+            cell_host,
             metrics_token,
             metrics_bind,
             alertmanager_token,

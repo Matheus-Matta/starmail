@@ -11,7 +11,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl nftables cryptsetup-bin e2fsprogs mount \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 2000 --create-home starmail \
-    && install -d -o starmail -g starmail -m 0700 /var/lib/starmail/backups
+    && install -d -o starmail -g starmail -m 0700 /var/lib/starmail/backups /var/lib/starmail-edge
 COPY --from=builder /build/target/release/starmail-control-plane /usr/local/bin/starmail-control-plane
 COPY --from=builder /build/target/release/starmail-edge /usr/local/bin/starmail-edge
 COPY --from=builder /build/target/release/starmail-docker-proxy /usr/local/bin/starmail-docker-proxy

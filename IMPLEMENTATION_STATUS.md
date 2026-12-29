@@ -2239,8 +2239,142 @@ Not covered yet:
   replicated one in production.
 - Cell metrics are discovered through the first worker.
 - Cells, docker-proxy, cellcrypt and the edge share one host: placing
-  cells on several hosts is the next step.
+  cells on several hosts is the next step (done below).
 
-Remaining: cell placement across hosts, DNS restricted to configured
-resolvers, shipping the audit log on commit, external penetration test
-and licence review.
+## 2026-12-29 — Cells across hosts
+
+- Cell hosts (migration `0022`):
+  - `cell_hosts`: each host has a state (`active`/`cordoned`), a
+    capacity, a zone and its edge relay (address and certificate
+    SHA-256).
+  - `tenants.cell_host` records where a tenant's cell runs;
+    `tenants.cell_host_previous` is set during a move.
+  - `jobs.cell_host` lets a job name its host. `backups.cell_host`
+    records which host wrote a backup.
+  - Cell status `moving` and backup trigger `pre_move` are new.
+  - Existing cells are placed on `default`.
+- Workers:
+  - `STARMAIL_CELL_HOST` (default `default`) names the worker's host. The
+    worker registers it and checks in every 30 seconds.
+  - A worker claims only its host's tenants' jobs, and the jobs that name
+    its host. A tenant placed before any host existed goes to the first
+    worker to claim it.
+  - Volume unlocks and the removal of local backup files run once per
+    host. Key expiry and bucket files stay fleet-wide. A backup in another
+    host's local directory is not restored (`backup_on_another_host`).
+  - The cell metrics targets list only the worker's host's cells.
+- Placement (`src/placement.rs`):
+  - A new tenant goes to the active, online host (checked in within two
+    minutes) with the fewest cells, below its capacity, under one
+    advisory lock so capacities hold.
+  - `cellHost` and `zone` narrow the choice. No host available:
+    `409 no_cell_host_available`.
+- Moves (`src/worker/moves.rs`):
+  - `POST /v1/tenants/{id}/move` records the target at once and marks the
+    cell `moving` (mail deferred). Work already queued runs on the old
+    host.
+  - Then `move_tenant` (old host: stop and offline backup), then
+    `move_tenant_in` (new host: restore, start), then `release_cell`
+    (old host: remove the resources; unordered, so it never holds the
+    tenant back). Each step takes the previous one's place in the
+    tenant's order.
+  - A step that fails for good rolls the move back: the tenant returns to
+    the old host, whose data is untouched, and its cell starts again.
+  - A move needs a backup the target can read: S3, or a shared directory
+    (`STARMAIL_BACKUP_DIR_SHARED`). Without one, it is refused before the
+    cell stops.
+  - Deleting a tenant mid-move also releases the host it was leaving.
+- API, platform administrators only, every change audited:
+  - `GET /v1/platform/cell-hosts` and `GET /v1/platform/cell-hosts/{host}`;
+  - `PATCH` (state, capacity, zone, relay), with `If-Match`;
+  - `POST .../drain`: cordons the host and moves every cell it can,
+    listing the ones it could not;
+  - `DELETE`: only a host without cells or queued work.
+  - The cell view shows `cellHost` and `movingFrom`.
+- Mail edge relay (`src/edge/relay.rs`):
+  - Each host's edge joins only its own tenant networks.
+    `STARMAIL_EDGE_CELL_HOST` asks for that host's route table, in which
+    another host's cell carries that host's relay (`via`). A host without
+    a registered relay is deferred.
+  - The relay listens on `STARMAIL_EDGE_RELAY_BIND` (TLS). Its certificate
+    is generated when missing and its SHA-256 logged at start.
+  - The asking edge pins that certificate and presents
+    `STARMAIL_EDGE_RELAY_TOKEN` (constant-time check). The relay connects
+    only to its own host's cells, on their SMTP and client ports, then
+    copies bytes.
+  - Through the relay the edge sends what it would send the cell
+    directly: PROXY header, then SMTP, or TLS pinned to the cell's
+    certificate, so passwords never appear in the relay.
+- Metrics and alerts:
+  - API: `starmail_cell_host_info`, `_last_seen_age_seconds`, `_cells`,
+    `_capacity`, `starmail_cell_moves_in_progress` and
+    `starmail_cell_move_oldest_age_seconds`.
+  - Edge: `starmail_edge_relayed_total{host,outcome}` and
+    `starmail_edge_relay_connections_total{outcome}`.
+  - Alerts StarMailCellHostDown (critical), StarMailCellMoveStuck and
+    StarMailCellHostNearlyFull, each with a runbook and promtool tests.
+- `compose.cell-host.yml`: one more cell host (worker, docker-proxy,
+  netguard, edge with relay, optional cellcrypt) against the main
+  deployment's Postgres and API. The main compose passes
+  `STARMAIL_CELL_HOST`, `STARMAIL_BACKUP_DIR_SHARED` and the edge relay
+  settings through, and keeps the relay certificate on a volume.
+  `check-pins` covers the new file.
+- Docs:
+  - control-plane README "Cells across hosts";
+  - THREAT_MODEL: boundary B9 (cell host to cell host) and R10 (every
+    host is fully trusted; the relay token is shared);
+  - INCIDENT_RESPONSE: the three runbooks, and "Cell host lost" uses
+    cordon;
+  - OpenAPI and `.env.example`.
+
+Validation:
+
+- `cargo fmt`, `cargo clippy --all-targets`: clean.
+- Unit tests: 152 passed (including the edge relay end to end: wrong
+  token, unknown cell, wrong pin and missing token all refused). Routes
+  test: passed against the updated OpenAPI document.
+- Integration suite (PostgreSQL): 24 passed. The new test
+  `cells_are_placed_on_hosts_and_move_between_them` covers placement,
+  capacity, zones, cordoning, routes with `via`, a move, a drain, a rollback
+  of a move whose target cannot read the backup, and host removal. The first
+  full run failed 2 tests. The isolation matrix did not classify the new
+  `/v1/platform/cell-hosts` operations. The HA test did not expect the new
+  per-host `host:<id>` task. Both tests now cover the new behaviour: a
+  tenant administrator is refused on every cell-host operation, and the
+  per-host task runs once per host, outside the cluster maintenance lock.
+- promtool: rule tests pass with the 3 new alerts.
+- `check-runbooks.py`: 35 alerts, 0 problems.
+- `check-pins.py`: 27 images, 0 problems (now scans `compose.cell-host.yml`).
+- Licence gate: passed.
+- Live, on two Docker daemons (`e2e_hosts.py`): 41 of 41 checks passed.
+  - Host-a was the local daemon and host-b a `docker:28.5-dind` daemon
+    running `compose.cell-host.yml`, with a shared backup volume.
+  - Relays registered their fingerprints from the edge logs, and each
+    daemon held only its own cells.
+  - Mail and IMAP worked in both directions through the pinned relay, and
+    the relay metrics counted them.
+  - The relay refused a wrong token, a target that is not a cell, a cell's
+    port 8080 and a cell on another host.
+  - Moving a cell from host-b to host-a took 21 s, deferred mail during
+    the move, kept the data and released the old resources. Draining host-a
+    moved both of its cells to host-b, and a cordoned host refused a new
+    cell. The API metrics matched, and teardown left nothing behind.
+  - The first run failed 2 checks:
+    - The relay fingerprint was logged under the binary's target, which
+      `RUST_LOG` filtered out. It is now logged by the library.
+    - The leftovers check counted host-b's own services. It now excludes
+      them.
+
+Not covered yet:
+
+- Every host is fully trusted (R10): it reaches every tenant through the
+  database and shares the relay token. Per-host credentials are the next
+  step.
+- A move goes through an offline backup: mail is deferred for the
+  duration (21 s for a small cell here), not live-migrated.
+- A host that is gone cannot export: its tenants are restored from their
+  backups, not moved.
+
+Remaining: DNS restricted to configured resolvers (R5), shipping the
+audit log on commit (R8), per-host credentials (R10), external
+penetration test and licence review.

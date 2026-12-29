@@ -24,7 +24,7 @@ use tokio::{
         AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
         BufReader,
     },
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::Semaphore,
     time::timeout,
 };
@@ -70,6 +70,15 @@ pub struct EdgeConfig {
     pub cell_tls: Option<client::CellTls>,
     /// Where the edge serves its metrics, and their bearer token.
     pub metrics: Option<(SocketAddr, String)>,
+    /// `STARMAIL_EDGE_CELL_HOST`: the cell host this edge runs on. Its
+    /// route table then names other hosts' cells through their relays.
+    pub cell_host: Option<String>,
+    /// `STARMAIL_EDGE_RELAY_BIND`: where other hosts' edges reach this
+    /// host's cells.
+    pub relay: Option<Arc<relay::RelayListener>>,
+    /// `STARMAIL_EDGE_RELAY_TOKEN`: shared by every host's edge; presented
+    /// to other relays and required from their edges.
+    pub relay_token: Option<String>,
 }
 
 /// The client listeners the edge offers; each is optional.
@@ -180,7 +189,51 @@ impl EdgeConfig {
                 Some((bind, token))
             }
         };
+        let cell_host = match var("STARMAIL_EDGE_CELL_HOST") {
+            None => None,
+            Some(host) if crate::placement::valid_id(&host) => Some(host),
+            Some(_) => return Err(EdgeConfigError::Invalid("STARMAIL_EDGE_CELL_HOST")),
+        };
+        let mut routes_url = parsed;
+        if let Some(host) = &cell_host {
+            routes_url.query_pairs_mut().append_pair("host", host);
+        }
+        let routes_url = routes_url.to_string();
+        let relay_token = var("STARMAIL_EDGE_RELAY_TOKEN");
+        if relay_token
+            .as_deref()
+            .is_some_and(|token| !crate::config::valid_token(token))
+        {
+            return Err(EdgeConfigError::Invalid("STARMAIL_EDGE_RELAY_TOKEN"));
+        }
+        let relay = match listener("STARMAIL_EDGE_RELAY_BIND")? {
+            None => None,
+            Some(bind) => {
+                if relay_token.is_none() {
+                    return Err(EdgeConfigError::Missing("STARMAIL_EDGE_RELAY_TOKEN"));
+                }
+                let cert = var("STARMAIL_EDGE_RELAY_CERT")
+                    .ok_or(EdgeConfigError::Missing("STARMAIL_EDGE_RELAY_CERT"))?;
+                let key = var("STARMAIL_EDGE_RELAY_KEY")
+                    .ok_or(EdgeConfigError::Missing("STARMAIL_EDGE_RELAY_KEY"))?;
+                let name = format!(
+                    "{}.relay.starmail.internal",
+                    cell_host
+                        .as_deref()
+                        .unwrap_or(crate::placement::DEFAULT_HOST)
+                );
+                let (tls, fingerprint) = relay::load_or_generate(&cert, &key, &name)?;
+                Some(Arc::new(relay::RelayListener {
+                    bind,
+                    tls,
+                    fingerprint,
+                }))
+            }
+        };
         Ok(Self {
+            cell_host,
+            relay,
+            relay_token,
             metrics,
             bind,
             hostname,
@@ -224,6 +277,7 @@ fn load_tls(cert: &str, key: &str) -> Result<Arc<rustls::ServerConfig>, EdgeConf
 
 pub mod client;
 pub mod metrics;
+pub mod relay;
 
 use metrics::METRICS;
 
@@ -231,9 +285,10 @@ use metrics::METRICS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    /// The cell's SMTP address (`host:port`), and the SHA-256 of its
-    /// certificate, pinned when the edge opens TLS to the cell.
-    Deliver(String, Option<String>),
+    /// The cell's SMTP address (`host:port`), the SHA-256 of its
+    /// certificate, pinned when the edge opens TLS to the cell, and the
+    /// relay of the cell's host when that is another host.
+    Deliver(String, Option<String>, Option<Arc<relay::Relay>>),
     /// The tenant is suspended or its cell is not ready: try again later.
     Defer,
 }
@@ -270,6 +325,14 @@ struct RouteEntry {
     upstream: Option<String>,
     #[serde(rename = "tlsFingerprint")]
     tls_fingerprint: Option<String>,
+    via: Option<RelayEntry>,
+}
+
+#[derive(Deserialize)]
+struct RelayEntry {
+    host: String,
+    address: String,
+    fingerprint: String,
 }
 
 fn parse_routes(body: &[u8]) -> Result<HashMap<String, Route>, serde_json::Error> {
@@ -279,12 +342,27 @@ fn parse_routes(body: &[u8]) -> Result<HashMap<String, Route>, serde_json::Error
         .into_iter()
         .map(|entry| {
             let route = match (entry.action.as_str(), entry.upstream) {
-                ("deliver", Some(upstream)) => Route::Deliver(
-                    upstream,
-                    entry
+                ("deliver", Some(upstream)) => {
+                    let pin = entry
                         .tls_fingerprint
-                        .filter(|pin| crate::cell_tls::valid_fingerprint(pin)),
-                ),
+                        .filter(|pin| crate::cell_tls::valid_fingerprint(pin));
+                    match entry.via {
+                        None => Route::Deliver(upstream, pin, None),
+                        Some(via) if crate::cell_tls::valid_fingerprint(&via.fingerprint) => {
+                            Route::Deliver(
+                                upstream,
+                                pin,
+                                Some(Arc::new(relay::Relay {
+                                    host: via.host,
+                                    address: via.address,
+                                    fingerprint: via.fingerprint,
+                                })),
+                            )
+                        }
+                        // A relay that cannot be pinned is not used.
+                        Some(_) => Route::Defer,
+                    }
+                }
                 _ => Route::Defer,
             };
             (entry.domain.to_ascii_lowercase(), route)
@@ -373,7 +451,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 struct Upstream {
     target: String,
-    stream: BufReader<TcpStream>,
+    stream: BufReader<Box<dyn Io>>,
 }
 
 struct Session<'a> {
@@ -640,20 +718,33 @@ impl<'a> Session<'a> {
                     .await?;
                 return Ok(Next::Continue);
             }
-            Some(Route::Deliver(target, _)) => target.clone(),
+            Some(Route::Deliver(target, _, via)) => (target.clone(), via.clone()),
         };
-        match &self.upstream {
+        let (target, via) = target;
+        let open_to = self
+            .upstream
+            .as_ref()
+            .map(|upstream| upstream.target == target);
+        match open_to {
             // One transaction goes to one cell: senders deliver the other
             // recipients in another transaction (RFC 5321 section 4.5.3.1.10).
-            Some(upstream) if upstream.target != target => {
+            Some(false) => {
                 self.reply("452 4.5.3 Too many recipients for this transaction")
                     .await?;
                 return Ok(Next::Continue);
             }
-            Some(_) => {}
+            Some(true) => {}
             None => {
                 let helo = self.helo.clone().unwrap_or_else(|| "unknown".to_owned());
-                let upstream = match connect(&target, self.peer, &helo).await {
+                let upstream = match connect(
+                    &target,
+                    via.as_deref(),
+                    self.config.relay_token.as_deref(),
+                    self.peer,
+                    &helo,
+                )
+                .await
+                {
                     Ok(upstream) => upstream,
                     Err(error) => {
                         METRICS.recipients.inc(&["cell_unavailable"]);
@@ -843,12 +934,14 @@ impl<'a> Session<'a> {
 /// header names the cell's own address as the destination, as on a direct
 /// connection: the cell's rules key on the local port (port 25 takes mail
 /// without authentication), not on the edge's.
-async fn connect(target: &str, peer: SocketAddr, helo: &str) -> io::Result<Upstream> {
-    let stream = timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(target))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect"))??;
-    let _ = stream.set_nodelay(true);
-    let destination = stream.peer_addr()?;
+async fn connect(
+    target: &str,
+    via: Option<&relay::Relay>,
+    relay_token: Option<&str>,
+    peer: SocketAddr,
+    helo: &str,
+) -> io::Result<Upstream> {
+    let (stream, destination) = relay::open(target, via, relay_token).await?;
     let mut upstream = Upstream {
         target: target.to_owned(),
         stream: BufReader::new(stream),
@@ -1032,6 +1125,8 @@ impl DataEnd {
 
 #[cfg(test)]
 mod tests {
+    use tokio::net::TcpStream;
+
     use super::*;
 
     #[test]
@@ -1116,7 +1211,10 @@ mod tests {
                 {"domain":"c.example","action":"deliver"}]}"#,
         )
         .unwrap();
-        assert_eq!(table["a.example"], Route::Deliver("cell-a:25".into(), None));
+        assert_eq!(
+            table["a.example"],
+            Route::Deliver("cell-a:25".into(), None, None)
+        );
         assert_eq!(table["b.example"], Route::Defer);
         assert_eq!(table["c.example"], Route::Defer);
     }
@@ -1222,10 +1320,13 @@ mod tests {
 
         let routes = Arc::new(Routes::default());
         let mut table = HashMap::new();
-        table.insert("a.example".to_owned(), Route::Deliver(cell_address, None));
+        table.insert(
+            "a.example".to_owned(),
+            Route::Deliver(cell_address, None, None),
+        );
         table.insert(
             "b.example".to_owned(),
-            Route::Deliver("127.0.0.1:9".to_owned(), None),
+            Route::Deliver("127.0.0.1:9".to_owned(), None, None),
         );
         table.insert("held.example".to_owned(), Route::Defer);
         routes.replace(table);
@@ -1242,6 +1343,9 @@ mod tests {
             clients: ClientListeners::default(),
             cell_ports: CellPorts::default(),
             cell_tls: None,
+            cell_host: None,
+            relay: None,
+            relay_token: None,
         });
         let edge = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let edge_address = edge.local_addr().unwrap();
@@ -1362,6 +1466,9 @@ mod tests {
             clients: ClientListeners::default(),
             cell_ports: CellPorts::default(),
             cell_tls: None,
+            cell_host: None,
+            relay: None,
+            relay_token: None,
         });
         let edge = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let edge_address = edge.local_addr().unwrap();

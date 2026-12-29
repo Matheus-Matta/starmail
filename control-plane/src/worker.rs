@@ -15,6 +15,7 @@
 //!   recovered the job.
 
 mod migrate;
+mod moves;
 mod upgrade;
 
 use std::{
@@ -79,9 +80,15 @@ const SUPPORTED_KINDS: &[&str] = &[
     "backup_tenant",
     "restore_tenant",
     "migrate_mailbox",
+    "move_tenant",
+    "move_tenant_in",
+    "release_cell",
 ];
 /// Kinds that never mutate a cell and therefore bypass per-tenant ordering.
-const UNORDERED_KINDS: &[&str] = &["verify_domain", "collect_usage"];
+///
+/// `release_cell` removes a cell from a host the tenant has left, so it
+/// never holds back the tenant's jobs on its new host.
+const UNORDERED_KINDS: &[&str] = &["verify_domain", "collect_usage", "release_cell"];
 /// How often the accounts of a cell with SSO are checked against the
 /// control plane's mailboxes.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
@@ -118,6 +125,12 @@ pub struct Worker {
     migration_allow_insecure: bool,
     /// How long one `migrate_mailbox` job copies before yielding.
     migration_slice: Duration,
+    /// The host this worker runs cells on (`STARMAIL_CELL_HOST`): it claims
+    /// only the jobs of tenants placed there.
+    cell_host: String,
+    /// The local backup directory is shared by every host
+    /// (`STARMAIL_BACKUP_DIR_SHARED`), so a cell can move with local backups.
+    backups_shared: bool,
 }
 
 #[derive(Debug, FromRow)]
@@ -223,7 +236,15 @@ impl Worker {
             metrics_listener: None,
             migration_allow_insecure: false,
             migration_slice: Duration::from_secs(120),
+            cell_host: crate::placement::DEFAULT_HOST.to_owned(),
+            backups_shared: false,
         }
+    }
+
+    /// The host this worker runs cells on (`STARMAIL_CELL_HOST`).
+    pub fn with_cell_host(mut self, host: impl Into<String>) -> Self {
+        self.cell_host = host.into();
+        self
     }
 
     fn token_slot(&self, tenant_id: Uuid) -> TokenSlot {
@@ -248,6 +269,12 @@ impl Worker {
     /// The backup store (`STARMAIL_BACKUP_DIR`).
     pub fn with_backup_store(mut self, store: Option<BackupStore>) -> Self {
         self.backups = store;
+        self
+    }
+
+    /// Whether every host sees the same local backup directory.
+    pub fn with_shared_backups(mut self, shared: bool) -> Self {
+        self.backups_shared = shared;
         self
     }
 
@@ -298,6 +325,7 @@ impl Worker {
                     token,
                     self.metrics.clone(),
                     &self.worker_id,
+                    &self.cell_host,
                 )?,
             )),
             None => None,
@@ -317,15 +345,25 @@ impl Worker {
 
     async fn run_jobs(&self) -> Result<(), WorkerRunError> {
         self.provisioner.check_ready().await?;
+        crate::placement::check_in(&self.pool, &self.cell_host, &self.worker_id, true).await?;
         self.recover_stale_jobs().await?;
-        info!(worker_id = %self.worker_id, "job worker started");
+        info!(worker_id = %self.worker_id, cell_host = %self.cell_host, "job worker started");
         let mut last_maintenance: Option<Instant> = None;
         let maintenance_check = MAINTENANCE_CHECK.min(self.usage_interval);
 
         loop {
             if last_maintenance.is_none_or(|at| at.elapsed() >= maintenance_check) {
+                if let Err(error) =
+                    crate::placement::check_in(&self.pool, &self.cell_host, &self.worker_id, false)
+                        .await
+                {
+                    warn!(%error, "cell host check-in failed");
+                }
                 if let Err(error) = self.maintain().await {
                     warn!(%error, "periodic maintenance failed");
+                }
+                if let Err(error) = self.maintain_host().await {
+                    warn!(%error, "host maintenance failed");
                 }
                 last_maintenance = Some(Instant::now());
             }
@@ -401,9 +439,6 @@ impl Worker {
                 if let Err(error) = self.schedule_reconciliation().await {
                     warn!(%error, "account reconciliation scheduling failed");
                 }
-                if let Err(error) = self.schedule_volume_unlocks().await {
-                    warn!(%error, "encrypted volume check failed");
-                }
                 if let Err(error) = self.schedule_backups().await {
                     warn!(%error, "backup scheduling failed");
                 }
@@ -413,6 +448,26 @@ impl Worker {
             }
         }
         lock.commit().await
+    }
+
+    /// The periodic tasks that touch this host's cells or storage: each
+    /// runs once per interval per host, by any of the host's workers.
+    async fn maintain_host(&self) -> Result<(), sqlx::Error> {
+        if self.provisioner.is_disabled() {
+            return Ok(());
+        }
+        if self
+            .due(&format!("host:{}", self.cell_host), RECONCILE_INTERVAL)
+            .await?
+        {
+            if let Err(error) = self.schedule_volume_unlocks().await {
+                warn!(%error, "encrypted volume check failed");
+            }
+            if let Err(error) = self.remove_backup_files().await {
+                warn!(%error, "backup file removal failed");
+            }
+        }
+        Ok(())
     }
 
     /// Claims a run of a periodic task when its interval has passed since
@@ -568,9 +623,10 @@ impl Worker {
             r#"
             SELECT t.id FROM tenants t
             JOIN cells c ON c.tenant_id = t.id AND c.provider = 'docker' AND c.status = 'ready'
-            WHERE t.status = 'active'
+            WHERE t.status = 'active' AND t.cell_host = $1
             "#,
         )
+        .bind(&self.cell_host)
         .fetch_all(&self.pool)
         .await?;
         let locked: Vec<Uuid> = tenants
@@ -647,9 +703,13 @@ impl Worker {
             WITH candidate AS (
                 SELECT j.id
                 FROM jobs j
+                JOIN tenants t ON t.id = j.tenant_id
                 WHERE j.status = 'pending'
                   AND j.available_at <= now()
                   AND j.kind = ANY($2)
+                  -- The tenant's host, or the one the job names; a tenant
+                  -- not placed yet goes to the first worker to claim it.
+                  AND COALESCE(j.cell_host, t.cell_host, $4) = $4
                   AND (
                       j.kind = ANY($3)
                       OR NOT EXISTS (
@@ -661,7 +721,7 @@ impl Worker {
                       )
                   )
                 ORDER BY j.available_at, j.created_at, j.id
-                FOR UPDATE SKIP LOCKED
+                FOR UPDATE OF j SKIP LOCKED
                 LIMIT 1
             )
             UPDATE jobs AS job
@@ -675,6 +735,7 @@ impl Worker {
         .bind(&self.worker_id)
         .bind(&kinds)
         .bind(&unordered)
+        .bind(&self.cell_host)
         .fetch_optional(&self.pool)
         .await
     }
@@ -702,6 +763,9 @@ impl Worker {
             "migrate_mailbox" => self.migrate_mailbox(job).await,
             "upgrade_cell" => self.upgrade_cell(job).await,
             "rollback_cell" => self.rollback_cell(job).await,
+            "move_tenant" => self.move_tenant(job).await,
+            "move_tenant_in" => self.move_tenant_in(job).await,
+            "release_cell" => self.release_cell(job).await,
             other => Err(WorkerError::UnsupportedJob(other.to_owned())),
         }
     }
@@ -709,6 +773,13 @@ impl Worker {
     // ---------------------------------------------------------------- tenants
 
     async fn provision_tenant(&self, job: &ClaimedJob) -> Result<(), WorkerError> {
+        // A tenant created before any host checked in is placed on the
+        // host of the first worker to claim it.
+        sqlx::query("UPDATE tenants SET cell_host = $2 WHERE id = $1 AND cell_host IS NULL")
+            .bind(job.tenant_id)
+            .bind(&self.cell_host)
+            .execute(&self.pool)
+            .await?;
         let status = self.tenant_status(job.tenant_id).await?;
         if matches!(status.as_str(), "deleting" | "deleted") {
             return self
@@ -1459,8 +1530,16 @@ impl Worker {
             info!(expired = expired.len(), "expired backups erased");
         }
 
+        self.remove_backup_files().await?;
+        Ok(expired.len() as u64)
+    }
+
+    /// Remove the files of deleted and failed backups: those in the bucket,
+    /// and those in local storage that this host wrote (another host's
+    /// local files are only on that host).
+    async fn remove_backup_files(&self) -> Result<(), WorkerError> {
         let Some(store) = &self.backups else {
-            return Ok(expired.len() as u64);
+            return Ok(());
         };
         // Files in a location no longer configured wait until it is again.
         let files: Vec<(Uuid, String, String)> = sqlx::query_as(
@@ -1468,11 +1547,14 @@ impl Worker {
             SELECT id, location, storage_key FROM backups
             WHERE status IN ('deleted', 'failed') AND storage_key IS NOT NULL
               AND location = ANY($1)
+              AND (location <> 'local' OR $3 OR cell_host IS NOT DISTINCT FROM $2)
             ORDER BY deleted_at NULLS FIRST
             LIMIT 100
             "#,
         )
         .bind(store.locations())
+        .bind(&self.cell_host)
+        .bind(self.backups_shared)
         .fetch_all(&self.pool)
         .await?;
         if let Err(error) = store.sweep_staging().await {
@@ -1486,7 +1568,7 @@ impl Worker {
                 .execute(&self.pool)
                 .await?;
         }
-        Ok(expired.len() as u64)
+        Ok(())
     }
 
     /// Copy the cell's data into the store as backup `backup_id`.
@@ -1666,7 +1748,7 @@ impl Worker {
             UPDATE backups b
             SET status = 'completed', storage_key = $3, sealed_key = $4, size_bytes = $5,
                 plaintext_bytes = $6, sha256 = $7, image = $8, location = $9, format = $10,
-                error = NULL,
+                error = NULL, cell_host = $11,
                 completed_at = now(),
                 expires_at = now() + make_interval(days => COALESCE(
                     (SELECT (t.backup_policy->>'retentionDays')::int FROM tenants t
@@ -1684,6 +1766,7 @@ impl Worker {
         .bind(image)
         .bind(stored.location.as_str())
         .bind(format.as_str())
+        .bind(&self.cell_host)
         .execute(&mut **tx)
         .await?
         .rows_affected();
@@ -1702,12 +1785,14 @@ impl Worker {
     ) -> Result<(), WorkerError> {
         sqlx::query(
             r#"
-            UPDATE backups SET status = 'running', started_at = COALESCE(started_at, now()), error = NULL
+            UPDATE backups SET status = 'running', started_at = COALESCE(started_at, now()), error = NULL,
+                cell_host = $3
             WHERE tenant_id = $1 AND id = $2 AND status IN ('pending', 'running', 'failed')
             "#,
         )
         .bind(tenant_id)
         .bind(backup_id)
+        .bind(&self.cell_host)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1806,19 +1891,27 @@ impl Worker {
             return self.finish(job, skip("legal_hold_active")).await;
         }
         // Only a completed backup has its file and key.
-        let found: Option<(String, String, String, String, String)> = sqlx::query_as(
-            r#"
-            SELECT location, storage_key, sealed_key, sha256, format FROM backups
-            WHERE tenant_id = $1 AND id = $2 AND status = 'completed'
-            "#,
-        )
-        .bind(job.tenant_id)
-        .bind(backup_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some((location, storage_key, sealed_key, sha256, format)) = found else {
+        let found: Option<(String, String, String, String, String, Option<String>)> =
+            sqlx::query_as(
+                r#"
+                SELECT location, storage_key, sealed_key, sha256, format, cell_host FROM backups
+                WHERE tenant_id = $1 AND id = $2 AND status = 'completed'
+                "#,
+            )
+            .bind(job.tenant_id)
+            .bind(backup_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some((location, storage_key, sealed_key, sha256, format, written_on)) = found else {
             return self.finish(job, skip("backup_unavailable")).await;
         };
+        // A backup in another host's local storage is not here.
+        if location == Location::Local.as_str()
+            && !self.backups_shared
+            && written_on.is_some_and(|host| host != self.cell_host)
+        {
+            return self.finish(job, skip("backup_on_another_host")).await;
+        }
         let store = self
             .backups
             .as_ref()
@@ -2022,10 +2115,10 @@ impl Worker {
                     "sha256": snapshot.stored.sha256,
                     "online": snapshot.format == ArchiveFormat::StalwartBackup,
                 });
-                let job_key = if trigger == "pre_restore" {
-                    "restoreJobId"
-                } else {
-                    "upgradeJobId"
+                let job_key = match trigger {
+                    "pre_restore" => "restoreJobId",
+                    "pre_move" => "moveJobId",
+                    _ => "upgradeJobId",
                 };
                 metadata[job_key] = json!(job.id);
                 metadata
@@ -2860,6 +2953,10 @@ impl Worker {
             .execute(&mut *tx)
             .await?;
         }
+        // A move that cannot finish: back to the old host.
+        if matches!(job.kind.as_str(), "move_tenant" | "move_tenant_in") {
+            self.roll_back_move(&mut tx, job).await?;
+        }
         // A migration whose slice keeps failing.
         if job.kind == "migrate_mailbox" {
             let failed = sqlx::query(
@@ -3136,6 +3233,12 @@ enum WorkerError {
     CellTls(#[from] crate::cell_tls::CellTlsError),
     #[error("the upgraded cell failed its check: {0}")]
     UpgradeCheck(String),
+    #[error(
+        "a cell moves through its backup, which the target host must be able to read: \
+         configure the S3 backup location, or set STARMAIL_BACKUP_DIR_SHARED=true when \
+         every host mounts the same backup directory"
+    )]
+    MoveNeedsSharedBackups,
 }
 
 /// The longest an online backup may take on the cell.

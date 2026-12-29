@@ -71,11 +71,16 @@ paths:
       description: >-
         Every active domain of an active or suspended tenant with where the
         mail edge hands its mail: `deliver` to the cell's SMTP address on the
-        tenant network, or `defer` (tenant suspended, cell not ready) so
-        senders retry. Needs `STARMAIL_EDGE_TOKEN`; without one configured
-        the endpoint does not exist.
+        tenant network, or `defer` (tenant suspended, cell not ready or
+        moving) so senders retry. With `host`, the asking edge's cell host, a
+        cell on another host is named with that host's relay (`via`); a cell
+        on a host without a registered relay is deferred. Needs
+        `STARMAIL_EDGE_TOKEN`; without one configured the endpoint does not
+        exist.
       security:
         - edgeToken: []
+      parameters:
+        - { name: host, in: query, required: false, schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}$' } }
       responses:
         '200':
           description: Routes
@@ -101,6 +106,13 @@ paths:
                             deliver once the cell is pinned: the only certificate
                             the edge accepts when it opens TLS to the cell for a
                             mail client.
+                        via:
+                          type: object
+                          description: The relay of the cell's host, when it is not the asking edge's host.
+                          properties:
+                            host: { type: string }
+                            address: { type: string, description: 'host:port' }
+                            fingerprint: { type: string, pattern: '^[0-9a-f]{64}$' }
         '401': { description: Missing or wrong edge token }
         '404': { description: The mail edge is not enabled }
   /v1/alerts:
@@ -210,8 +222,8 @@ paths:
           application/json:
             schema: { $ref: '#/components/schemas/CreateTenant' }
       responses:
-        '201': { description: Tenant accepted for provisioning }
-        '409': { description: Slug exists or idempotency key was reused }
+        '201': { description: 'Tenant accepted for provisioning; `meta.cellHost` is the host its cell is placed on' }
+        '409': { description: 'Slug exists, idempotency key was reused, or no cell host can take the cell (`no_cell_host_available`)' }
   /v1/tenants/{tenantId}:
     get:
       parameters:
@@ -273,9 +285,40 @@ paths:
       parameters:
         - $ref: '#/components/parameters/TenantId'
       responses:
-        '200': { description: Tenant data-plane cell }
+        '200': { description: 'Tenant data-plane cell, with `cellHost` (where it runs) and `movingFrom` (during a move)' }
         '403': { description: Missing tenant permission }
         '404': { description: Cell not provisioned }
+  /v1/tenants/{tenantId}/move:
+    post:
+      summary: Move the tenant's cell to another host (platform administrators)
+      description: >-
+        Records the target as the tenant's host and queues the move: on the
+        old host the cell is stopped and backed up (`pre_move`), on the new
+        host a cell is made from that backup and started, then the old
+        cell's resources are removed. Mail is deferred meanwhile. A move
+        that fails for good returns the tenant to its old host. The target
+        must read the backup: the S3 location, or a backup directory every
+        host shares (`STARMAIL_BACKUP_DIR_SHARED`).
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                cellHost: { type: string, description: 'The target host; omitted, the placement chooses one.' }
+      responses:
+        '202': { description: 'The move, `data.from` and `data.to`, and `meta.jobId`' }
+        '400': { description: 'Invalid host id (`invalid_cell_host`)' }
+        '403': { description: Not a platform administrator }
+        '409': { description: 'Tenant not active or suspended, cell busy or not ready, same host, or no host can take it (`no_cell_host_available`)' }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
   /v1/tenants/{tenantId}/quota:
     get:
       parameters:
@@ -1166,6 +1209,89 @@ paths:
                           type: object
                           additionalProperties: { type: integer }
         '403': { description: Not a platform administrator }
+  /v1/platform/cell-hosts:
+    get:
+      summary: The cell hosts (platform administrators)
+      description: >-
+        Hosts register themselves: a worker started with
+        `STARMAIL_CELL_HOST` creates its host's row and checks in.
+      responses:
+        '200':
+          description: Every host, by id
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/CellHost' } }
+        '403': { description: Not a platform administrator }
+  /v1/platform/cell-hosts/{host}:
+    parameters:
+      - { name: host, in: path, required: true, schema: { type: string } }
+    get:
+      summary: A cell host (platform administrators)
+      responses:
+        '200':
+          description: The host (ETag carries the version)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/CellHost' }
+        '403': { description: Not a platform administrator }
+        '404': { description: No such host }
+    patch:
+      summary: Cordon a host, set its capacity and zone, register its edge relay (platform administrators)
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                state: { type: string, enum: [active, cordoned] }
+                capacity: { type: [integer, 'null'], minimum: 0, maximum: 100000 }
+                zone: { type: [string, 'null'] }
+                relayAddress: { type: [string, 'null'], description: 'host:port' }
+                relayFingerprint: { type: [string, 'null'], description: 'SHA-256 of the relay certificate, hex (colons allowed)' }
+      responses:
+        '200':
+          description: The host
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/CellHost' }
+        '400': { description: An invalid value }
+        '403': { description: Not a platform administrator }
+        '404': { description: No such host }
+        '412': { $ref: '#/components/responses/VersionMismatch' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+    delete:
+      summary: Forget a host without cells or queued work (platform administrators)
+      responses:
+        '204': { description: Removed }
+        '403': { description: Not a platform administrator }
+        '404': { description: No such host }
+        '409': { description: 'The host has cells or queued work (`cell_host_in_use`)' }
+  /v1/platform/cell-hosts/{host}/drain:
+    parameters:
+      - { name: host, in: path, required: true, schema: { type: string } }
+    post:
+      summary: Cordon a host and move its cells away (platform administrators)
+      description: >-
+        Each cell goes to the host the placement chooses. Cells that cannot
+        move now (busy, not provisioned, no room) are listed in
+        `data.skipped` and stay; draining again later moves them.
+      responses:
+        '202': { description: '`data.moved` (tenant, from, to, job) and `data.skipped` (tenant, reason)' }
+        '403': { description: Not a platform administrator }
+        '404': { description: No such host }
   /v1/platform/cell-upgrades:
     get:
       summary: Recent cell upgrades (platform administrators)
@@ -1377,9 +1503,9 @@ paths:
                   meta:
                     type: object
                     properties:
-                      mailHostname: { type: string, nullable: true }
-                      dkimObservedAt: { type: string, format: date-time, nullable: true }
-                      checkedAt: { type: string, format: date-time, nullable: true }
+                      mailHostname: { type: [string, 'null'] }
+                      dkimObservedAt: { type: [string, 'null'], format: date-time }
+                      checkedAt: { type: [string, 'null'], format: date-time }
         '404': { description: Domain not found in this tenant }
   /v1/tenants/{tenantId}/mailboxes:
     get:
@@ -1768,10 +1894,10 @@ components:
         safetyBackup: { type: boolean }
         soakSeconds: { type: integer }
         requestedBy: { type: string }
-        error: { type: string, nullable: true, description: Why the upgrade halted. }
-        canaryCompletedAt: { type: string, format: date-time, nullable: true }
-        promotedAt: { type: string, format: date-time, nullable: true }
-        finishedAt: { type: string, format: date-time, nullable: true }
+        error: { type: [string, 'null'], description: Why the upgrade halted. }
+        canaryCompletedAt: { type: [string, 'null'], format: date-time }
+        promotedAt: { type: [string, 'null'], format: date-time }
+        finishedAt: { type: [string, 'null'], format: date-time }
         version: { type: integer }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
@@ -1790,9 +1916,9 @@ components:
               status:
                 type: string
                 enum: [pending, upgrading, upgraded, failed, skipped, rolling_back, rolled_back, rollback_failed]
-              fromImage: { type: string, nullable: true }
+              fromImage: { type: [string, 'null'] }
               backupId: { type: string, format: uuid, nullable: true, description: The pre_upgrade safety backup. }
-              error: { type: string, nullable: true }
+              error: { type: [string, 'null'] }
               updatedAt: { type: string, format: date-time }
     KeyStatus:
       type: object
@@ -1859,6 +1985,31 @@ components:
         slug: { type: string, minLength: 3, maxLength: 63 }
         displayName: { type: string, minLength: 1, maxLength: 120 }
         plan: { type: string, enum: [standard, business, enterprise], default: standard }
+        cellHost:
+          type: string
+          pattern: '^[a-z0-9][a-z0-9-]{0,62}$'
+          description: Place the cell on this host; omitted, the placement chooses.
+        zone:
+          type: string
+          pattern: '^[a-z0-9][a-z0-9-]{0,62}$'
+          description: Place the cell on a host of this zone.
+    CellHost:
+      type: object
+      properties:
+        id: { type: string }
+        state: { type: string, enum: [active, cordoned] }
+        capacity: { type: [integer, 'null'], description: The most cells; null is no limit. }
+        zone: { type: [string, 'null'] }
+        relayAddress: { type: [string, 'null'], description: 'host:port of the host''s mail edge relay' }
+        relayFingerprint: { type: [string, 'null'], pattern: '^[0-9a-f]{64}$' }
+        lastSeenAt: { type: [string, 'null'], format: date-time }
+        lastWorker: { type: [string, 'null'] }
+        online: { type: boolean, description: A worker of the host checked in within two minutes. }
+        cells: { type: integer, description: Cells placed on the host. }
+        cellsLeaving: { type: integer, description: Cells moving away whose resources are still there. }
+        version: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
     DnsRecord:
       type: object
       required: [purpose, type, name, value]
@@ -1980,18 +2131,18 @@ components:
             True when taken while the cell kept serving (a Stalwart store
             backup); false for a copy made with the cell stopped. Null until
             the file is written.
-        sizeBytes: { type: integer, nullable: true, description: Size of the encrypted file }
-        plaintextBytes: { type: integer, nullable: true, description: Size of the archive inside }
-        sha256: { type: string, nullable: true, description: Digest of the encrypted file, checked before a restore }
-        image: { type: string, nullable: true, description: The cell image the data came from }
-        error: { type: string, nullable: true }
+        sizeBytes: { type: [integer, 'null'], description: Size of the encrypted file }
+        plaintextBytes: { type: [integer, 'null'], description: Size of the archive inside }
+        sha256: { type: [string, 'null'], description: Digest of the encrypted file, checked before a restore }
+        image: { type: [string, 'null'], description: The cell image the data came from }
+        error: { type: [string, 'null'] }
         createdAt: { type: string, format: date-time }
-        startedAt: { type: string, format: date-time, nullable: true }
-        completedAt: { type: string, format: date-time, nullable: true }
-        expiresAt: { type: string, format: date-time, nullable: true }
-        deletedAt: { type: string, format: date-time, nullable: true }
-        deletedBy: { type: string, nullable: true }
-        restoredAt: { type: string, format: date-time, nullable: true }
+        startedAt: { type: [string, 'null'], format: date-time }
+        completedAt: { type: [string, 'null'], format: date-time }
+        expiresAt: { type: [string, 'null'], format: date-time }
+        deletedAt: { type: [string, 'null'], format: date-time }
+        deletedBy: { type: [string, 'null'] }
+        restoredAt: { type: [string, 'null'], format: date-time }
     MailboxImport:
       type: object
       additionalProperties: false
@@ -2069,13 +2220,13 @@ components:
         messagesImported: { type: integer, format: int64 }
         messagesSkipped: { type: integer, format: int64 }
         bytesImported: { type: integer, format: int64 }
-        error: { type: string, nullable: true }
+        error: { type: [string, 'null'] }
         requestedBy: { type: string }
         version: { type: integer, format: int64 }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
-        startedAt: { type: string, format: date-time, nullable: true }
-        finishedAt: { type: string, format: date-time, nullable: true }
+        startedAt: { type: [string, 'null'], format: date-time }
+        finishedAt: { type: [string, 'null'], format: date-time }
     TenantAlert:
       type: object
       properties:
@@ -2083,10 +2234,10 @@ components:
         name: { type: string, description: The alert rule (alertname) }
         severity: { type: string, enum: [critical, warning, info] }
         status: { type: string, enum: [firing, resolved] }
-        summary: { type: string, nullable: true }
-        description: { type: string, nullable: true }
+        summary: { type: [string, 'null'] }
+        description: { type: [string, 'null'] }
         startsAt: { type: string, format: date-time }
-        resolvedAt: { type: string, format: date-time, nullable: true }
+        resolvedAt: { type: [string, 'null'], format: date-time }
     Alert:
       allOf:
         - $ref: '#/components/schemas/TenantAlert'
@@ -2096,7 +2247,7 @@ components:
             audience: { type: string, enum: [platform, tenant] }
             labels: { type: object, additionalProperties: { type: string } }
             fingerprint: { type: string }
-            endsAt: { type: string, format: date-time, nullable: true }
+            endsAt: { type: [string, 'null'], format: date-time }
             notifications: { type: integer, description: Notifications received for this occurrence }
             lastReceivedAt: { type: string, format: date-time }
     LegalHold:
@@ -2106,13 +2257,13 @@ components:
         tenantId: { type: string, format: uuid }
         mailboxId: { type: string, format: uuid, nullable: true, description: Null for a hold of the whole tenant }
         reason: { type: string }
-        caseReference: { type: string, nullable: true }
+        caseReference: { type: [string, 'null'] }
         placedBy: { type: string }
         placedByPlatform: { type: boolean }
         placedAt: { type: string, format: date-time }
-        releasedBy: { type: string, nullable: true }
-        releasedAt: { type: string, format: date-time, nullable: true }
-        releaseReason: { type: string, nullable: true }
+        releasedBy: { type: [string, 'null'] }
+        releasedAt: { type: [string, 'null'], format: date-time }
+        releaseReason: { type: [string, 'null'] }
     MailPolicyState:
       type: object
       properties:

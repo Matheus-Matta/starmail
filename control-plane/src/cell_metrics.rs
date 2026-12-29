@@ -43,6 +43,8 @@ pub struct MetricsServer {
     pub token: Arc<str>,
     pub metrics: Arc<WorkerMetrics>,
     pub worker_id: Arc<str>,
+    /// Only this host's cells are listed: each host's workers serve their own.
+    pub cell_host: Arc<str>,
     client: reqwest::Client,
 }
 
@@ -54,6 +56,7 @@ impl MetricsServer {
         token: &str,
         metrics: Arc<WorkerMetrics>,
         worker_id: &str,
+        cell_host: &str,
     ) -> reqwest::Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(CELL_TIMEOUT)
@@ -67,6 +70,7 @@ impl MetricsServer {
             token: Arc::from(token),
             metrics,
             worker_id: Arc::from(worker_id),
+            cell_host: Arc::from(cell_host),
             client,
         })
     }
@@ -122,10 +126,11 @@ async fn targets(State(server): State<MetricsServer>, headers: HeaderMap) -> Res
         r#"
         SELECT t.id, t.slug FROM tenants t
         JOIN cells c ON c.tenant_id = t.id
-        WHERE t.status = 'active' AND c.status = 'ready'
+        WHERE t.status = 'active' AND c.status = 'ready' AND t.cell_host = $1
         ORDER BY t.slug
         "#,
     )
+    .bind(&*server.cell_host)
     .fetch_all(&server.pool)
     .await
     {
@@ -189,10 +194,11 @@ async fn fetch_cell(server: &MetricsServer, tenant_id: Uuid) -> Result<String, F
         r#"
         SELECT c.provider, c.status, c.metadata FROM cells c
         JOIN tenants t ON t.id = c.tenant_id
-        WHERE c.tenant_id = $1 AND t.status = 'active'
+        WHERE c.tenant_id = $1 AND t.status = 'active' AND t.cell_host = $2
         "#,
     )
     .bind(tenant_id)
+    .bind(&*server.cell_host)
     .fetch_optional(&server.pool)
     .await
     .map_err(|error| {

@@ -74,7 +74,7 @@ impl Harness {
                webhook_deliveries, webhook_endpoints, scim_tokens, alerts, mail_migrations,
                platform_secrets, audit_signing_keys, legal_holds, backups, audit_archive_segments,
                cell_upgrade_cells, cell_upgrades, worker_task_runs, rate_limit_buckets,
-               rate_limit_known_good, tenants
+               rate_limit_known_good, tenants, cell_hosts
                RESTART IDENTITY CASCADE"#,
         )
         .execute(&pool)
@@ -4055,6 +4055,7 @@ async fn metrics_and_alert_routing() {
         METRICS_TOKEN,
         worker_metrics.clone(),
         "metrics-worker",
+        "default",
     )
     .unwrap()
     .router();
@@ -7138,6 +7139,11 @@ async fn every_operation_is_isolated_between_tenants() {
         ("GET", "/v1/platform/cell-upgrades/{upgradeId}"),
         ("POST", "/v1/platform/cell-upgrades/{upgradeId}/promote"),
         ("POST", "/v1/platform/cell-upgrades/{upgradeId}/rollback"),
+        ("GET", "/v1/platform/cell-hosts"),
+        ("GET", "/v1/platform/cell-hosts/{host}"),
+        ("PATCH", "/v1/platform/cell-hosts/{host}"),
+        ("DELETE", "/v1/platform/cell-hosts/{host}"),
+        ("POST", "/v1/platform/cell-hosts/{host}/drain"),
         ("GET", "/v1/jobs"),
         ("GET", "/v1/me"),
         ("GET", "/v1/audit-events"),
@@ -7172,6 +7178,11 @@ async fn every_operation_is_isolated_between_tenants() {
         ("GET", "/v1/platform/keys"),
         ("POST", "/v1/platform/keys/root/rotate"),
         ("POST", "/v1/platform/keys/root/retire"),
+        ("GET", "/v1/platform/cell-hosts"),
+        ("GET", "/v1/platform/cell-hosts/default"),
+        ("PATCH", "/v1/platform/cell-hosts/default"),
+        ("DELETE", "/v1/platform/cell-hosts/default"),
+        ("POST", "/v1/platform/cell-hosts/default/drain"),
     ] {
         let (status, body) = probe(&h, ACME_ADMIN, method, uri, &spec::shape(uri)).await;
         probes += 1;
@@ -8278,12 +8289,419 @@ async fn several_workers_share_the_queue_and_the_periodic_tasks() {
             .await
             .unwrap();
     let tasks: Vec<&str> = runs.iter().map(|(task, _)| task.as_str()).collect();
-    assert_eq!(tasks, ["expiry", "reconcile", "recovery", "usage"]);
+    // The per-host task runs once for the host the three workers share.
+    assert_eq!(
+        tasks,
+        ["expiry", "host:default", "reconcile", "recovery", "usage"]
+    );
     // One worker held the maintenance lock for that pass.
-    let leaders: std::collections::BTreeSet<&str> =
-        runs.iter().map(|(_, worker)| worker.as_str()).collect();
+    let leaders: std::collections::BTreeSet<&str> = runs
+        .iter()
+        .filter(|(task, _)| !task.starts_with("host:"))
+        .map(|(_, worker)| worker.as_str())
+        .collect();
     assert_eq!(leaders.len(), 1, "{runs:?}");
     for handle in &workers {
         handle.abort();
     }
+}
+
+/// The actor of the first audit event `action` of the tenant.
+async fn audit_actor(h: &Harness, tenant: &str, action: &str) -> Option<String> {
+    sqlx::query_scalar(
+        r#"
+        SELECT actor_id FROM audit_events
+        WHERE tenant_id = $1::uuid AND action = $2 ORDER BY created_at LIMIT 1
+        "#,
+    )
+    .bind(tenant)
+    .bind(action)
+    .fetch_optional(&h.pool)
+    .await
+    .unwrap()
+}
+
+/// Cells across hosts: placement by capacity and state, jobs claimed only
+/// by the workers of the tenant's host, routes through the relay of
+/// another host, moves (with work queued meanwhile), draining a host, a
+/// move rolled back when the target cannot finish it, and removing hosts.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn cells_are_placed_on_hosts_and_move_between_them() {
+    use starmail_control_plane::backup::BackupStore;
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let root = std::env::temp_dir().join(format!("starmail-it-hosts-{}", Uuid::now_v7().simple()));
+    // One directory both hosts see.
+    let store = BackupStore::new(&root);
+    let spawn = |id: &str, host: &str, store: Option<BackupStore>| {
+        let worker = h
+            .worker(id)
+            .with_cell_host(host)
+            .with_backup_store(store)
+            .with_shared_backups(true)
+            .with_usage_interval(Duration::from_secs(3600));
+        tokio::spawn(async move {
+            let _ = worker.run().await;
+        })
+    };
+    let worker_a = spawn("host-a-worker", "host-a", Some(store.clone()));
+    let worker_b = spawn("host-b-worker", "host-b", Some(store.clone()));
+    h.wait_for(
+        "both hosts to check in",
+        "SELECT count(*) = 2 FROM cell_hosts WHERE last_seen_at IS NOT NULL AND $1 = $1",
+        "x",
+    )
+    .await;
+    let (status, body) = h.admin("GET", "/v1/platform/cell-hosts", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"].as_array().unwrap().len(), 2);
+    assert_eq!(body["data"][0]["id"], "host-a");
+    assert_eq!(body["data"][0]["online"], true);
+    assert_eq!(body["data"][0]["state"], "active");
+
+    // Only platform administrators see or change hosts.
+    let (status, _) = h
+        .call(
+            Some(ACME_OPERATOR),
+            "GET",
+            "/v1/platform/cell-hosts",
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let patch = |host: &'static str, body: Value| {
+        let h = &h;
+        async move {
+            let version = h.version(&format!("/v1/platform/cell-hosts/{host}")).await;
+            h.call(
+                Some(ADMIN),
+                "PATCH",
+                &format!("/v1/platform/cell-hosts/{host}"),
+                None,
+                Some(version),
+                Some(body),
+            )
+            .await
+        }
+    };
+    let (status, body) = patch("host-a", json!({"capacity": 1, "zone": "eu-1"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["capacity"], 1);
+    let (status, _) = patch("host-a", json!({"state": "gone"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = patch("host-a", json!({"relayAddress": "no-port"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = patch("host-a", json!({"relayFingerprint": "abc"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The fewest cells first, within capacity.
+    let one = h.create_tenant("tenant-host-one", "host-one").await;
+    let two = h.create_tenant("tenant-host-two", "host-two").await;
+    let host_of = |tenant: String| {
+        let pool = h.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT cell_host FROM tenants WHERE id = $1::uuid",
+            )
+            .bind(tenant)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(host_of(one.clone()).await.as_deref(), Some("host-a"));
+    assert_eq!(host_of(two.clone()).await.as_deref(), Some("host-b"));
+    // A host, or a zone, that cannot take one more.
+    let (status, body) = h
+        .admin(
+            "POST",
+            "/v1/tenants",
+            Some("tenant-host-full"),
+            Some(json!({"slug": "host-full", "displayName": "Full", "cellHost": "host-a"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "no_cell_host_available");
+    let (status, _) = h
+        .admin(
+            "POST",
+            "/v1/tenants",
+            Some("tenant-host-zone"),
+            Some(json!({"slug": "host-zone", "displayName": "Zone", "zone": "eu-1"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = patch("host-a", json!({"capacity": null})).await;
+    assert_eq!(status, StatusCode::OK);
+    // A cordoned host gets no new cells.
+    let (status, _) = patch("host-b", json!({"state": "cordoned"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let three = h.create_tenant("tenant-host-three", "host-three").await;
+    assert_eq!(host_of(three.clone()).await.as_deref(), Some("host-a"));
+
+    // Each tenant's jobs ran on its own host.
+    for tenant in [&one, &two, &three] {
+        h.wait_tenant(tenant, "active").await;
+    }
+    assert_eq!(
+        audit_actor(&h, &one, "tenant.provisioned").await.as_deref(),
+        Some("system:host-a-worker")
+    );
+    assert_eq!(
+        audit_actor(&h, &two, "tenant.provisioned").await.as_deref(),
+        Some("system:host-b-worker")
+    );
+    let domain = h.create_domain(&one, "host-one.example").await;
+    h.wait_for(
+        "the domain to be active",
+        "SELECT EXISTS (SELECT 1 FROM domains WHERE id = $1::uuid AND status = 'active')",
+        &domain,
+    )
+    .await;
+
+    // Routes: the edge of the cell's host delivers; another host's edge
+    // goes through the relay, or defers without one registered.
+    let routes = |host: &'static str| {
+        let h = &h;
+        async move {
+            let (status, body) = h
+                .call(
+                    Some(EDGE_TOKEN),
+                    "GET",
+                    &format!("/internal/v1/mail-routes?host={host}"),
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|route| route["domain"] == "host-one.example")
+                .cloned()
+                .unwrap()
+        }
+    };
+    let local = routes("host-a").await;
+    assert_eq!(local["action"], "deliver");
+    assert!(local.get("via").is_none());
+    assert_eq!(routes("host-b").await["action"], "defer");
+    let pin = "ab".repeat(32);
+    let (status, body) = patch(
+        "host-a",
+        json!({"relayAddress": "edge-a.internal:7443", "relayFingerprint": pin.to_uppercase()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["relayFingerprint"], pin);
+    let remote = routes("host-b").await;
+    assert_eq!(remote["action"], "deliver");
+    assert_eq!(remote["upstream"], local["upstream"]);
+    assert_eq!(
+        remote["via"],
+        json!({"host": "host-a", "address": "edge-a.internal:7443", "fingerprint": pin})
+    );
+    let (status, _) = h
+        .call(
+            Some(EDGE_TOKEN),
+            "GET",
+            "/internal/v1/mail-routes?host=Bad_Host",
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A move: refused to a cordoned host, then made.
+    let move_to = |tenant: String, body: Value, key: &'static str| {
+        let h = &h;
+        async move {
+            let version = h.version(&format!("/v1/tenants/{tenant}")).await;
+            h.call(
+                Some(ADMIN),
+                "POST",
+                &format!("/v1/tenants/{tenant}/move"),
+                Some(key),
+                Some(version),
+                Some(body),
+            )
+            .await
+        }
+    };
+    let (status, body) = move_to(
+        one.clone(),
+        json!({"cellHost": "host-b"}),
+        "move-1-cordoned",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "no_cell_host_available");
+    let (status, body) = move_to(one.clone(), json!({"cellHost": "host-a"}), "move-1-same").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "same_cell_host");
+    let (status, _) = patch("host-b", json!({"state": "active"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = move_to(one.clone(), json!({"cellHost": "host-b"}), "move-1").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["from"], "host-a");
+    assert_eq!(body["data"]["to"], "host-b");
+    // While it moves: mail is deferred, another move is refused, and work
+    // queued meanwhile waits for the cell on its new host.
+    let (status, body) = move_to(one.clone(), json!({}), "move-1-again").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "cell_busy");
+    let (status, mailbox) = h.create_mailbox(&one, &domain, "moved").await;
+    assert_eq!(status, StatusCode::CREATED, "{mailbox}");
+    let mailbox = mailbox["data"]["id"].as_str().unwrap().to_owned();
+    h.wait_for(
+        "the cell to run on host-b",
+        r#"SELECT EXISTS (SELECT 1 FROM tenants t JOIN cells c ON c.tenant_id = t.id
+           WHERE t.id = $1::uuid AND t.cell_host = 'host-b' AND t.cell_host_previous IS NULL
+             AND c.status = 'ready')"#,
+        &one,
+    )
+    .await;
+    h.wait_mailbox(&mailbox, "active").await;
+    h.wait_for(
+        "the old cell to be released",
+        "SELECT EXISTS (SELECT 1 FROM audit_events WHERE tenant_id = $1::uuid AND action = 'tenant.cell_released')",
+        &one,
+    )
+    .await;
+    assert_eq!(
+        audit_actor(&h, &one, "tenant.move_exported")
+            .await
+            .as_deref(),
+        Some("system:host-a-worker")
+    );
+    assert_eq!(
+        audit_actor(&h, &one, "tenant.moved").await.as_deref(),
+        Some("system:host-b-worker")
+    );
+    assert_eq!(
+        audit_actor(&h, &one, "tenant.cell_released")
+            .await
+            .as_deref(),
+        Some("system:host-a-worker")
+    );
+    assert_eq!(
+        audit_actor(&h, &one, "mailbox.provisioned")
+            .await
+            .as_deref(),
+        Some("system:host-b-worker")
+    );
+    let (trigger, written_on): (String, Option<String>) = sqlx::query_as(
+        "SELECT trigger, cell_host FROM backups WHERE tenant_id = $1::uuid AND status = 'completed'",
+    )
+    .bind(&one)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (trigger.as_str(), written_on.as_deref()),
+        ("pre_move", Some("host-a"))
+    );
+    let (status, body) = h
+        .admin("GET", &format!("/v1/tenants/{one}/cell"), None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["cellHost"], "host-b");
+    assert_eq!(body["data"]["status"], "ready");
+    assert!(routes("host-b").await.get("via").is_none());
+    assert_eq!(routes("host-a").await["action"], "defer");
+
+    // Draining host-b moves its cells to host-a and cordons it.
+    h.wait_idle(&one).await;
+    let (status, body) = h
+        .admin("POST", "/v1/platform/cell-hosts/host-b/drain", None, None)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["moved"].as_array().unwrap().len(), 2, "{body}");
+    for tenant in [&one, &two] {
+        h.wait_for(
+            "the drained cell to run on host-a",
+            r#"SELECT EXISTS (SELECT 1 FROM tenants t JOIN cells c ON c.tenant_id = t.id
+               WHERE t.id = $1::uuid AND t.cell_host = 'host-a' AND t.cell_host_previous IS NULL
+                 AND c.status = 'ready')"#,
+            tenant,
+        )
+        .await;
+        h.wait_idle(tenant).await;
+    }
+    let (_, body) = h
+        .admin("GET", "/v1/platform/cell-hosts/host-b", None, None)
+        .await;
+    assert_eq!(body["data"]["state"], "cordoned");
+    assert_eq!(body["data"]["cells"], 0);
+
+    // A target host that cannot finish the move (no backup store): after
+    // its attempts the tenant is back on host-a, started again there.
+    worker_b.abort();
+    let broken_b = spawn("host-b-broken", "host-b", None);
+    let (status, _) = patch("host-b", json!({"state": "active"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = move_to(two.clone(), json!({"cellHost": "host-b"}), "move-2").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if audit_actor(&h, &two, "tenant.move_rolled_back")
+                .await
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the failed move to roll back");
+    h.wait_for(
+        "the cell to run on host-a again",
+        r#"SELECT EXISTS (SELECT 1 FROM tenants t JOIN cells c ON c.tenant_id = t.id
+           WHERE t.id = $1::uuid AND t.cell_host = 'host-a' AND t.cell_host_previous IS NULL
+             AND c.status = 'ready')"#,
+        &two,
+    )
+    .await;
+    let failed: String = sqlx::query_scalar(
+        "SELECT last_error FROM jobs WHERE tenant_id = $1::uuid AND kind = 'move_tenant_in' AND status = 'failed'",
+    )
+    .bind(&two)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(failed.contains("backups are not configured"), "{failed}");
+    h.wait_idle(&two).await;
+
+    // A host with cells cannot be removed; an empty one can.
+    let (status, body) = h
+        .admin("DELETE", "/v1/platform/cell-hosts/host-a", None, None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    broken_b.abort();
+    worker_a.abort();
+    let (status, _) = h
+        .admin("DELETE", "/v1/platform/cell-hosts/host-b", None, None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = h
+        .admin("GET", "/v1/platform/cell-hosts/host-b", None, None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action IN ('cell_host.updated', 'cell_host.drained', 'cell_host.removed')",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(audited >= 8, "{audited}");
+    let _ = std::fs::remove_dir_all(&root);
 }

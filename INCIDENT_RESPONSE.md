@@ -215,7 +215,13 @@ kernel memory, so a host taken while running counts as compromised.
 
 1. Rotate the master key (control-plane/README.md, "Rotating the master
    key") if the database or its backups may have gone too.
-2. Restore the affected tenants on a new host from their backups.
+2. Cordon the host (`PATCH /v1/platform/cell-hosts/{host}`,
+   `{"state": "cordoned"}`) so it gets no new cells. Then restore the
+   affected tenants on another host from their backups: create each one
+   again there, or bring up a new host with the same id
+   (`STARMAIL_CELL_HOST`) and let its workers restore. A move
+   (`POST /v1/tenants/{id}/move`) needs the old host's worker for its
+   export, so it does not help when the host is gone.
 3. A running host's theft or a plain volume: treat as data exposure and
    notify the tenants.
 
@@ -345,6 +351,44 @@ each one grants the full budget.
    (`STARMAIL_DATABASE_MAX_CONNECTIONS`), or migration `0021` was not
    applied (the API applies migrations at start).
 3. It recovers on its own when the store answers; nothing to replay.
+
+### StarMailCellHostDown
+
+No worker of a cell host has checked in for five minutes
+(`starmail_cell_host_last_seen_age_seconds`), and the host has cells. Only
+that host's workers claim its tenants' jobs, so they wait. If the host
+itself is down, its cells' mail is down too: senders retry, and clients get
+a temporary failure.
+
+1. Look at the host's workers (`docker compose ps` on that host) and their
+   logs; `GET /v1/platform/cell-hosts` shows `lastSeenAt` and the last
+   worker.
+2. Workers down, host up: start them again. Their claim queries need the
+   database, so check its reachability from the host too.
+3. Host gone: see "Cell host lost, stolen or reimaged".
+
+### StarMailCellMoveStuck
+
+A cell move (`move_tenant`, then `move_tenant_in`) has been unfinished for
+an hour. The cell's mail is deferred during a move.
+
+1. `GET /v1/jobs?tenantId=...` (or the `jobs` table) shows which step waits
+   and its `last_error`. A step that is pending and never claimed means the
+   host it names has no worker: see StarMailCellHostDown.
+2. A step that keeps failing rolls the move back after its attempts: the
+   tenant goes back to the host it left, where its data still is, and its
+   cell is started again (`tenant.move_rolled_back` in the audit log).
+3. `a cell moves through its backup` errors: the target host cannot read
+   the backup. Configure the S3 location, or share the backup directory
+   between hosts and set `STARMAIL_BACKUP_DIR_SHARED=true`.
+
+### StarMailCellHostNearlyFull
+
+A host holds 90% of its capacity (`PATCH /v1/platform/cell-hosts/{host}`,
+`capacity`). New tenants go to hosts with room; once every host is full,
+creating a tenant fails with `no_cell_host_available`. Add a host (start a
+worker with a new `STARMAIL_CELL_HOST`), raise the capacity, or move cells
+away (`POST /v1/tenants/{id}/move`).
 
 ### StarMailMetricsDatabaseErrors
 

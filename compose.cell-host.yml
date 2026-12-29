@@ -1,0 +1,215 @@
+# One more cell host (control-plane/README.md, "Cells across hosts").
+#
+# Run on each extra Docker host that runs tenant cells, next to the main
+# deployment (compose.control-plane.yml), which keeps Postgres, the API and
+# the first host's cells. This host's workers claim only its tenants' jobs;
+# its edge joins only its tenant networks and serves its cells to the other
+# hosts' edges through its relay.
+#
+#   STARMAIL_CELL_HOST=host-b \
+#   STARMAIL_DATABASE_URL=postgres://starmail:...@db.internal:5432/starmail \
+#   STARMAIL_MASTER_KEY=... \
+#   STARMAIL_EDGE_ROUTES_URL=https://api.internal/internal/v1/mail-routes \
+#   STARMAIL_EDGE_TOKEN=... STARMAIL_EDGE_RELAY_TOKEN=... \
+#   docker compose -f compose.cell-host.yml up -d
+#
+# Then register the relay on the host, with the certificate SHA-256 the
+# edge logs at start ("mail edge: relay listening"):
+#
+#   PATCH /v1/platform/cell-hosts/host-b
+#   {"relayAddress": "host-b.internal:7443", "relayFingerprint": "..."}
+#
+# Every host must be able to read the backups a move goes through: use the
+# S3 location, or mount the same directory everywhere
+# (STARMAIL_BACKUP_HOST_DIR) and set STARMAIL_BACKUP_DIR_SHARED=true.
+name: starmail-cell-host
+
+x-worker-environment: &worker-environment
+  DATABASE_URL: ${STARMAIL_DATABASE_URL:?the control plane's Postgres}
+  STARMAIL_DATABASE_MAX_CONNECTIONS: 10
+  STARMAIL_MASTER_KEY: ${STARMAIL_MASTER_KEY:?the control plane's master key}
+  STARMAIL_MASTER_KEY_PREVIOUS: ${STARMAIL_MASTER_KEY_PREVIOUS:-}
+  STARMAIL_AUTH_MODE: ${STARMAIL_AUTH_MODE:-dev}
+  STARMAIL_DEV_ADMIN_TOKEN: ${STARMAIL_DEV_ADMIN_TOKEN:-dev-platform-admin-token-change-me-000000000000}
+  STARMAIL_CELL_HOST: ${STARMAIL_CELL_HOST:?this host's id}
+  STARMAIL_DOCKER_IMAGE: ${STARMAIL_CELL_IMAGE:-starmail/stalwart-oss:1.3.2}
+  STARMAIL_CELL_UPGRADE_IMAGES: ${STARMAIL_CELL_UPGRADE_IMAGES:-}
+  STARMAIL_CELL_ENCRYPTION: ${STARMAIL_CELL_ENCRYPTION:-off}
+  STARMAIL_CELLCRYPT_URL: http://cellcrypt:7300
+  STARMAIL_CELLCRYPT_TOKEN: ${STARMAIL_CELLCRYPT_TOKEN:-dev-cellcrypt-token-change-me-000000000000000}
+  STARMAIL_CELL_VOLUME_BYTES: ${STARMAIL_CELL_VOLUME_BYTES:-21474836480}
+  STARMAIL_DOMAIN_VERIFICATION: ${STARMAIL_DOMAIN_VERIFICATION:-dns}
+  STARMAIL_CELL_PUBLIC_URL: ${STARMAIL_CELL_PUBLIC_URL:-}
+  STARMAIL_WEBMAIL_ORIGIN: ${STARMAIL_WEBMAIL_ORIGIN:-}
+  STARMAIL_MAIL_HOSTNAME: ${STARMAIL_MAIL_HOSTNAME:-mx.starmail.test}
+  STARMAIL_MAIL_CLIENT_ACCESS: ${STARMAIL_MAIL_CLIENT_ACCESS:-false}
+  STARMAIL_METRICS_TOKEN: ${STARMAIL_METRICS_TOKEN:-dev-metrics-token-change-me-00000000000000000}
+  STARMAIL_TENANT_SUBNETS: ${STARMAIL_TENANT_SUBNETS:-10.240.0.0/12}
+  STARMAIL_WORKER_POLL_MS: 500
+  STARMAIL_JOB_MAX_ATTEMPTS: 5
+  RUST_LOG: starmail_control_plane=info
+  RUST_LOG_FORMAT: json
+
+services:
+  control-plane-worker:
+    image: ${STARMAIL_CONTROL_PLANE_IMAGE:-starmail/control-plane:dev}
+    environment:
+      <<: *worker-environment
+      STARMAIL_RUNTIME_MODE: worker
+      STARMAIL_PROVISIONER: docker
+      STARMAIL_WORKER_ID: ${STARMAIL_WORKER_ID:-}
+      STARMAIL_DOCKER_RESOURCE_PREFIX: starmail
+      DOCKER_HOST: tcp://docker-proxy:2375
+      STARMAIL_DOCKER_SELF_CONTAINER: starmail-cell-host-control-plane-worker-1
+      STARMAIL_DOCKER_HOST_IP: ${STARMAIL_DOCKER_HOST_IP:-127.0.0.1}
+      STARMAIL_DOCKER_PUBLISH_ADMIN: ${STARMAIL_DOCKER_PUBLISH_ADMIN:-false}
+      STARMAIL_DOCKER_PULL_MISSING: "false"
+      STARMAIL_DOCKER_READY_TIMEOUT_SECS: 180
+      STARMAIL_DOCKER_MEMORY_BYTES: 1073741824
+      STARMAIL_DOCKER_NANO_CPUS: 2000000000
+      STARMAIL_DOCKER_PIDS_LIMIT: 512
+      STARMAIL_DOCKER_CELL_ACCESS: network
+      STARMAIL_USAGE_INTERVAL_SECS: ${STARMAIL_USAGE_INTERVAL_SECS:-900}
+      STARMAIL_BACKUP_DIR: /var/lib/starmail/backups
+      STARMAIL_BACKUP_DIR_SHARED: ${STARMAIL_BACKUP_DIR_SHARED:-false}
+      STARMAIL_BACKUP_MODE: ${STARMAIL_BACKUP_MODE:-online}
+      STARMAIL_BACKUP_S3_BUCKET: ${STARMAIL_BACKUP_S3_BUCKET:-}
+      STARMAIL_BACKUP_S3_REGION: ${STARMAIL_BACKUP_S3_REGION:-us-east-1}
+      STARMAIL_BACKUP_S3_ENDPOINT: ${STARMAIL_BACKUP_S3_ENDPOINT:-}
+      STARMAIL_BACKUP_S3_PATH_STYLE: ${STARMAIL_BACKUP_S3_PATH_STYLE:-false}
+      STARMAIL_BACKUP_S3_PREFIX: ${STARMAIL_BACKUP_S3_PREFIX:-}
+      STARMAIL_BACKUP_S3_ACCESS_KEY_ID: ${STARMAIL_BACKUP_S3_ACCESS_KEY_ID:-}
+      STARMAIL_BACKUP_S3_SECRET_ACCESS_KEY: ${STARMAIL_BACKUP_S3_SECRET_ACCESS_KEY:-}
+      # This host's cell metrics, for a Prometheus that reaches the host.
+      STARMAIL_METRICS_BIND: control-plane-worker:9187
+      STARMAIL_EDGE_CONTAINER: starmail-cell-host-mail-edge-1
+    volumes:
+      - ${STARMAIL_BACKUP_HOST_DIR:-starmail-cell-host-backups}:/var/lib/starmail/backups
+    networks: [default, docker-control]
+    depends_on:
+      docker-proxy:
+        condition: service_started
+      netguard:
+        condition: service_healthy
+    restart: unless-stopped
+
+  docker-proxy:
+    image: ${STARMAIL_CONTROL_PLANE_IMAGE:-starmail/control-plane:dev}
+    entrypoint: ["/usr/local/bin/starmail-docker-proxy"]
+    environment:
+      STARMAIL_DOCKER_PROXY_BIND: 0.0.0.0:2375
+      STARMAIL_DOCKER_PROXY_UPSTREAM: unix:///var/run/docker.sock
+      STARMAIL_DOCKER_RESOURCE_PREFIX: starmail
+      STARMAIL_DOCKER_PROXY_IMAGES: ${STARMAIL_CELL_IMAGE:-starmail/stalwart-oss:1.3.2},${STARMAIL_CELL_UPGRADE_IMAGES:-}
+      STARMAIL_DOCKER_PROXY_PEERS: starmail-cell-host-control-plane-worker-1,starmail-cell-host-mail-edge-1
+      STARMAIL_TENANT_SUBNETS: ${STARMAIL_TENANT_SUBNETS:-10.240.0.0/12}
+      RUST_LOG: starmail_control_plane=info,starmail_docker_proxy=info
+      RUST_LOG_FORMAT: json
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - "${DOCKER_GID:-0}"
+    networks: [docker-control]
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  cellcrypt:
+    image: ${STARMAIL_CONTROL_PLANE_IMAGE:-starmail/control-plane:dev}
+    profiles: ["encryption"]
+    entrypoint: ["/usr/local/bin/starmail-cellcrypt"]
+    user: "0:0"
+    privileged: true
+    environment:
+      STARMAIL_CELLCRYPT_BIND: 0.0.0.0:7300
+      STARMAIL_CELLCRYPT_TOKEN: ${STARMAIL_CELLCRYPT_TOKEN:-dev-cellcrypt-token-change-me-000000000000000}
+      STARMAIL_DOCKER_RESOURCE_PREFIX: starmail
+      RUST_LOG: starmail_control_plane=info
+      RUST_LOG_FORMAT: json
+    volumes:
+      - type: bind
+        source: /var/lib/docker/volumes
+        target: /volumes
+        bind:
+          propagation: rshared
+      - /var/lib/starmail-cellcrypt:/store
+    networks: [docker-control]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7300/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  netguard:
+    image: ${STARMAIL_CONTROL_PLANE_IMAGE:-starmail/control-plane:dev}
+    entrypoint: ["/usr/local/bin/starmail-netguard"]
+    environment:
+      STARMAIL_TENANT_SUBNETS: ${STARMAIL_TENANT_SUBNETS:-10.240.0.0/12}
+      STARMAIL_TENANT_EGRESS_ALLOW: ${STARMAIL_TENANT_EGRESS_ALLOW:-}
+      RUST_LOG: starmail_control_plane=info
+      RUST_LOG_FORMAT: json
+    network_mode: host
+    user: "0:0"
+    cap_drop: ["ALL"]
+    cap_add: ["NET_ADMIN"]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "nft", "list", "table", "inet", "starmail_netguard"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+  mail-edge:
+    image: ${STARMAIL_CONTROL_PLANE_IMAGE:-starmail/control-plane:dev}
+    entrypoint: ["/usr/local/bin/starmail-edge"]
+    environment:
+      STARMAIL_EDGE_BIND: 0.0.0.0:2525
+      STARMAIL_EDGE_HOSTNAME: ${STARMAIL_MAIL_HOSTNAME:-mx.starmail.test}
+      STARMAIL_EDGE_ROUTES_URL: ${STARMAIL_EDGE_ROUTES_URL:?the API's mail routes URL}
+      STARMAIL_EDGE_TOKEN: ${STARMAIL_EDGE_TOKEN:?the edge token}
+      STARMAIL_EDGE_CELL_HOST: ${STARMAIL_CELL_HOST:?this host's id}
+      STARMAIL_EDGE_RELAY_BIND: 0.0.0.0:7443
+      STARMAIL_EDGE_RELAY_CERT: /var/lib/starmail-edge/relay.crt
+      STARMAIL_EDGE_RELAY_KEY: /var/lib/starmail-edge/relay.key
+      STARMAIL_EDGE_RELAY_TOKEN: ${STARMAIL_EDGE_RELAY_TOKEN:?shared by every edge}
+      STARMAIL_EDGE_TLS_CERT: ${STARMAIL_EDGE_TLS_CERT:-}
+      STARMAIL_EDGE_TLS_KEY: ${STARMAIL_EDGE_TLS_KEY:-}
+      STARMAIL_EDGE_IMAPS_BIND: ${STARMAIL_EDGE_IMAPS_BIND:-}
+      STARMAIL_EDGE_SUBMISSIONS_BIND: ${STARMAIL_EDGE_SUBMISSIONS_BIND:-}
+      STARMAIL_EDGE_POP3S_BIND: ${STARMAIL_EDGE_POP3S_BIND:-}
+      STARMAIL_EDGE_METRICS_BIND: mail-edge:9188
+      STARMAIL_METRICS_TOKEN: ${STARMAIL_METRICS_TOKEN:-dev-metrics-token-change-me-00000000000000000}
+      RUST_LOG: starmail_control_plane=info
+      RUST_LOG_FORMAT: json
+    ports:
+      - "${STARMAIL_EDGE_PUBLISH:-127.0.0.1:12525}:2525"
+      # The relay: reachable from the other hosts' edges only (firewall it).
+      - "${STARMAIL_EDGE_RELAY_PUBLISH:-7443}:7443"
+    volumes:
+      # The relay certificate other hosts pin: keep it across restarts.
+      - starmail-cell-host-edge:/var/lib/starmail-edge
+      # The MX certificate and key (STARMAIL_EDGE_TLS_CERT, for example
+      # /run/secrets/edge/mx.crt), read-only.
+      - ${STARMAIL_EDGE_SECRETS_DIR:-/etc/starmail/edge}:/run/secrets/edge:ro
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/2525 && read -t 5 line <&3 && [[ $$line == 220* ]]"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+    restart: unless-stopped
+
+networks:
+  docker-control:
+    internal: true
+
+volumes:
+  starmail-cell-host-backups:
+  starmail-cell-host-edge:

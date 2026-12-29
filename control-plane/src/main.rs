@@ -296,6 +296,8 @@ fn build_worker(
     .with_webmail_origin(config.webmail_origin.clone())
     .with_backup_store(backups)
     .with_online_backups(config.backup_online)
+    .with_shared_backups(config.backup_dir_shared)
+    .with_cell_host(config.cell_host.clone())
     .with_metrics_listener(config.metrics_bind.zip(config.metrics_token.clone()))
     .with_migrations(
         config.migration_allow_insecure,

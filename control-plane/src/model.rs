@@ -35,6 +35,13 @@ pub struct CreateTenantRequest {
     pub display_name: String,
     #[serde(default = "default_plan")]
     pub plan: String,
+    /// Place the cell on this host (platform administrators); omitted, the
+    /// placement chooses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_host: Option<String>,
+    /// Place the cell on a host of this zone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
 }
 
 fn default_plan() -> String {

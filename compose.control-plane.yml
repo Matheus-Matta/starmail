@@ -142,6 +142,9 @@ services:
       STARMAIL_RUNTIME_MODE: worker
       STARMAIL_PROVISIONER: docker
       STARMAIL_WORKER_ID: compose-docker-worker-1
+      # The cell host this deployment's cells run on; extra hosts run
+      # compose.cell-host.yml (control-plane/README.md, "Cells across hosts").
+      STARMAIL_CELL_HOST: ${STARMAIL_CELL_HOST:-default}
       STARMAIL_DOCKER_RESOURCE_PREFIX: starmail
       # No Docker socket here: the worker reaches the daemon only through
       # docker-proxy, which allows just the calls it makes on StarMail's own
@@ -165,6 +168,9 @@ services:
       STARMAIL_BACKUP_DIR: /var/lib/starmail/backups
       # online (default): running cells are backed up without stopping them.
       STARMAIL_BACKUP_MODE: ${STARMAIL_BACKUP_MODE:-online}
+      # true when every cell host mounts this same backup directory, so
+      # cells can move between hosts without the S3 location.
+      STARMAIL_BACKUP_DIR_SHARED: ${STARMAIL_BACKUP_DIR_SHARED:-false}
       # Off-site backups: set a bucket and new backups go to S3 instead (see
       # control-plane/README.md, "Backups, restores and legal holds").
       STARMAIL_BACKUP_S3_BUCKET: ${STARMAIL_BACKUP_S3_BUCKET:-}
@@ -323,14 +329,26 @@ services:
       # edge joins every tenant network and cells must not reach it.
       STARMAIL_EDGE_METRICS_BIND: mail-edge:9188
       STARMAIL_METRICS_TOKEN: ${STARMAIL_METRICS_TOKEN:-dev-metrics-token-change-me-00000000000000000}
+      # Cells on several hosts (control-plane/README.md, "Cells across
+      # hosts"): this edge's host, and its relay for the other hosts' edges.
+      # Empty relay bind: no relay. The certificate is generated on the
+      # volume below when missing; its SHA-256 is logged at start.
+      STARMAIL_EDGE_CELL_HOST: ${STARMAIL_EDGE_CELL_HOST:-}
+      STARMAIL_EDGE_RELAY_BIND: ${STARMAIL_EDGE_RELAY_BIND:-}
+      STARMAIL_EDGE_RELAY_CERT: /var/lib/starmail-edge/relay.crt
+      STARMAIL_EDGE_RELAY_KEY: /var/lib/starmail-edge/relay.key
+      STARMAIL_EDGE_RELAY_TOKEN: ${STARMAIL_EDGE_RELAY_TOKEN:-}
       RUST_LOG: starmail_control_plane=info
       RUST_LOG_FORMAT: json
     ports:
       - "${STARMAIL_EDGE_PUBLISH:-127.0.0.1:12525}:2525"
+      - "${STARMAIL_EDGE_RELAY_PUBLISH:-127.0.0.1:17443}:7443"
       # Mail clients, when their binds above are set (9993, 9465, 9995).
       - "${STARMAIL_EDGE_IMAPS_PUBLISH:-127.0.0.1:19993}:9993"
       - "${STARMAIL_EDGE_SUBMISSIONS_PUBLISH:-127.0.0.1:19465}:9465"
       - "${STARMAIL_EDGE_POP3S_PUBLISH:-127.0.0.1:19995}:9995"
+    volumes:
+      - starmail-edge-state:/var/lib/starmail-edge
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
@@ -427,6 +445,7 @@ networks:
 volumes:
   starmail-control-plane-db:
   starmail-control-plane-backups:
+  starmail-edge-state:
   starmail-prometheus-data:
   starmail-alertmanager-data:
   starmail-grafana-data:

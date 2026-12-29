@@ -211,9 +211,92 @@ every replica (`observability/prometheus/targets-ha/`), so a replica that
 dies shows as down instead of vanishing.
 
 Not covered yet: Postgres stays one instance in Compose (use a managed or
-replicated one in production), the cell metrics discovery is served by the
-first worker, and cells, docker-proxy and the mail edge still live on one
-host (cell placement across hosts is the next step).
+replicated one in production). Spreading cells over several hosts is
+described next.
+
+### Cells across hosts
+
+Cells can run on several Docker hosts. Each host runs its own workers,
+docker-proxy, netguard, cellcrypt and mail edge; all of them share the
+control plane's Postgres and API.
+
+- **Hosts.** A worker started with `STARMAIL_CELL_HOST=<id>` (default
+  `default`; lowercase letters, digits, dashes) registers its host and
+  checks in every 30 seconds. `GET /v1/platform/cell-hosts` lists the
+  hosts, their cells, their capacity and whether a worker checked in
+  within two minutes (`online`). `PATCH /v1/platform/cell-hosts/{host}`
+  (with `If-Match`) sets:
+  - `state`: `active` or `cordoned`;
+  - `capacity`: the most cells, or `null` for no limit;
+  - `zone`;
+  - the edge relay, `relayAddress` and `relayFingerprint` (below).
+
+  `DELETE` forgets a host that has no cells and no queued work. Platform
+  administrators only; every change is audited.
+- **Placement.** A new tenant's cell goes to the active, online host with
+  the fewest cells that is below its capacity. `cellHost` or `zone` in
+  `POST /v1/tenants` narrows the choice. When no host can take the cell,
+  the request fails with `409 no_cell_host_available`. Before any host has
+  checked in (a single host starting up), the first worker to claim the
+  tenant takes it.
+- **Jobs.** A worker claims only the jobs of tenants placed on its host,
+  plus the jobs that name its host. Periodic tasks that touch cells or
+  local files (volume unlocks, removing local backup files) run once per
+  host. The cell metrics targets list only the cells of the worker's
+  host, so each host's worker serves its own cells to Prometheus.
+- **Moves.** `POST /v1/tenants/{id}/move` (with `If-Match`; optional
+  `cellHost`, otherwise the placement chooses) moves a cell to another
+  host. The cell is marked `moving` and its mail is deferred. Then:
+  1. On the old host, `move_tenant` stops the cell and takes an offline
+     backup (trigger `pre_move`).
+  2. On the new host, `move_tenant_in` restores that backup into a new
+     cell and starts it.
+  3. On the old host, `release_cell` removes the old cell's resources.
+
+  Work queued during the move runs on the new host once the cell is
+  there. If either of the first two steps fails for good, the tenant goes
+  back to its old host, where its data still is, and its cell is started
+  again (`tenant.move_rolled_back`). The target host must be able to read
+  the backup: use the S3 location, or mount the same backup directory on
+  every host and set `STARMAIL_BACKUP_DIR_SHARED=true`. Otherwise the move
+  is refused before the cell stops. A backup in another host's local
+  directory is not restored on this one (`backup_on_another_host`).
+- **Draining.** `POST /v1/platform/cell-hosts/{host}/drain` cordons the
+  host and moves each of its cells to the host the placement chooses. It
+  lists the cells it could not move now (busy, not provisioned, no room);
+  draining again later moves them.
+- **Mail.** Each host's edge joins only that host's tenant networks, so a
+  mail session that lands on the wrong host's edge is relayed:
+  - `STARMAIL_EDGE_CELL_HOST` names the edge's host. Its route table then
+    names, for a cell on another host, that host's relay (`via`).
+  - The edge serves its relay on `STARMAIL_EDGE_RELAY_BIND` (TLS) with
+    the certificate `STARMAIL_EDGE_RELAY_CERT`/`STARMAIL_EDGE_RELAY_KEY`.
+    Both are generated, self-signed, when neither file exists; keep them
+    on a volume. The edge logs the certificate's SHA-256 at start:
+    register it with the relay's address on the host (`PATCH`, above).
+  - An edge opens TLS to another host's relay, accepts only the
+    registered certificate, and presents the relay token
+    (`STARMAIL_EDGE_RELAY_TOKEN`, the same on every edge). The relay
+    connects only to its own host's cells, on their SMTP and client
+    ports. What crosses it is what the edge would send the cell directly:
+    the PROXY header with the client's address, then SMTP, or TLS pinned
+    to the cell's certificate for mail clients. The relay is on the
+    cell's tenant network, which the cell trusts PROXY headers from.
+  - A cell on a host with no relay registered is deferred by the other
+    hosts' edges.
+  - Point MX and the client host name at any or every edge.
+- **Metrics and alerts.** The API exports per host:
+  - `starmail_cell_host_info{host,state,zone}`;
+  - `starmail_cell_host_last_seen_age_seconds`;
+  - `starmail_cell_host_cells` and `starmail_cell_host_capacity`;
+  - `starmail_cell_moves_in_progress` and
+    `starmail_cell_move_oldest_age_seconds`.
+
+  Edges count relayed connections
+  (`starmail_edge_relayed_total{host,outcome}`,
+  `starmail_edge_relay_connections_total{outcome}`). The alerts are
+  StarMailCellHostDown, StarMailCellMoveStuck and
+  StarMailCellHostNearlyFull, with runbooks.
 
 ### Secrets
 

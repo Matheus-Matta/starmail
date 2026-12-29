@@ -15,7 +15,7 @@ use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::Semaphore,
     time::timeout,
 };
@@ -23,8 +23,7 @@ use tracing::{debug, info, warn};
 
 use super::{
     COMMAND_TIMEOUT, EdgeConfig, Io, Line, Route, Routes, TLS_HANDSHAKE_TIMEOUT,
-    UPSTREAM_CONNECT_TIMEOUT, UPSTREAM_REPLY_TIMEOUT, proxy_v2_header, read_line, read_reply,
-    starts_with_ignore_case,
+    UPSTREAM_REPLY_TIMEOUT, proxy_v2_header, read_line, read_reply, starts_with_ignore_case,
 };
 
 /// Client command lines before a login.
@@ -374,18 +373,19 @@ impl Session<'_> {
         let Some(table) = self.routes.snapshot() else {
             return Ok((Outcome::Unavailable, "unavailable"));
         };
-        let (host, pin) = match table.get(&domain) {
+        let (host, pin, via) = match table.get(&domain) {
             None => {
                 info!(peer = %self.peer.ip(), protocol = self.protocol.name(), %domain, "mail edge: login for a domain not served");
                 return Ok((Outcome::Unknown, "unknown_domain"));
             }
             Some(Route::Defer) => return Ok((Outcome::Unavailable, "suspended")),
-            Some(Route::Deliver(upstream, pin)) => (
+            Some(Route::Deliver(upstream, pin, via)) => (
                 upstream
                     .rsplit_once(':')
                     .map_or(upstream.as_str(), |(host, _)| host)
                     .to_owned(),
                 pin.clone(),
+                via.clone(),
             ),
         };
         let port = self.protocol.cell_port(self.config);
@@ -402,7 +402,10 @@ impl Session<'_> {
                 return Ok((Outcome::Unavailable, "unpinned"));
             }
         };
-        let mut cell = match open_cell(&host, port, self.peer, tls).await {
+        let relay_token = self.config.relay_token.as_deref();
+        let mut cell = match open_cell(&host, port, self.peer, tls, via.as_deref(), relay_token)
+            .await
+        {
             Ok(cell) => cell,
             Err(error) if pin_mismatch(&error) => {
                 // Not a cell the edge knows: something else answers for it,
@@ -882,12 +885,11 @@ async fn open_cell(
     port: u16,
     peer: SocketAddr,
     tls: Option<Arc<rustls::ClientConfig>>,
+    via: Option<&super::relay::Relay>,
+    relay_token: Option<&str>,
 ) -> io::Result<BufReader<Box<dyn Io>>> {
-    let mut stream = timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect"))??;
-    let _ = stream.set_nodelay(true);
-    let destination = stream.peer_addr()?;
+    let (mut stream, destination) =
+        super::relay::open(&format!("{host}:{port}"), via, relay_token).await?;
     stream
         .write_all(&proxy_v2_header(peer, destination))
         .await?;
@@ -1106,6 +1108,8 @@ fn split_imap(arguments: &[Vec<u8>]) -> Option<(String, String, &[Vec<u8>])> {
 mod tests {
     use std::collections::HashMap;
 
+    use tokio::net::TcpStream;
+
     use super::*;
     use crate::edge::{CellPorts, ClientListeners};
 
@@ -1316,7 +1320,7 @@ mod tests {
         let routes = Arc::new(Routes::default());
         routes.replace(HashMap::from([(
             "a.example".to_owned(),
-            Route::Deliver("127.0.0.1:25".to_owned(), None),
+            Route::Deliver("127.0.0.1:25".to_owned(), None, None),
         )]));
         let config = Arc::new(EdgeConfig {
             metrics: None,
@@ -1335,6 +1339,9 @@ mod tests {
                 pop3s: port,
             },
             cell_tls: Some(CellTls::new()),
+            cell_host: None,
+            relay: None,
+            relay_token: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1356,7 +1363,7 @@ mod tests {
         let mut table = HashMap::new();
         table.insert(
             "a.example".to_owned(),
-            Route::Deliver("127.0.0.1:25".to_owned(), None),
+            Route::Deliver("127.0.0.1:25".to_owned(), None, None),
         );
         table.insert("held.example".to_owned(), Route::Defer);
         routes.replace(table);
@@ -1377,6 +1384,9 @@ mod tests {
                 pop3s: port,
             },
             cell_tls: None,
+            cell_host: None,
+            relay: None,
+            relay_token: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

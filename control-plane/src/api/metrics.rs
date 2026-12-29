@@ -85,6 +85,17 @@ struct TenantRow {
     alerts_firing: i64,
 }
 
+/// A cell host: id, state, zone, capacity, seconds since a worker checked
+/// in, and its cells.
+type HostRow = (
+    String,
+    String,
+    Option<String>,
+    Option<i32>,
+    Option<f64>,
+    i64,
+);
+
 /// Write into `out` only once every query succeeded, so a failure never
 /// leaves half a metric family.
 async fn database_metrics(state: &AppState, out: &mut String) -> Result<(), sqlx::Error> {
@@ -194,6 +205,84 @@ async fn database_metrics(state: &AppState, out: &mut String) -> Result<(), sqlx
         "Webhook deliveries abandoned after every retry in the last day.",
     )
     .sample(&[], failed_day as f64);
+
+    // Cell hosts: whether their workers check in, and how full they are.
+    let hosts: Vec<HostRow> = sqlx::query_as(
+        r#"
+            SELECT h.id, h.state, h.zone, h.capacity,
+                   EXTRACT(EPOCH FROM now() - h.last_seen_at)::float8,
+                   (SELECT count(*) FROM tenants t
+                    WHERE t.cell_host = h.id AND t.status <> 'deleted')
+            FROM cell_hosts h ORDER BY h.id
+            "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_cell_host_info",
+        "Cell hosts, by state and zone; the value is always 1.",
+    );
+    for (host, state, zone, _, _, _) in &hosts {
+        family.sample(
+            &[
+                ("host", host),
+                ("state", state),
+                ("zone", zone.as_deref().unwrap_or("")),
+            ],
+            1.0,
+        );
+    }
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_cell_host_last_seen_age_seconds",
+        "Time since a worker of the host last checked in.",
+    );
+    for (host, _, _, _, age, _) in &hosts {
+        if let Some(age) = age {
+            family.sample(&[("host", host)], *age);
+        }
+    }
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_cell_host_cells",
+        "Cells placed on the host.",
+    );
+    for (host, _, _, _, _, cells) in &hosts {
+        family.sample(&[("host", host)], *cells as f64);
+    }
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_cell_host_capacity",
+        "The most cells the host takes (hosts with a limit).",
+    );
+    for (host, _, _, capacity, _, _) in &hosts {
+        if let Some(capacity) = capacity {
+            family.sample(&[("host", host)], f64::from(*capacity));
+        }
+    }
+    let (moving, oldest_move): (i64, f64) = sqlx::query_as(
+        r#"
+        SELECT (SELECT count(*) FROM tenants WHERE cell_host_previous IS NOT NULL),
+               COALESCE((SELECT EXTRACT(EPOCH FROM now() - min(created_at)) FROM jobs
+                         WHERE kind IN ('move_tenant', 'move_tenant_in')
+                           AND status IN ('pending', 'running')), 0)::float8
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+    Family::gauge(
+        &mut body,
+        "starmail_cell_moves_in_progress",
+        "Cells being moved to another host.",
+    )
+    .sample(&[], moving as f64);
+    Family::gauge(
+        &mut body,
+        "starmail_cell_move_oldest_age_seconds",
+        "Age of the oldest unfinished move (its mail is deferred meanwhile).",
+    )
+    .sample(&[], oldest_move);
 
     if state.audit_archive {
         // Events not archived yet: everything after the last segment's
