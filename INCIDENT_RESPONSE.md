@@ -440,6 +440,43 @@ Audit events older than an hour are not in the write-once archive.
    cause is fixed it drains at up to 20 segments of 5,000 events per
    interval.
 
+### StarMailAuditArchiveMismatch
+
+The scheduled check found an archive segment that does not match. Treat it
+as tampering with the audit log until shown otherwise. Do not change
+`audit_events` or `audit_archive_segments`: they are evidence.
+
+1. `SELECT seq, object_key, version_id, verified_at, verify_error FROM
+   audit_archive_segments WHERE verify_error IS NOT NULL ORDER BY seq;`
+2. Read the error:
+   - `event <id> was changed in the database` or `is no longer in the
+     database`: someone with database superuser rights rewrote or deleted
+     an audit event after it was archived. The archived segment holds the
+     original. Download that version (`version_id`) and compare.
+   - `the object (SHA-256 …) is not the segment recorded`, `carries no
+     lock`, `is missing from the bucket`, or a signature or chain error:
+     the bucket, or the segment's record in the database, was altered.
+     Check the bucket's versions of that key (`list-object-versions`) and
+     its access logs, and run `verify-audit-archive` on the original
+     versions.
+   - `segment N is missing from the database`: a segment record was
+     deleted.
+3. Open a SEV1 and keep the evidence (see [Evidence](#evidence)): rotate
+   the database credentials, and review who holds superuser rights and
+   what they ran. If the master key may have been read as well, follow
+   [Master key or derivation root
+   compromised](#master-key-or-derivation-root-compromised).
+4. A segment that checks out again (after a transient store problem, for
+   instance) clears its error at its next check.
+
+### StarMailAuditArchiveUnverified
+
+A segment shipped more than three hours ago has never been checked. Either
+`STARMAIL_AUDIT_ARCHIVE_VERIFY_SECS` is `0`, or the worker cannot read the
+bucket: look for `cannot check a segment now` in the worker log (the
+credentials need `GetObjectVersion`), or checks may be running behind a
+large backlog (100 new segments per run).
+
 ### StarMailCellUpgradeHalted
 
 A cell failed on a new image and is back on its previous one; no other

@@ -231,6 +231,51 @@ tests:
                 the worker's "audit archive" log lines and the bucket's Object
                 Lock setting and credentials.
 
+  # Audit archive checks: a mismatch, segments left unchecked.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_audit_archive_verify_failures{job="starmail-control-plane", instance="control-plane-api:8088"}'
+        values: "0 0 2 2 2 2"
+      - series: 'starmail_audit_archive_verify_failures{job="starmail-control-plane", instance="control-plane-api-2:8088"}'
+        values: "0 0 2 2 2 2"
+      - series: 'starmail_audit_archive_oldest_unverified_age_seconds{job="starmail-control-plane", instance="control-plane-api:8088"}'
+        values: "0 3600 10000 10900+60x30"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: StarMailAuditArchiveMismatch
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: StarMailAuditArchiveMismatch
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              audience: platform
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailauditarchivemismatch
+              summary: The audit archive and the database disagree
+              description: >-
+                2 audit archive segments failed their last check: a
+                shipped audit event was changed or removed in the database, or
+                the archived object is not the one recorded. Treat it as
+                tampering until shown otherwise.
+      - eval_time: 10m
+        alertname: StarMailAuditArchiveUnverified
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: StarMailAuditArchiveUnverified
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              audience: platform
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailauditarchiveunverified
+              summary: Audit archive segments are not being checked
+              description: >-
+                An audit archive segment has waited
+                3h 18m 40s for its first check against the
+                database. Check STARMAIL_AUDIT_ARCHIVE_VERIFY_SECS and the
+                worker's "audit archive" log lines.
+
   # Cell upgrades: a halted upgrade, a cell its rollback could not return.
   - interval: 1m
     input_series:

@@ -806,11 +806,23 @@ fn parse_audit_archive(dev: bool) -> Result<Option<AuditArchiveConfig>, ConfigEr
     if !(10..=86_400).contains(&interval_secs) {
         return Err(ConfigError::Invalid("STARMAIL_AUDIT_ARCHIVE_INTERVAL_SECS"));
     }
+    let on_commit = parse_switch("STARMAIL_AUDIT_ARCHIVE_ON_COMMIT", true)?;
+    let batch_ms: u64 = parse("STARMAIL_AUDIT_ARCHIVE_BATCH_MS", "2000")?;
+    if batch_ms > 60_000 {
+        return Err(ConfigError::Invalid("STARMAIL_AUDIT_ARCHIVE_BATCH_MS"));
+    }
+    let verify_secs: u64 = parse("STARMAIL_AUDIT_ARCHIVE_VERIFY_SECS", "3600")?;
+    if verify_secs != 0 && !(60..=604_800).contains(&verify_secs) {
+        return Err(ConfigError::Invalid("STARMAIL_AUDIT_ARCHIVE_VERIFY_SECS"));
+    }
     Ok(Some(AuditArchiveConfig {
         s3,
         lock_mode,
         retention_days,
         interval_secs,
+        on_commit,
+        batch_ms,
+        verify_secs,
     }))
 }
 
@@ -998,8 +1010,37 @@ pub struct AuditArchiveConfig {
     pub lock_mode: crate::s3::LockMode,
     /// How long each segment stays locked.
     pub retention_days: u32,
-    /// How often the worker ships new events.
+    /// How often the worker ships new events without being told of a
+    /// commit (the fallback when notifications are off or missed).
     pub interval_secs: u64,
+    /// `STARMAIL_AUDIT_ARCHIVE_ON_COMMIT` (default on): ship as soon as a
+    /// transaction that wrote audit events commits.
+    pub on_commit: bool,
+    /// `STARMAIL_AUDIT_ARCHIVE_BATCH_MS`: after a commit, wait this long
+    /// for more before shipping, so a burst makes one segment.
+    pub batch_ms: u64,
+    /// `STARMAIL_AUDIT_ARCHIVE_VERIFY_SECS`: how often segments are read
+    /// back and checked against the database; 0 turns it off.
+    pub verify_secs: u64,
+}
+
+impl AuditArchiveConfig {
+    /// The defaults for what is not the bucket, the lock or the retention.
+    pub fn new(
+        s3: crate::s3::S3Config,
+        lock_mode: crate::s3::LockMode,
+        retention_days: u32,
+    ) -> Self {
+        Self {
+            s3,
+            lock_mode,
+            retention_days,
+            interval_secs: 300,
+            on_commit: true,
+            batch_ms: 2_000,
+            verify_secs: 3_600,
+        }
+    }
 }
 
 #[derive(Debug, Error)]

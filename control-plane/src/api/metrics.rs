@@ -370,6 +370,36 @@ async fn database_metrics(state: &AppState, out: &mut String) -> Result<(), sqlx
             "When the last audit archive segment was shipped (Unix time, 0 if none).",
         )
         .sample(&[], last_shipped);
+        // The scheduled check of the archive against the database.
+        let (failures, oldest_unverified, last_verified): (i64, f64, f64) = sqlx::query_as(
+            r#"
+            SELECT
+                (SELECT count(*) FROM audit_archive_segments WHERE verify_error IS NOT NULL),
+                COALESCE((SELECT EXTRACT(EPOCH FROM now() - min(created_at))
+                          FROM audit_archive_segments WHERE verified_at IS NULL), 0)::float8,
+                COALESCE((SELECT EXTRACT(EPOCH FROM max(verified_at)) FROM audit_archive_segments), 0)::float8
+            "#,
+        )
+        .fetch_one(pool)
+        .await?;
+        Family::gauge(
+            &mut body,
+            "starmail_audit_archive_verify_failures",
+            "Archive segments whose last check found them not matching the database or the bucket.",
+        )
+        .sample(&[], failures as f64);
+        Family::gauge(
+            &mut body,
+            "starmail_audit_archive_oldest_unverified_age_seconds",
+            "Age of the oldest archive segment never checked (0 if none).",
+        )
+        .sample(&[], oldest_unverified.max(0.0));
+        Family::gauge(
+            &mut body,
+            "starmail_audit_archive_last_verified_timestamp_seconds",
+            "When an archive segment was last checked (Unix time, 0 if never).",
+        )
+        .sample(&[], last_verified);
     }
 
     let alerts: Vec<(String, String, i64)> = sqlx::query_as(

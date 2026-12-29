@@ -5289,6 +5289,10 @@ struct FakeS3 {
     ignore_locks: bool,
     /// Locked objects: mode and retain-until date.
     locks: std::collections::HashMap<String, (String, String)>,
+    /// Versions of locked objects, by version id, and each key's latest.
+    /// `objects` holds what a plain GET returns (the latest version).
+    versions: std::collections::HashMap<String, Vec<u8>>,
+    latest_version: std::collections::HashMap<String, String>,
 }
 
 const FAKE_S3_BUCKET: &str = "starmail-it";
@@ -5377,6 +5381,12 @@ async fn fake_s3(
                 [
                     ("x-amz-object-lock-mode", mode.clone()),
                     ("x-amz-object-lock-retain-until-date", until.clone()),
+                    (
+                        "x-amz-version-id",
+                        param("versionId")
+                            .or_else(|| fake.latest_version.get(&key).cloned())
+                            .unwrap_or_default(),
+                    ),
                 ],
                 "",
             )
@@ -5406,6 +5416,18 @@ async fn fake_s3(
         }
         if !fake.ignore_locks {
             fake.locks.insert(key.clone(), (mode, until));
+            let version = format!("v{}", fake.versions.len() + 1);
+            fake.versions.insert(version.clone(), body.to_vec());
+            fake.latest_version.insert(key.clone(), version.clone());
+            fake.objects.insert(key, body.to_vec());
+            return (
+                [
+                    ("etag", "\"object\"".to_owned()),
+                    ("x-amz-version-id", version),
+                ],
+                "",
+            )
+                .into_response();
         }
     }
     match (method.as_str(), param("uploads"), param("uploadId")) {
@@ -5447,6 +5469,12 @@ async fn fake_s3(
         ("PUT", None, None) => {
             fake.objects.insert(key, body.to_vec());
             ([("etag", "\"object\"")], "").into_response()
+        }
+        ("GET", None, None) if param("versionId").is_some() => {
+            match fake.versions.get(&param("versionId").unwrap()) {
+                Some(object) => object.clone().into_response(),
+                None => xml_error(StatusCode::NOT_FOUND, "NoSuchVersion"),
+            }
         }
         ("GET", None, None) => match fake.objects.get(&key) {
             Some(object) => object.clone().into_response(),
@@ -7504,10 +7532,8 @@ async fn audit_archive_ships_every_event_write_once() {
     fake.lock().unwrap().lock_enabled = true;
     let s3 = fake_s3_client(&endpoint, FAKE_S3_ACCESS_KEY);
     let config = AuditArchiveConfig {
-        s3: s3.config().clone(),
-        lock_mode: LockMode::Compliance,
-        retention_days: 30,
         interval_secs: 60,
+        ..AuditArchiveConfig::new(s3.config().clone(), LockMode::Compliance, 30)
     };
     let archiver = AuditArchiver::new(h.pool.clone(), h.secrets.clone(), &config).unwrap();
     assert!(s3.bucket_lock_enabled().await.unwrap());
@@ -7678,6 +7704,237 @@ async fn audit_archive_ships_every_event_write_once() {
     // A bucket without Object Lock is reported as such.
     fake.lock().unwrap().lock_enabled = false;
     assert!(!s3.bucket_lock_enabled().await.unwrap());
+}
+
+/// The audit archive ships on commit (no interval wait) and checks itself:
+/// each segment is read back at the version uploaded and compared with the
+/// database, so an event rewritten or removed after shipping is found, and
+/// a newer object version placed over a segment changes nothing.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn audit_archive_ships_on_commit_and_checks_itself() {
+    use starmail_control_plane::{
+        audit_archive::{AuditArchiver, Checked},
+        config::AuditArchiveConfig,
+        s3::LockMode,
+    };
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let (fake, endpoint) = start_fake_s3().await;
+    fake.lock().unwrap().lock_enabled = true;
+    let s3 = fake_s3_client(&endpoint, FAKE_S3_ACCESS_KEY);
+    // The interval alone would wait an hour.
+    let config = AuditArchiveConfig {
+        interval_secs: 3600,
+        batch_ms: 200,
+        verify_secs: 0,
+        ..AuditArchiveConfig::new(s3.config().clone(), LockMode::Compliance, 30)
+    };
+    let archiver = AuditArchiver::new(h.pool.clone(), h.secrets.clone(), &config).unwrap();
+    // The first interval tick ships what is there at start.
+    let running = tokio::spawn(archiver.clone().run());
+    let segments = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_archive_segments")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let at_start = segments(h.pool.clone()).await;
+
+    // Committed events are shipped within moments.
+    let started = std::time::Instant::now();
+    let first = audit_event(&h.pool, "test.on_commit").await;
+    let mut tx = h.pool.begin().await.unwrap();
+    let second = audit_event(&mut *tx, "test.on_commit.burst").await;
+    audit_event(&mut *tx, "test.on_commit.burst").await;
+    tx.commit().await.unwrap();
+    h.wait_for(
+        "the committed events to be archived",
+        "SELECT EXISTS (SELECT 1 FROM audit_archive_segments)
+           AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE (e.txid, e.id) >
+             (SELECT last_txid, last_event_id FROM audit_archive_segments ORDER BY seq DESC LIMIT 1))
+           AND $1 = $1",
+        "x",
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    let archived = archived_events(&fake, &h.secrets);
+    assert!(archived.contains(&first.to_string()) && archived.contains(&second.to_string()));
+    assert!(
+        segments(h.pool.clone()).await <= at_start + 2,
+        "a burst ships in few segments"
+    );
+    // An event held back by an older open transaction goes out once it
+    // commits, without waiting for the interval.
+    let mut open = h.pool.begin().await.unwrap();
+    let held = audit_event(&mut *open, "test.held").await;
+    let after = audit_event(&h.pool, "test.after_held").await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    open.commit().await.unwrap();
+    h.wait_for(
+        "the held-back events to be archived",
+        "SELECT EXISTS (SELECT 1 FROM audit_archive_segments)
+           AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE (e.txid, e.id) >
+             (SELECT last_txid, last_event_id FROM audit_archive_segments ORDER BY seq DESC LIMIT 1))
+           AND $1 = $1",
+        "x",
+    )
+    .await;
+    let archived = archived_events(&fake, &h.secrets);
+    assert!(archived.contains(&held.to_string()) && archived.contains(&after.to_string()));
+    running.abort();
+
+    // Every segment records the version it was uploaded as.
+    let unversioned: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_archive_segments WHERE version_id IS NULL")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(unversioned, 0);
+    let total = segments(h.pool.clone()).await as usize;
+
+    // A clean archive checks out, and each segment is marked checked.
+    let checked = archiver.verify().await.unwrap();
+    assert_eq!(
+        checked,
+        Checked {
+            checked: total,
+            failed: 0
+        }
+    );
+    let unchecked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_archive_segments WHERE verified_at IS NULL OR verify_error IS NOT NULL",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(unchecked, 0);
+
+    // A newer version placed over a segment is not what is read back.
+    let first_key = "it/audit/000000000001.ndjson".to_owned();
+    fake.lock()
+        .unwrap()
+        .objects
+        .insert(first_key.clone(), b"forged".to_vec());
+    assert_eq!(archiver.verify().await.unwrap().failed, 0);
+
+    // A superuser rewrites a shipped event: the next check finds it.
+    let errors = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, String>(
+            "SELECT verify_error FROM audit_archive_segments WHERE verify_error IS NOT NULL ORDER BY seq",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let tamper = |sql: String| {
+        let pool = h.pool.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("ALTER TABLE audit_events DISABLE TRIGGER audit_events_append_only")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("ALTER TABLE audit_events ENABLE TRIGGER audit_events_append_only")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    tamper(format!(
+        "UPDATE audit_events SET action = 'test.innocent' WHERE id = '{first}'"
+    ))
+    .await;
+    let checked = archiver.verify().await.unwrap();
+    assert_eq!(checked.failed, 1, "{checked:?}");
+    assert_eq!(
+        errors(h.pool.clone()).await,
+        [format!("event {first} was changed in the database")]
+    );
+    // Put back, it checks out again (the error is cleared).
+    tamper(format!(
+        "UPDATE audit_events SET action = 'test.on_commit' WHERE id = '{first}'"
+    ))
+    .await;
+    for _ in 0..total {
+        archiver.verify().await.unwrap();
+    }
+    assert!(errors(h.pool.clone()).await.is_empty());
+
+    // An event deleted after shipping is found too.
+    tamper(format!("DELETE FROM audit_events WHERE id = '{after}'")).await;
+    let mut found = Vec::new();
+    for _ in 0..total {
+        archiver.verify().await.unwrap();
+        found = errors(h.pool.clone()).await;
+        if !found.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        found,
+        [format!("event {after} is no longer in the database")]
+    );
+
+    // The bucket's own copy altered (a store that does not honour its
+    // locks): the object no longer matches the segment recorded.
+    {
+        let mut fake = fake.lock().unwrap();
+        let version = fake.latest_version[&first_key].clone();
+        fake.versions.get_mut(&version).unwrap()[0] = b' ';
+    }
+    let mut first_error = None;
+    for _ in 0..total {
+        archiver.verify().await.unwrap();
+        first_error = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT verify_error FROM audit_archive_segments WHERE seq = 1",
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        if first_error.is_some() {
+            break;
+        }
+    }
+    assert!(
+        first_error
+            .as_deref()
+            .is_some_and(|e| e.contains("is not the segment recorded")),
+        "{first_error:?}"
+    );
+
+    // Metrics report the failures and what waits to be checked.
+    let app = api::router(
+        AppState::with_auth(
+            h.pool.clone(),
+            Authenticator::Dev {
+                admin_token: Arc::from(ADMIN),
+                actor_tokens: Arc::from(Vec::new()),
+            },
+            h.secrets.clone(),
+        )
+        .with_metrics_token(Some(METRICS_TOKEN.to_owned()))
+        .with_audit_archive(true),
+    );
+    let bearer = format!("Bearer {METRICS_TOKEN}");
+    let (_, _, text) = raw(&app, "GET", "/metrics", &[("authorization", &bearer)], None).await;
+    assert!(
+        text.contains("starmail_audit_archive_verify_failures 2\n"),
+        "{text}"
+    );
+    assert!(text.contains("starmail_audit_archive_oldest_unverified_age_seconds 0\n"));
+    assert!(text.contains("starmail_audit_archive_last_verified_timestamp_seconds "));
 }
 
 async fn cell_images(h: &Harness) -> Vec<(String, Option<String>)> {

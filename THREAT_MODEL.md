@@ -138,12 +138,21 @@ place and the test that holds it.
 - **T — tampering with audit.** Append-only triggers. A database superuser
   can still bypass them, so the worker ships the log to a bucket with S3
   Object Lock: signed, chained segments, locked in Compliance mode, with
-  the lock checked before each segment is recorded. A rewrite after
-  shipping no longer matches the archive. *Tests:*
+  the lock checked before each segment is recorded. Events are shipped
+  when their transaction commits (a notification, then a 2-second batch),
+  so the window in which a superuser can rewrite an event unseen is
+  seconds long. The worker checks the archive against the database on a
+  schedule. It reads each segment at the version uploaded, so a newer
+  version placed on top changes nothing. It checks hash, signature and
+  chain, and finds a shipped event that was rewritten or deleted, which
+  `StarMailAuditArchiveMismatch` pages on. *Tests:*
   `audit_archive_ships_every_event_write_once` (late commits, unlocked
-  store refused, interrupted run adopted, foreign object refused);
-  `audit_archive` unit tests (chain, key rotation, tampering); live
-  `e2e_archive`.
+  store refused, interrupted run adopted, foreign object refused) and
+  `audit_archive_ships_on_commit_and_checks_itself` (shipped within
+  seconds, held-back events, a newer version on top, rewritten and deleted
+  events, an altered object); `audit_archive` unit tests (chain, key
+  rotation, tampering, event comparison); live `e2e_archive` and
+  `e2e_archive_check`.
 - **Key loss or rotation.** The master key rotates with retired keys kept
   readable; the worker re-seals; a wrong key refuses to start. *Tests:*
   `master_key_rotation_reseals_and_keeps_integrations`, live `e2e_rotation`.
@@ -288,7 +297,7 @@ Ranked by impact. Each is tracked until closed.
 | R5 | *Mitigated 2026-12-28; DNS and reporting 2026-12-29.* Tenant networks come from one pool that `starmail-netguard` (nftables, host network namespace) keeps away from the host and private networks, except replies; the Docker proxy refuses tenant networks outside the pool. DNS reaches only the resolvers in `STARMAIL_TENANT_DNS`: cells are given them (the proxy refuses any other) and the guard drops port 53 to every other address. Each host reports its guard (status file → worker check-in → API and metrics), and `StarMailCellHostUnguarded` pages when a host with cells has no fresh guard status. Remaining: DNS itself can still carry data out through the allowed resolvers (as through any public resolver), an empty `STARMAIL_TENANT_DNS` leaves DNS open (warned), and IPv6 is not guarded (tenant networks are IPv4 only). | Extend the guard before giving tenant networks IPv6. |
 | R6 | *Mitigated 2026-12-29.* With `STARMAIL_CELL_ENCRYPTION=luks`, each cell's data volume is a LUKS2 image keyed by a random per-tenant key sealed in the database, never on the host's disk; a cell cannot write plaintext before its volume is open; deleting a tenant erases its header and key (crypto-shredding). Remaining: while a host runs, its open volumes' keys are in kernel memory; the key passes over the internal docker-control network in plain HTTP; cellcrypt is privileged; no integrity protection (dm-integrity) against an attacker who writes to the disk. | TLS between worker and cellcrypt; authenticated encryption (dm-integrity) when its write cost is acceptable. |
 | R7 | *Closed 2026-12-28.* The edge pins each cell's certificate (SHA-256, recorded when the worker installs the cell's own key) and withholds logins from any other server. The SMTP hop carries no credentials and stays plain on the private network. | — |
-| R8 | *Mitigated 2026-12-28.* The worker ships the audit log in signed, chained segments to a bucket with S3 Object Lock (Compliance mode), checking each lock. Remaining: events not shipped yet (at most one interval, 5 minutes by default) can still be rewritten by a superuser, and verification must read each segment's original version. | Ship on commit (logical replication) to close the window; scheduled verification against the archive. |
+| R8 | *Mitigated 2026-12-28; on commit and checked 2026-12-29.* The worker ships the audit log in signed, chained segments to a bucket with S3 Object Lock (Compliance mode), checking each lock. Events go out when their transaction commits (NOTIFY, then a short batch window), the interval remaining as a fallback. On a schedule, each segment is read back at its recorded version and checked against the database, and a mismatch pages. Remaining: events can still be rewritten in the seconds before they ship, or for one interval if notifications are off or lost. A superuser who controls the worker, too, can stop both shipping and checks, which shows as `StarMailAuditArchiveLagging`, `StarMailAuditArchiveUnverified` or `StarMailWorkerDown`. | Logical replication to a separate archiver would close the remaining seconds. |
 | R9 | No external penetration test or independent licence review yet. | Phase 6 exit criterion. |
 | R10 | *Opened 2026-12-29 (cells across hosts).* Every cell host is fully trusted: its worker holds the database credentials and the master key like any worker, and its edge holds the relay token shared by every edge. A compromised host therefore reaches every tenant through the database. With the token, it can also open relay connections to other hosts' cells with any client address in the PROXY header; those reach only SMTP and the client ports, as an internet client would, but SPF and rate limits then see that forged address. | Per-host relay credentials (mutual TLS, a key per host); scope a host's database access to its own tenants. |
 

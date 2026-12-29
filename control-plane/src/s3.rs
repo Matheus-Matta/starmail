@@ -338,14 +338,16 @@ impl S3Client {
     /// Upload a whole object under S3 Object Lock: it cannot be overwritten
     /// or deleted (in `Compliance` mode, by anyone) until `retain_until`.
     /// The bucket must have Object Lock enabled. `Content-MD5` is sent, as
-    /// S3 requires on locked uploads.
+    /// S3 requires on locked uploads. Returns the version the store gave
+    /// the object (Object Lock buckets are versioned): a later upload to
+    /// the same key adds a version on top, and only this one is locked.
     pub async fn put_locked(
         &self,
         key: &str,
         body: Bytes,
         mode: LockMode,
         retain_until: DateTime<Utc>,
-    ) -> Result<(), S3Error> {
+    ) -> Result<Option<String>, S3Error> {
         use base64::Engine as _;
         let content_md5 = base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&body));
         let headers = [
@@ -356,8 +358,32 @@ impl S3Client {
                 lock_date(retain_until),
             ),
         ];
-        self.send(Method::PUT, key, &[], body, &headers).await?;
-        Ok(())
+        let response = self.send(Method::PUT, key, &[], body, &headers).await?;
+        Ok(version_id(&response))
+    }
+
+    /// The lock and version of an object (of `version`, or of the latest):
+    /// the lock is `None` when the object has none (or the store ignores
+    /// Object Lock).
+    pub async fn head(&self, key: &str, version: Option<&str>) -> Result<ObjectHead, S3Error> {
+        let query: Vec<(&str, &str)> = version.map(|v| ("versionId", v)).into_iter().collect();
+        let response = self
+            .send(Method::HEAD, key, &query, Bytes::new(), &[])
+            .await?;
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        Ok(ObjectHead {
+            lock: parse_lock(
+                header("x-amz-object-lock-mode").as_deref(),
+                header("x-amz-object-lock-retain-until-date").as_deref(),
+            ),
+            version_id: version_id(&response),
+        })
     }
 
     /// The lock an object carries, read back from the store: `None` when
@@ -502,7 +528,25 @@ impl S3Client {
         ),
         S3Error,
     > {
-        let response = self.send(Method::GET, key, &[], Bytes::new(), &[]).await?;
+        self.get_version(key, None).await
+    }
+
+    /// Like `get`, for one version of the object (`None`: the latest).
+    pub async fn get_version(
+        &self,
+        key: &str,
+        version: Option<&str>,
+    ) -> Result<
+        (
+            Option<u64>,
+            impl Stream<Item = Result<Bytes, S3Error>> + use<>,
+        ),
+        S3Error,
+    > {
+        let query: Vec<(&str, &str)> = version.map(|v| ("versionId", v)).into_iter().collect();
+        let response = self
+            .send(Method::GET, key, &query, Bytes::new(), &[])
+            .await?;
         let length = response.content_length();
         Ok((length, response.bytes_stream().map_err(S3Error::from)))
     }
@@ -514,6 +558,24 @@ impl S3Client {
             Err(error) => Err(error),
         }
     }
+}
+
+/// What `HEAD` tells of an object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectHead {
+    pub lock: Option<(LockMode, DateTime<Utc>)>,
+    /// `None` from a store without versioning (or `null`, unversioned).
+    pub version_id: Option<String>,
+}
+
+/// The `x-amz-version-id` a store answered with; `null` means unversioned.
+fn version_id(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get("x-amz-version-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty() && *value != "null" && value.len() <= 1024)
+        .map(str::to_owned)
 }
 
 struct Credentials<'a> {

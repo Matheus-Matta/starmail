@@ -144,6 +144,32 @@ groups:
             the worker's "audit archive" log lines and the bucket's Object
             Lock setting and credentials.
 
+      - alert: StarMailAuditArchiveMismatch
+        expr: max(starmail_audit_archive_verify_failures) > 0
+        for: 1m
+        labels: {severity: critical, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailauditarchivemismatch
+          summary: The audit archive and the database disagree
+          description: >-
+            {{ $value }} audit archive segments failed their last check: a
+            shipped audit event was changed or removed in the database, or
+            the archived object is not the one recorded. Treat it as
+            tampering until shown otherwise.
+
+      - alert: StarMailAuditArchiveUnverified
+        expr: max(starmail_audit_archive_oldest_unverified_age_seconds) > 10800
+        for: 15m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailauditarchiveunverified
+          summary: Audit archive segments are not being checked
+          description: >-
+            An audit archive segment has waited
+            {{ $value | humanizeDuration }} for its first check against the
+            database. Check STARMAIL_AUDIT_ARCHIVE_VERIFY_SECS and the
+            worker's "audit archive" log lines.
+
       - alert: StarMailCellUpgradeHalted
         expr: starmail_cell_upgrades{status="halted"} > 0
         for: 0m

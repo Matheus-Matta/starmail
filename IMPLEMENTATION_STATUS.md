@@ -2484,3 +2484,95 @@ Not covered yet:
 Remaining: shipping the audit log on commit (R8), per-host credentials
 (R10), the tenant notice of known limits (R3), external penetration test
 and licence review.
+
+## 2026-12-29 — Audit archive shipped on commit and checked against the database (R8)
+
+Delivered:
+
+- Shipping on commit:
+  - Trigger `audit_events_notify` (migration `0024`) notifies
+    `starmail_audit_events` once per transaction that writes audit events,
+    when it commits.
+  - The archiver listens. After a notification it waits
+    `STARMAIL_AUDIT_ARCHIVE_BATCH_MS` (default 2,000) and ships.
+  - Events held back by an older open transaction are retried every 5 s.
+  - A dropped listening connection is logged, the worker ships at once and
+    listens again.
+  - The interval remains as the fallback (`STARMAIL_AUDIT_ARCHIVE_ON_COMMIT`,
+    default on).
+- Object versions:
+  - `put_locked` returns the version the store assigned, and it is recorded
+    as `audit_archive_segments.version_id`. An adopted segment records the
+    version that HEAD reports.
+  - The lock is read back from that version. The S3 client gained `head`
+    (lock and version) and `get_version`.
+- Scheduled check (`STARMAIL_AUDIT_ARCHIVE_VERIFY_SECS`, default 3600, `0`
+  off):
+  - One worker at a time (advisory lock). Each run checks up to 100
+    segments never checked, then the 20 checked longest ago.
+  - For each segment:
+    - the recorded version exists and is locked;
+    - its SHA-256 is the recorded one;
+    - the signature holds, and the segment number is right;
+    - `previous` is the recorded SHA-256 of the segment before;
+    - the database holds exactly the segment's events in its
+      `(txid, id)` range, each unchanged.
+  - The result is stored in `verified_at` and `verify_error`, and a segment
+    that checks out again clears its error. A store or database outage
+    leaves the segment for the next run.
+- Metrics:
+  - `starmail_audit_archive_verify_failures`;
+  - `starmail_audit_archive_oldest_unverified_age_seconds`;
+  - `starmail_audit_archive_last_verified_timestamp_seconds`.
+- Alerts, both with runbooks:
+  - `StarMailAuditArchiveMismatch` (critical);
+  - `StarMailAuditArchiveUnverified` (warning, 3 h).
+- Docs: README ("Audit archive"; the credentials now also need
+  `GetObjectVersion`), THREAT_MODEL (B4, R8), `.env.example` and Compose.
+
+Validation:
+
+- `cargo fmt`, `cargo clippy --all-targets`: clean.
+- Unit tests: 156 passed (new: comparing events with the database). Routes
+  test: passed.
+- Integration suite: 26 passed, including the new
+  `audit_archive_ships_on_commit_and_checks_itself`. The fake S3 now keeps
+  versions. The test covers:
+  - shipping within seconds with an hour-long interval;
+  - a burst in few segments, and held-back events;
+  - a version recorded for every segment;
+  - a clean check;
+  - a newer version placed on top, ignored;
+  - a rewritten event found, then cleared once restored;
+  - a deleted event found;
+  - an altered stored object found;
+  - the metrics.
+- The new test's first run failed on its own wait: with no segment yet,
+  "nothing after the cursor" held trivially. The wait now requires a
+  segment.
+- promtool: the new rule tests pass. `check-runbooks.py`: 39 alerts, 0
+  problems.
+- Live `e2e_archive_check` (SeaweedFS with Object Lock, a 30-minute
+  interval, checks every minute): 20 of 20 checks passed.
+  - A tenant's creation reached the archive 2.4 s after the request.
+  - The archiver's listening connection was terminated in PostgreSQL. The
+    worker logged it, listened again, and events still shipped on commit.
+  - Every segment recorded its version, and a clean archive checked out
+    (metrics 0 failures, nothing unchecked).
+  - A forged newer version over segment 1 was ignored.
+  - An audit event rewritten by a superuser was reported on its segment
+    only, counted in the metrics and logged. Once it was put back, the
+    segment checked out again.
+  - The first attempt failed in setup: SeaweedFS was still starting, and
+    the script's wait did not retry a dropped connection.
+- Regression: `e2e_archive` on a fresh bucket, 18 of 18.
+
+Not covered yet:
+
+- Events can still be rewritten in the seconds before they ship, or for
+  one interval if notifications are off or lost.
+- Someone who controls both the database and the worker can stop shipping
+  and checks. That shows as lag, unchecked segments, or a worker down.
+
+Remaining: per-host credentials (R10), the tenant notice of secrets to
+rotate (R3), external penetration test and licence review.

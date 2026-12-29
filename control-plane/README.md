@@ -446,8 +446,17 @@ but not a database superuser. With `STARMAIL_AUDIT_ARCHIVE_S3_BUCKET` set,
 the worker ships the whole audit log (every tenant and the platform) to a
 bucket with S3 Object Lock, where no one can change it:
 
-- Every `STARMAIL_AUDIT_ARCHIVE_INTERVAL_SECS` (default 300) the worker
-  writes the new events as segments `audit/000000000001.ndjson`, ... (up to
+- **On commit.** Each transaction that writes audit events sends a
+  notification when it commits (trigger `audit_events_notify`, migration
+  `0024`). The worker listens and ships the new events
+  `STARMAIL_AUDIT_ARCHIVE_BATCH_MS` later (default 2,000, so a burst makes
+  one segment). Events held back by an older transaction that is still open
+  are retried every 5 seconds. Every `STARMAIL_AUDIT_ARCHIVE_INTERVAL_SECS`
+  (default 300) the worker also ships whatever is waiting, in case a
+  notification was missed (a dropped connection is reported and the worker
+  listens again). `STARMAIL_AUDIT_ARCHIVE_ON_COMMIT=false` ships on the
+  interval only.
+- Events are written as segments `audit/000000000001.ndjson`, ... (up to
   5,000 events each). A segment is a signed audit export (the format and
   key above) whose header also carries `archive`
   (`starmail.audit-archive.v1`), its `segment` number and `previous`, the
@@ -466,12 +475,27 @@ bucket with S3 Object Lock, where no one can change it:
   that stopped before recording it is adopted on the next run, so each key
   holds one version. Something else at the next key stops the archive
   (`segment N is already in the bucket ...`).
+- **Checked on a schedule.** Every `STARMAIL_AUDIT_ARCHIVE_VERIFY_SECS`
+  (default 3600, `0` turns it off), the worker reads segments back and
+  checks them against the database. Each check reads the version recorded
+  at upload (`audit_archive_segments.version_id`), not the latest. It
+  checks that the object is locked, that its SHA-256 is the recorded one,
+  the signature, and that it follows the previous segment. It also checks
+  that the database still holds exactly the segment's events in its range,
+  unchanged. Each run checks up to 100 segments never checked, then the 20
+  checked longest ago, so the whole archive is checked again over time.
+  The result is stored on the segment (`verified_at`, `verify_error`). A
+  failure is logged and counted in `starmail_audit_archive_verify_failures`,
+  and `StarMailAuditArchiveMismatch` pages. `StarMailAuditArchiveUnverified`
+  warns when a segment has waited three hours for its first check.
 
 Create the bucket with Object Lock enabled (it cannot be added later on
 some stores). Give the credentials `PutObject`, `GetObject` and
-`GetBucketObjectLockConfiguration` on the prefix, and nothing else. A
-superuser can still rewrite events that have not been shipped yet, at most
-one interval old. `starmail_audit_archive_pending_events`,
+`GetObjectVersion` and `GetBucketObjectLockConfiguration` on the prefix, and
+nothing else. A superuser can still rewrite events that have not been
+shipped yet: a few seconds' worth with notifications on, at most one
+interval if they are off or lost. A shipped event that is rewritten or
+removed shows at the next check of its segment. `starmail_audit_archive_pending_events`,
 `starmail_audit_archive_oldest_pending_age_seconds`,
 `starmail_audit_archive_segments` and
 `starmail_audit_archive_last_segment_timestamp_seconds` (API `/metrics`, only

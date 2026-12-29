@@ -15,11 +15,26 @@
 //!   the oldest transaction still running, so an event that commits late is
 //!   never skipped (see migration `0018`).
 //!
-//! What a superuser can still do is rewrite events not shipped yet, at most
-//! one interval old; `verify-audit-archive` checks a downloaded archive
-//! offline.
+//! - Each transaction that writes audit events notifies the worker when it
+//!   commits (migration `0024`), and the worker ships within a short batch
+//!   window (`STARMAIL_AUDIT_ARCHIVE_BATCH_MS`). The interval remains as the
+//!   fallback for a missed notification.
+//! - On a schedule (`STARMAIL_AUDIT_ARCHIVE_VERIFY_SECS`), the worker reads
+//!   each segment back at the version it uploaded and checks it against the
+//!   database. It checks the hash, the signature, the chain, and that every
+//!   event in the segment's range is still in the database, unchanged. New
+//!   segments are checked first, then the ones checked longest ago, so the
+//!   whole archive is re-checked over time. A failure is recorded on the
+//!   segment and alerted on.
+//!
+//! What a superuser can still do is rewrite events not shipped yet, a few
+//! seconds old with notifications on. Rewriting a shipped event shows at
+//! the next check of its segment. `verify-audit-archive` checks a
+//! downloaded archive offline.
 
 use std::{collections::HashMap, time::Duration};
+
+use sqlx::postgres::PgListener;
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -44,6 +59,17 @@ pub const MAX_SEGMENT_EVENTS: i64 = 5_000;
 const MAX_SEGMENTS_PER_RUN: usize = 20;
 /// Different from every other advisory lock StarMail takes.
 const LOCK_KEY: i64 = 0x5354_4152_4155_4431; // "STARAUD1"
+/// Held by the worker checking the archive.
+const VERIFY_LOCK_KEY: i64 = 0x5354_4152_4155_4432; // "STARAUD2"
+/// The channel the audit trigger notifies on commit (migration `0024`).
+pub const NOTIFY_CHANNEL: &str = "starmail_audit_events";
+/// Segments never checked, checked per run at most.
+const MAX_NEW_CHECKS: i64 = 100;
+/// Segments checked before, checked again per run (the oldest checks).
+const MAX_RECHECKS: i64 = 20;
+/// After a commit whose events are held back by an older transaction still
+/// running, shipping is retried this often until the interval takes over.
+const HELD_BACK_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveError {
@@ -68,6 +94,9 @@ pub struct AuditArchiver {
     lock_mode: LockMode,
     retention: chrono::Duration,
     interval: Duration,
+    on_commit: bool,
+    batch: Duration,
+    verify_every: Option<Duration>,
 }
 
 /// What one run shipped.
@@ -103,6 +132,9 @@ impl AuditArchiver {
             lock_mode: config.lock_mode,
             retention: chrono::Duration::days(i64::from(config.retention_days)),
             interval: Duration::from_secs(config.interval_secs),
+            on_commit: config.on_commit,
+            batch: Duration::from_millis(config.batch_ms),
+            verify_every: (config.verify_secs > 0).then(|| Duration::from_secs(config.verify_secs)),
         })
     }
 
@@ -127,17 +159,134 @@ impl AuditArchiver {
         }
         let mut ticker = tokio::time::interval(self.interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first check waits one period: a restart does not re-read the
+        // archive at once.
+        let verify_every = self
+            .verify_every
+            .unwrap_or(Duration::from_secs(86_400 * 365));
+        let mut verify_ticker =
+            tokio::time::interval_at(tokio::time::Instant::now() + verify_every, verify_every);
+        verify_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut listener = None;
+        // Events of a commit held back by an older open transaction.
+        let mut retry_at: Option<tokio::time::Instant> = None;
         loop {
-            ticker.tick().await;
+            if self.on_commit && listener.is_none() {
+                listener = self.listen().await;
+            }
+            let retry = async {
+                match retry_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let notified = async {
+                match listener.as_mut() {
+                    Some(listener) => listener.try_recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            enum Wake {
+                Interval,
+                Retry,
+                Verify,
+                Notified(bool),
+            }
+            let wake = tokio::select! {
+                _ = ticker.tick() => Wake::Interval,
+                () = retry => Wake::Retry,
+                _ = verify_ticker.tick(), if self.verify_every.is_some() => Wake::Verify,
+                notification = notified => Wake::Notified(matches!(notification, Ok(Some(_)))),
+            };
+            let committed = match wake {
+                Wake::Interval => false,
+                Wake::Retry => true,
+                Wake::Verify => {
+                    self.verify_logged().await;
+                    continue;
+                }
+                Wake::Notified(received) => {
+                    if !received {
+                        // The connection dropped (notifications may be
+                        // lost) or failed: ship now, listen again next turn.
+                        tracing::warn!(
+                            "audit archive: commit notifications interrupted; listening again"
+                        );
+                        listener = None;
+                    }
+                    // Let the rest of a burst commit, then take it all.
+                    tokio::time::sleep(self.batch).await;
+                    if let Some(listener) = listener.as_mut() {
+                        while listener.next_buffered().is_some() {}
+                    }
+                    true
+                }
+            };
+            retry_at = None;
             match self.ship().await {
-                Ok(shipped) if shipped.segments > 0 => tracing::info!(
-                    segments = shipped.segments,
-                    events = shipped.events,
-                    "audit archive: segments shipped"
-                ),
-                Ok(_) => {}
+                Ok(shipped) => {
+                    if shipped.segments > 0 {
+                        tracing::info!(
+                            segments = shipped.segments,
+                            events = shipped.events,
+                            "audit archive: segments shipped"
+                        );
+                    }
+                    if committed && self.pending().await.unwrap_or(false) {
+                        retry_at = Some(tokio::time::Instant::now() + HELD_BACK_RETRY);
+                    }
+                }
                 Err(error) => tracing::error!(%error, "audit archive: shipping failed"),
             }
+        }
+    }
+
+    /// Listen for commits that wrote audit events; `None` (logged) if the
+    /// listener cannot connect, and the interval ships meanwhile.
+    async fn listen(&self) -> Option<PgListener> {
+        let connected = async {
+            let mut listener = PgListener::connect_with(&self.pool).await?;
+            listener.listen(NOTIFY_CHANNEL).await?;
+            Ok::<_, sqlx::Error>(listener)
+        };
+        match connected.await {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                tracing::warn!(%error, "audit archive: cannot listen for commits; shipping every interval");
+                None
+            }
+        }
+    }
+
+    /// Whether events wait after the last segment, final or not.
+    pub async fn pending(&self) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1 FROM audit_events e
+                WHERE NOT EXISTS (SELECT 1 FROM audit_archive_segments)
+                   OR (e.txid, e.id) > (SELECT last_txid, last_event_id FROM audit_archive_segments
+                                        ORDER BY seq DESC LIMIT 1)
+            )
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    async fn verify_logged(&self) {
+        match self.verify().await {
+            Ok(checked) if checked.failed > 0 => tracing::error!(
+                checked = checked.checked,
+                failed = checked.failed,
+                "audit archive: segments do not match the database"
+            ),
+            Ok(checked) if checked.checked > 0 => tracing::info!(
+                checked = checked.checked,
+                "audit archive: segments checked against the database"
+            ),
+            Ok(_) => {}
+            Err(error) => tracing::error!(%error, "audit archive: checking the archive failed"),
         }
     }
 
@@ -240,7 +389,8 @@ impl AuditArchiver {
         );
         let sha256 = hex::encode(Sha256::digest(&bytes));
 
-        self.s3
+        let version_id = self
+            .s3
             .put_locked(
                 &object_key,
                 Bytes::from(bytes),
@@ -250,7 +400,7 @@ impl AuditArchiver {
             .await?;
         // Trust the store's word, not the request: an S3 that ignores
         // Object Lock would accept the upload and keep nothing locked.
-        match self.s3.object_lock(&object_key).await? {
+        match self.s3.head(&object_key, version_id.as_deref()).await?.lock {
             Some((mode, until))
                 if mode == self.lock_mode
                     && until >= retain_until - chrono::Duration::seconds(1) => {}
@@ -266,6 +416,7 @@ impl AuditArchiver {
             key_id,
             lock_mode: self.lock_mode,
             retain_until,
+            version_id,
         };
         insert_segment(&mut tx, seq, &object_key, &segment).await?;
         tx.commit().await?;
@@ -281,14 +432,18 @@ impl AuditArchiver {
         seq: i64,
         previous: Option<&str>,
     ) -> Result<Option<Segment>, ArchiveError> {
-        let Some((mode, retain_until)) = (match self.s3.object_lock(object_key).await {
-            Ok(lock) => lock,
+        let head = match self.s3.head(object_key, None).await {
+            Ok(head) => head,
             Err(S3Error::NotFound) => return Ok(None),
             Err(error) => return Err(error.into()),
-        }) else {
+        };
+        let Some((mode, retain_until)) = head.lock else {
             return Ok(None);
         };
-        let (_, stream) = self.s3.get(object_key).await?;
+        let (_, stream) = self
+            .s3
+            .get_version(object_key, head.version_id.as_deref())
+            .await?;
         let bytes: Vec<u8> = futures_util::TryStreamExt::try_concat(
             futures_util::TryStreamExt::map_ok(stream, |chunk| chunk.to_vec()),
         )
@@ -336,8 +491,220 @@ impl AuditArchiver {
             key_id: audit_export::signer_key_id(&bytes).unwrap_or_default(),
             lock_mode: mode,
             retain_until,
+            version_id: head.version_id,
         }))
     }
+
+    /// Check segments against the bucket and the database: those never
+    /// checked, then those checked longest ago. Each result is recorded on
+    /// the segment. A failure to reach the store or the database leaves the
+    /// segment as it was, to be checked again.
+    pub async fn verify(&self) -> Result<Checked, ArchiveError> {
+        let mut lock = self.pool.begin().await?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            .bind(VERIFY_LOCK_KEY)
+            .fetch_one(&mut *lock)
+            .await?;
+        if !locked {
+            return Ok(Checked::default());
+        }
+        let segments: Vec<SegmentRow> = sqlx::query_as(
+            r#"
+            (SELECT seq, object_key, sha256, version_id, last_txid::text AS last_txid, last_event_id
+             FROM audit_archive_segments WHERE verified_at IS NULL ORDER BY seq LIMIT $1)
+            UNION ALL
+            (SELECT seq, object_key, sha256, version_id, last_txid::text, last_event_id
+             FROM audit_archive_segments WHERE verified_at IS NOT NULL
+             ORDER BY verified_at, seq LIMIT $2)
+            "#,
+        )
+        .bind(MAX_NEW_CHECKS)
+        .bind(MAX_RECHECKS)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut checked = Checked::default();
+        for segment in &segments {
+            let problem = match self.check_segment(segment).await {
+                Ok(problem) => problem,
+                Err(error) => {
+                    tracing::warn!(seq = segment.seq, %error, "audit archive: cannot check a segment now");
+                    continue;
+                }
+            };
+            if let Some(problem) = &problem {
+                tracing::error!(seq = segment.seq, problem = %problem, "audit archive: segment does not match");
+                checked.failed += 1;
+            }
+            checked.checked += 1;
+            sqlx::query(
+                "UPDATE audit_archive_segments SET verified_at = now(), verify_error = $2 WHERE seq = $1",
+            )
+            .bind(segment.seq)
+            .bind(problem)
+            .execute(&self.pool)
+            .await?;
+        }
+        lock.commit().await?;
+        Ok(checked)
+    }
+
+    /// What is wrong with one segment, or `None`. `Err` only when the
+    /// bucket or the database cannot be read now.
+    async fn check_segment(&self, segment: &SegmentRow) -> Result<Option<String>, ArchiveError> {
+        let previous: Option<(String, String, Uuid)> = sqlx::query_as(
+            "SELECT sha256, last_txid::text, last_event_id FROM audit_archive_segments WHERE seq = $1",
+        )
+        .bind(segment.seq - 1)
+        .fetch_optional(&self.pool)
+        .await?;
+        if segment.seq > 1 && previous.is_none() {
+            return Ok(Some(format!(
+                "segment {} is missing from the database",
+                segment.seq - 1
+            )));
+        }
+        let version = segment.version_id.as_deref();
+        let head = match self.s3.head(&segment.object_key, version).await {
+            Ok(head) => head,
+            Err(S3Error::NotFound) => {
+                return Ok(Some("the object is missing from the bucket".to_owned()));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if head.lock.is_none() {
+            return Ok(Some("the object version carries no lock".to_owned()));
+        }
+        let bytes: Vec<u8> = match self.s3.get_version(&segment.object_key, version).await {
+            Ok((_, stream)) => {
+                futures_util::TryStreamExt::try_concat(futures_util::TryStreamExt::map_ok(
+                    stream,
+                    |chunk| chunk.to_vec(),
+                ))
+                .await?
+            }
+            Err(S3Error::NotFound) => {
+                return Ok(Some("the object is missing from the bucket".to_owned()));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        if sha256 != segment.sha256 {
+            return Ok(Some(format!(
+                "the object (SHA-256 {sha256}) is not the segment recorded ({})",
+                segment.sha256
+            )));
+        }
+        let summary = match verify_archive(
+            &[(segment.object_key.clone(), bytes.clone())],
+            &self.secrets.audit_verifying_keys(),
+        ) {
+            Ok(summary) => summary,
+            Err(error) => return Ok(Some(error.to_string())),
+        };
+        let Some(lines) = segment_lines(&bytes) else {
+            return Ok(Some("not an archive segment".to_owned()));
+        };
+        if summary.first_segment != segment.seq {
+            return Ok(Some(format!(
+                "the object holds segment {}",
+                summary.first_segment
+            )));
+        }
+        let previous_sha = previous.as_ref().map(|(sha, _, _)| sha.as_str());
+        if lines[0].get("previous").and_then(Value::as_str) != previous_sha {
+            return Ok(Some(format!(
+                "does not follow segment {} (chain broken)",
+                segment.seq - 1
+            )));
+        }
+        // The database's events in the segment's range, in order.
+        let (after_txid, after_id) = previous
+            .map(|(_, txid, id)| (txid, id))
+            .unwrap_or_else(|| ("0".to_owned(), Uuid::nil()));
+        let rows: Vec<EventRow> = sqlx::query_as(
+            r#"
+            SELECT id, tenant_id, actor_id, action, resource_type, resource_id, metadata,
+                   created_at, txid::text AS txid
+            FROM audit_events
+            WHERE (txid, id) > ($1::text::xid8, $2) AND (txid, id) <= ($3::text::xid8, $4)
+            ORDER BY txid, id
+            "#,
+        )
+        .bind(&after_txid)
+        .bind(after_id)
+        .bind(&segment.last_txid)
+        .bind(segment.last_event_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let archived: Vec<Value> = lines[1..lines.len() - 1]
+            .iter()
+            .map(|line| {
+                let mut line = line.clone();
+                if let Some(fields) = line.as_object_mut() {
+                    fields.remove("type");
+                }
+                line
+            })
+            .collect();
+        Ok(compare_events(
+            &archived,
+            &rows.iter().map(event_json).collect::<Vec<_>>(),
+        ))
+    }
+}
+
+/// What one check of the archive found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Checked {
+    pub checked: usize,
+    pub failed: usize,
+}
+
+#[derive(sqlx::FromRow)]
+struct SegmentRow {
+    seq: i64,
+    object_key: String,
+    sha256: String,
+    version_id: Option<String>,
+    last_txid: String,
+    last_event_id: Uuid,
+}
+
+/// The first difference between a segment's events and the database's
+/// events in its range (both in order), or `None`.
+fn compare_events(archived: &[Value], database: &[Value]) -> Option<String> {
+    let id = |event: &Value| {
+        event
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_owned()
+    };
+    let in_database: HashMap<String, &Value> =
+        database.iter().map(|event| (id(event), event)).collect();
+    for event in archived {
+        match in_database.get(&id(event)) {
+            None => return Some(format!("event {} is no longer in the database", id(event))),
+            Some(row) if *row != event => {
+                return Some(format!("event {} was changed in the database", id(event)));
+            }
+            Some(_) => {}
+        }
+    }
+    if database.len() != archived.len() {
+        let archived_ids: std::collections::HashSet<String> = archived.iter().map(id).collect();
+        let extra = database
+            .iter()
+            .map(id)
+            .find(|event| !archived_ids.contains(event))
+            .unwrap_or_default();
+        return Some(format!(
+            "the database holds {} events in the segment's range, the segment {} (first extra: {extra})",
+            database.len(),
+            archived.len()
+        ));
+    }
+    None
 }
 
 /// A shipped segment, as recorded in the database.
@@ -351,6 +718,7 @@ struct Segment {
     key_id: String,
     lock_mode: LockMode,
     retain_until: DateTime<Utc>,
+    version_id: Option<String>,
 }
 
 async fn insert_segment(
@@ -363,8 +731,8 @@ async fn insert_segment(
         r#"
         INSERT INTO audit_archive_segments
             (seq, object_key, sha256, event_count, last_txid, last_event_id,
-             first_event_at, last_event_at, key_id, lock_mode, retain_until)
-        VALUES ($1, $2, $3, $4, $5::text::xid8, $6, $7, $8, $9, $10, $11)
+             first_event_at, last_event_at, key_id, lock_mode, retain_until, version_id)
+        VALUES ($1, $2, $3, $4, $5::text::xid8, $6, $7, $8, $9, $10, $11, $12)
         "#,
     )
     .bind(seq)
@@ -378,6 +746,7 @@ async fn insert_segment(
     .bind(&segment.key_id)
     .bind(segment.lock_mode.as_str())
     .bind(segment.retain_until)
+    .bind(&segment.version_id)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -576,6 +945,32 @@ mod tests {
             out.push((segment_name(seq), bytes));
         }
         out
+    }
+
+    #[test]
+    fn events_are_compared_with_the_database() {
+        let event = |id: &str, action: &str| json!({"id": id, "action": action, "metadata": {"a": 1, "b": [2]}});
+        let archived = vec![event("1", "x"), event("2", "y")];
+        assert_eq!(compare_events(&archived, &archived.clone()), None);
+        // Key order in metadata does not matter.
+        let reordered = vec![
+            json!({"metadata": {"b": [2], "a": 1}, "action": "x", "id": "1"}),
+            event("2", "y"),
+        ];
+        assert_eq!(compare_events(&archived, &reordered), None);
+        assert_eq!(
+            compare_events(&archived, &[event("1", "x")]),
+            Some("event 2 is no longer in the database".into())
+        );
+        assert_eq!(
+            compare_events(&archived, &[event("1", "x"), event("2", "z")]),
+            Some("event 2 was changed in the database".into())
+        );
+        let extra = compare_events(
+            &archived,
+            &[event("1", "x"), event("2", "y"), event("3", "w")],
+        );
+        assert!(extra.unwrap().contains("first extra: 3"));
     }
 
     #[test]
