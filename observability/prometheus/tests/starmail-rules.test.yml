@@ -62,6 +62,51 @@ tests:
                 the worker's "audit archive" log lines and the bucket's Object
                 Lock setting and credentials.
 
+  # Cell upgrades: a halted upgrade, a cell its rollback could not return.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_cell_upgrades{status="halted"}'
+        values: "0 0 1 1 0"
+      - series: starmail_cell_upgrade_rollback_failed_cells
+        values: "0 0 0 1 1"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: StarMailCellUpgradeHalted
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: StarMailCellUpgradeHalted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              audience: platform
+              status: halted
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellupgradehalted
+              summary: A cell upgrade halted on a failing cell
+              description: >-
+                A cell failed its check on the new image and was returned to its
+                previous image; no other cell is upgraded until the upgrade is
+                rolled back. The fleet may run two images meanwhile.
+      - eval_time: 4m
+        alertname: StarMailCellUpgradeHalted
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: StarMailCellRollbackFailed
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: StarMailCellRollbackFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              audience: platform
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellrollbackfailed
+              summary: A cell could not be returned to its previous image
+              description: >-
+                1 cell(s) failed on a new image and again on the
+                image they ran before; their tenants' mail is likely down.
+                Restore the cell's pre_upgrade safety backup.
+
   # Job queue: lag, stall and failures.
   - interval: 1m
     input_series:

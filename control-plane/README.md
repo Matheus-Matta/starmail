@@ -1041,6 +1041,59 @@ The edge-to-cell SMTP hop (port 25, inbound mail) stays plain on the
 tenant's private network: it carries no credentials, and the message is
 already public to the sender.
 
+### Cell upgrades
+
+Every cell is pinned to the image it runs (`tenants.cell_image`, set
+when the cell first starts). `STARMAIL_DOCKER_IMAGE` is only the image
+of new cells: changing it no longer recreates every cell at once. A new
+Stalwart release reaches existing cells through a cell upgrade, canaries
+first:
+
+1. Build and tag the release with a fixed tag or digest, and list it in
+   `STARMAIL_CELL_UPGRADE_IMAGES` (API and worker; Compose also adds it
+   to docker-proxy's `STARMAIL_DOCKER_PROXY_IMAGES`, which refuses any
+   other image). `GET /v1/platform/cell-images` shows the allowed images
+   and how many cells run each.
+2. `POST /v1/platform/cell-upgrades` with `targetImage`,
+   `canaryTenantIds` (1-10 active tenants), `safetyBackup` (default
+   true) and `soakSeconds` (default 900). For each canary the worker
+   takes a `pre_upgrade` safety backup (the cell is stopped meanwhile,
+   so no mail arrives in between: the edge defers it), pins the cell to
+   the new image, recreates the container on the same volumes, applies
+   its configuration and certificate, and checks it: the container must
+   become healthy, accept the configuration, and still hold every
+   account the control plane gave it.
+3. A cell that fails is returned to its previous image (and checked
+   again) automatically, and the upgrade halts: nothing else is upgraded
+   and no other upgrade starts until it is rolled back
+   (`StarMailCellUpgradeHalted`).
+4. When every canary is done the upgrade awaits promotion.
+   `POST .../{id}/promote` is refused until the canaries have run for the
+   soak and while a critical alert fires for a canary tenant or the
+   platform (`force` overrides both). It then upgrades every other
+   active cell not on the target image; suspended cells keep their image.
+5. When it completes, set `STARMAIL_DOCKER_IMAGE` to the new image so
+   new cells start on it, and drop images no cell runs any more from the
+   allowed lists.
+
+`POST .../{id}/rollback` returns every upgraded cell (of a canary,
+rolling, halted or completed upgrade) to the image it ran before. A
+rollback keeps the data as the new version left it; if the previous
+version cannot read it, restore the cell's `pre_upgrade` backup
+(`INCIDENT_RESPONSE.md`, "A cell upgrade goes wrong"). One upgrade runs
+at a time. Every step is audited: `cell_upgrade.*` under the platform,
+`tenant.cell_upgraded`, `tenant.cell_upgrade_failed`,
+`tenant.cell_upgrade_rolled_back` and `tenant.cell_upgrade_skipped`
+under each tenant. Metrics: `starmail_cells_by_image`,
+`starmail_cell_upgrades{status}` and
+`starmail_cell_upgrade_rollback_failed_cells`
+(`StarMailCellRollbackFailed`).
+
+The Bulwark console and webmail are stateless and deployed by the
+operator, not by the control plane: run them from a pinned image tag
+(`bulwark/VERSION`, never `latest`) and roll a new version out the same
+way, one instance first, keeping the previous tag to return to.
+
 ### Tenant network guard
 
 Docker keeps tenant networks apart from each other, but not from the host.

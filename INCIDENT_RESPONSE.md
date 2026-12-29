@@ -185,6 +185,26 @@ damaged.
 3. Mail received between the backup and the restore is in the safety
    backup. Recover individual messages from it if needed.
 
+### A cell upgrade goes wrong
+
+SEV3 while the cells are back on their previous image; SEV2 when a cell
+is down. Cell upgrades (`control-plane/README.md`, "Cell upgrades") go to
+canary cells first; a cell that fails its check is returned to its
+previous image automatically and the upgrade halts.
+
+1. `GET $API/v1/platform/cell-upgrades/{id}`: each cell's `status`,
+   `error` and `backupId` (its `pre_upgrade` safety backup).
+2. Roll back what was upgraded:
+   `POST $API/v1/platform/cell-upgrades/{id}/rollback`. Rolled-back cells
+   keep their data as the new version left it.
+3. A cell whose previous version cannot read that data (it fails again
+   after the rollback, `rollback_failed`): restore its safety backup with
+   `POST $API/v1/tenants/{tenant}/backups/{backupId}/restore` and
+   `{"safetyBackup": true}`. Mail received after the upgrade is in that
+   restore's own safety backup.
+4. Before retrying the release, reproduce the failure on a staging cell
+   restored from the same safety backup.
+
 ### Credential stuffing against mail clients
 
 SEV2. Many failed logins (`StarMailTenantSignInFailures`, the edge's
@@ -306,6 +326,22 @@ Audit events older than an hour are not in the write-once archive.
 2. `starmail_audit_archive_pending_events` shows the backlog. Once the
    cause is fixed it drains at up to 20 segments of 5,000 events per
    interval.
+
+### StarMailCellUpgradeHalted
+
+A cell failed on a new image and is back on its previous one; no other
+cell is upgraded. The fleet may run two images (`starmail_cells_by_image`).
+See [A cell upgrade goes wrong](#a-cell-upgrade-goes-wrong): read the
+cell's `error`, then roll the upgrade back. The alert clears when the
+upgrade is rolled back.
+
+### StarMailCellRollbackFailed
+
+SEV2. A cell failed on the new image and again on the image it ran
+before: its tenant's mail is likely down. Restore the cell's
+`pre_upgrade` safety backup (step 3 of
+[A cell upgrade goes wrong](#a-cell-upgrade-goes-wrong)). The alert
+clears once a later rollback or upgrade of that cell succeeds.
 
 ### StarMailJobQueueLag
 

@@ -1991,3 +1991,90 @@ Remaining: per-tenant encryption at rest (R6), upgrade canaries, HA and
 cell placement with a shared rate-limit store, DNS restricted to configured
 resolvers, shipping the audit log on commit, external penetration test and
 licence review.
+
+## 2026-12-29 — Upgrade canaries (Phase 6)
+
+New releases of the cell image now reach the fleet in stages, and a
+failing release comes back off a cell on its own.
+
+- Pinned cells (migration `0019`):
+  - every cell is pinned to the image it runs (`tenants.cell_image`). The
+    migration takes each existing cell's image from its record, and new
+    cells are pinned on first start;
+  - `STARMAIL_DOCKER_IMAGE` now only names the image of new cells:
+    changing it no longer recreates every cell at once;
+  - backups and restores record and use the cell's own image.
+- Allowed images: `STARMAIL_CELL_UPGRADE_IMAGES`. Each must be pinned to a
+  tag or digest, never `latest`. Compose passes them to the API, the
+  worker and docker-proxy's allow-list.
+- Platform API:
+  - `GET /v1/platform/cell-images`;
+  - `POST /v1/platform/cell-upgrades` (target image, 1-10 canary tenants,
+    safety backup, soak);
+  - list, get, `promote` and `rollback`.
+  One upgrade runs at a time.
+- Worker jobs `upgrade_cell` and `rollback_cell`. For each cell:
+  - take a `pre_upgrade` safety backup (the cell is stopped meanwhile);
+  - pin the new image, recreate the container on the same volumes and
+    reapply the configuration and pinned certificate;
+  - check the cell: it is healthy, accepts its configuration and holds
+    every account the control plane gave it.
+
+  A failing cell returns to its previous image (and is checked again), and
+  the upgrade halts. Promotion is refused before the soak ends and while a
+  critical alert fires for a canary or the platform, unless forced.
+  Suspended cells keep their image.
+- Audit:
+  - under the platform: `cell_upgrade.created`, `canary_completed`,
+    `promoted`, `completed`, `halted`, `rollback_requested` and
+    `rolled_back`;
+  - under each tenant: `tenant.cell_upgraded`, `cell_upgrade_failed`,
+    `cell_upgrade_rolled_back`, `cell_upgrade_skipped` and
+    `backup_completed` (trigger `pre_upgrade`).
+- Metrics: `starmail_cells_by_image`, `starmail_cell_upgrades{status}`,
+  `starmail_cell_upgrade_rollback_failed_cells`.
+- Alerts, each with a runbook section: `StarMailCellUpgradeHalted`
+  (warning) and `StarMailCellRollbackFailed` (critical).
+- Incident scenario "A cell upgrade goes wrong".
+- Bulwark is pinned to the version in `bulwark/VERSION`. The rollout
+  procedure is in the README.
+- CI: `scripts/check-pins.py` checks three things:
+  - every Compose image is pinned;
+  - the cell image tags, the built-in default and Stalwart's crate version
+    agree;
+  - Bulwark's `VERSION` matches its `package.json`.
+- Docs: README "Cell upgrades", OpenAPI, THREAT_MODEL (a bad cell image),
+  SLO budget policy, `.env.example`.
+
+Validation:
+
+- Unit tests (139), including the image pin rules, a new image changing the
+  container spec, and failure reasons being clipped.
+- Integration test `cell_upgrades_canary_promote_halt_and_rollback`, which
+  covers:
+  - pins, platform-only access and the allowed images;
+  - the canary with its safety backup;
+  - soak and alert gates, promotion and completion;
+  - rollback after completion;
+  - a failing image that halts and rolls back;
+  - audit and metrics.
+- The isolation matrix classifies and probes the six new platform routes.
+  Full suite 20/20.
+- promtool: both new alerts tested. Runbook check: 30 alerts, no problems.
+- Live `e2e_upgrade` against real Stalwart cells and the mail edge, 49/49:
+  - the canary was recreated on a new image tag in 18 s, healthy, with its
+    earlier mail intact, a completed `pre_upgrade` backup, and mail and
+    IMAP logins through the edge (certificate pin) working;
+  - the other cell was untouched until promotion;
+  - promotion waited for the soak, and was refused while stale critical
+    alerts from an earlier game day fired, until forced;
+  - the fleet was upgraded, then rolled back with its data kept;
+  - an image that exits at start failed on its canary, which went back to
+    its previous image automatically, healthy and serving mail;
+  - the upgrade halted: no promotion, no new upgrade, and the metric
+    showed it;
+  - the halted upgrade was rolled back.
+
+Remaining: per-tenant encryption at rest (R6), HA and cell placement with a
+shared rate-limit store, DNS restricted to configured resolvers, shipping
+the audit log on commit, external penetration test and licence review.

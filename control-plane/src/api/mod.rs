@@ -4,6 +4,7 @@ mod audit;
 mod audit_export;
 mod backups;
 pub(crate) mod break_glass;
+mod cell_upgrades;
 mod domains;
 mod health;
 mod jobs;
@@ -73,6 +74,9 @@ pub struct AppState {
     pub dns: crate::dns::DomainVerifier,
     /// Request rate limits; none until `with_rate_limits`.
     pub rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>,
+    /// The images a cell upgrade may target, the default first (none until
+    /// `with_cell_images`).
+    pub cell_images: Arc<[String]>,
 }
 
 impl AppState {
@@ -97,6 +101,7 @@ impl AppState {
             edge_token: None,
             dns: crate::dns::DomainVerifier::AcceptAll,
             rate_limiter: None,
+            cell_images: Arc::from(Vec::new()),
         }
     }
 
@@ -118,6 +123,7 @@ impl AppState {
             edge_token: None,
             dns: crate::dns::DomainVerifier::AcceptAll,
             rate_limiter: None,
+            cell_images: Arc::from(Vec::new()),
         }
     }
 
@@ -163,6 +169,12 @@ impl AppState {
 
     pub fn with_alertmanager_token(mut self, token: Option<String>) -> Self {
         self.alertmanager_token = token.map(Arc::from);
+        self
+    }
+
+    /// The images cell upgrades may target (`Config::cell_images`).
+    pub fn with_cell_images(mut self, images: Vec<String>) -> Self {
+        self.cell_images = Arc::from(images);
         self
     }
 
@@ -249,6 +261,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/v1", legal_holds::routes())
         .nest("/v1", alerts::routes())
         .nest("/v1", platform_keys::routes())
+        .nest("/v1", cell_upgrades::routes())
         .nest("/scim/v2/tenants/{tenant_id}", scim::routes())
         .nest("/v1/audit-events", audit::routes())
         .nest("/v1/role-bindings", access::routes())

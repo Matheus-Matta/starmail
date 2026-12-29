@@ -32,6 +32,8 @@ jobs:
           python-version: "3.12"
       - name: Licence and forbidden-feature gate
         run: bash scripts/license-gate.sh
+      - name: Deployed images are pinned and agree
+        run: python scripts/check-pins.py
 
   observability:
     runs-on: ubuntu-24.04

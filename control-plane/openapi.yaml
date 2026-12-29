@@ -1138,6 +1138,170 @@ paths:
                       dependents: { $ref: '#/components/schemas/RootDependents' }
         '403': { description: Not a platform administrator }
         '409': { description: 'No rotation in progress (`no_previous_root`), still settling, or dependents remain' }
+  /v1/platform/cell-images:
+    get:
+      summary: Images the cells run (platform administrators)
+      description: >-
+        Every cell is pinned to the image it runs; `STARMAIL_DOCKER_IMAGE`
+        (`defaultImage`) is only the image of new cells. `cells` counts
+        tenants by pinned image and status (`unpinned`: a cell not started
+        yet). `allowedImages` are the images an upgrade may target: the
+        default and `STARMAIL_CELL_UPGRADE_IMAGES`.
+      responses:
+        '200':
+          description: Images in use and allowed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      defaultImage: { type: string }
+                      allowedImages: { type: array, items: { type: string } }
+                      cells:
+                        type: object
+                        additionalProperties:
+                          type: object
+                          additionalProperties: { type: integer }
+        '403': { description: Not a platform administrator }
+  /v1/platform/cell-upgrades:
+    get:
+      summary: Recent cell upgrades (platform administrators)
+      responses:
+        '200':
+          description: The 50 latest upgrades, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/CellUpgrade' } }
+        '403': { description: Not a platform administrator }
+    post:
+      summary: Start a cell upgrade with its canaries (platform administrators)
+      description: >-
+        Queues an upgrade of the canary cells to `targetImage`, one of the
+        allowed images. Each canary must be an active tenant with a ready
+        cell on another image. For each cell the worker takes a safety
+        backup (unless `safetyBackup` is false; the cell is stopped while
+        it is taken), pins the cell to the new image, starts it with its
+        configuration and checks that it is healthy and still holds every
+        account. A cell that fails is returned to its previous image and the
+        upgrade halts. When every canary is done the upgrade awaits
+        promotion. One upgrade at a time (`upgrade_in_progress`).
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [targetImage, canaryTenantIds]
+              properties:
+                targetImage: { type: string }
+                canaryTenantIds:
+                  type: array
+                  minItems: 1
+                  maxItems: 10
+                  items: { type: string, format: uuid }
+                safetyBackup: { type: boolean, default: true }
+                soakSeconds:
+                  type: integer
+                  minimum: 0
+                  maximum: 604800
+                  default: 900
+                  description: How long the canaries run on the new image before promotion is allowed.
+      responses:
+        '202':
+          description: The upgrade, with its canary cells
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/CellUpgrade' }
+        '400': { description: 'No or too many canaries (`invalid_canaries`), or an invalid soak (`invalid_soak`)' }
+        '403': { description: Not a platform administrator }
+        '409': { description: 'Another upgrade is in progress (`upgrade_in_progress`)' }
+        '422': { description: 'The image is not allowed (`image_not_allowed`), or a canary is not an active tenant with a ready cell on another image (`invalid_canaries`, with `details.canaries`)' }
+  /v1/platform/cell-upgrades/{upgradeId}:
+    get:
+      summary: A cell upgrade and its cells (platform administrators)
+      parameters:
+        - $ref: '#/components/parameters/UpgradeId'
+      responses:
+        '200':
+          description: The upgrade
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/CellUpgrade' }
+        '403': { description: Not a platform administrator }
+        '404': { description: No such upgrade }
+  /v1/platform/cell-upgrades/{upgradeId}/promote:
+    post:
+      summary: Upgrade the rest of the fleet (platform administrators)
+      description: >-
+        Once every canary is done (`awaiting_promotion`), queues the upgrade
+        of every other active cell not on the target image. Suspended cells
+        keep their image. Refused until the canaries have soaked
+        (`canary_soaking`, with `details.retryAfterSeconds`) and while a
+        critical alert fires for a canary tenant or the platform
+        (`alerts_firing`, with `details.alerts`), unless `force` is set.
+      parameters:
+        - $ref: '#/components/parameters/UpgradeId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                force: { type: boolean, default: false }
+      responses:
+        '202':
+          description: The upgrade, rolling (or completed when no cell was left)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/CellUpgrade' }
+        '403': { description: Not a platform administrator }
+        '404': { description: No such upgrade }
+        '409': { description: 'Not awaiting promotion (`invalid_upgrade_state`), soaking, or alerts firing' }
+  /v1/platform/cell-upgrades/{upgradeId}/rollback:
+    post:
+      summary: Return every upgraded cell to its previous image (platform administrators)
+      description: >-
+        Queues the return of every upgraded cell to the image it ran before;
+        cells not upgraded yet are skipped. The cells keep their data as the
+        new version left it: when the previous version cannot read it,
+        restore the cell's `pre_upgrade` safety backup. A completed upgrade
+        can be rolled back while no other upgrade is in progress.
+      parameters:
+        - $ref: '#/components/parameters/UpgradeId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          description: The upgrade, rolling back (or rolled back when nothing was upgraded)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/CellUpgrade' }
+        '403': { description: Not a platform administrator }
+        '404': { description: No such upgrade }
+        '409': { description: 'Already rolled back or rolling back (`invalid_upgrade_state`), or another upgrade is in progress' }
   /v1/tenants/{tenantId}/usage:
     get:
       description: Allocation is counted from control-plane records; used storage comes from periodic, content-free data-plane sampling.
@@ -1548,6 +1712,11 @@ components:
       required: true
       description: Quoted current resource version, for example `"3"`.
       schema: { type: string }
+    UpgradeId:
+      name: upgradeId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
     TenantId:
       name: tenantId
       in: path
@@ -1588,6 +1757,43 @@ components:
         Retry-After:
           schema: { type: integer, minimum: 1 }
   schemas:
+    CellUpgrade:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        targetImage: { type: string }
+        status:
+          type: string
+          enum: [canary, awaiting_promotion, rolling, completed, halted, rolling_back, rolled_back]
+        safetyBackup: { type: boolean }
+        soakSeconds: { type: integer }
+        requestedBy: { type: string }
+        error: { type: string, nullable: true, description: Why the upgrade halted. }
+        canaryCompletedAt: { type: string, format: date-time, nullable: true }
+        promotedAt: { type: string, format: date-time, nullable: true }
+        finishedAt: { type: string, format: date-time, nullable: true }
+        version: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        counts:
+          type: object
+          description: Cells by status (single upgrades only).
+          additionalProperties: { type: integer }
+        cells:
+          type: array
+          description: Single upgrades only.
+          items:
+            type: object
+            properties:
+              tenantId: { type: string, format: uuid }
+              stage: { type: string, enum: [canary, fleet] }
+              status:
+                type: string
+                enum: [pending, upgrading, upgraded, failed, skipped, rolling_back, rolled_back, rollback_failed]
+              fromImage: { type: string, nullable: true }
+              backupId: { type: string, format: uuid, nullable: true, description: The pre_upgrade safety backup. }
+              error: { type: string, nullable: true }
+              updatedAt: { type: string, format: date-time }
     KeyStatus:
       type: object
       properties:
@@ -1757,7 +1963,7 @@ components:
       properties:
         id: { type: string, format: uuid }
         tenantId: { type: string, format: uuid }
-        trigger: { type: string, enum: [manual, scheduled, pre_restore] }
+        trigger: { type: string, enum: [manual, scheduled, pre_restore, pre_upgrade] }
         status: { type: string, enum: [pending, running, completed, failed, deleted] }
         requestedBy: { type: string }
         location:

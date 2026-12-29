@@ -170,6 +170,19 @@ place and the test that holds it.
 - **E — container escape from a cell.** Cells run with all capabilities
   dropped except NET_BIND_SERVICE, no-new-privileges, a read-only root
   filesystem, noexec tmpfs, and memory, CPU and PID limits.
+- **T/D — a bad cell image.** A new Stalwart image (compromised or just
+  broken) reaches cells only through a cell upgrade. The image must be
+  pinned to a tag or digest and listed in `STARMAIL_CELL_UPGRADE_IMAGES`,
+  which only a platform administrator starts an upgrade towards, and the
+  proxy refuses any image not on its own list. The upgrade goes to canary
+  cells first, each after a safety backup. A cell that fails its health
+  and account check goes back to its previous image and halts the
+  upgrade. The rest of the fleet follows only on promotion, after a soak
+  and with no critical alert firing. Every step is audited. Changing
+  `STARMAIL_DOCKER_IMAGE` no longer recreates existing cells. *Tests:*
+  `cell_upgrades_canary_promote_halt_and_rollback`; live `e2e_upgrade`
+  (a crashing image halts on its canary and is rolled back automatically).
+  `scripts/check-pins.py` (CI) keeps every deployed image pinned.
 
 ### B6 — worker and edge ↔ cells
 

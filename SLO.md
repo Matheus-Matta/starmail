@@ -97,7 +97,10 @@ Alongside the SLOs, symptom alerts catch what the ratios cannot:
 
 - **Budget left above 50%:** ship normally.
 - **Below 50%:** changes that touch the affected path (edge, worker, cell
-  image, API) need a rollback plan and go to a canary first.
+  image, API) need a rollback plan and go to a canary first. A new cell
+  image always goes through a cell upgrade (canaries, soak, promotion;
+  `control-plane/README.md`, "Cell upgrades"); below 50% the soak is at
+  least a day.
 - **Spent (0% or below):** only fixes and reliability work on that path
   until the 30-day window recovers. Every page that spent budget gets a
   postmortem (template in `INCIDENT_RESPONSE.md`).

@@ -118,7 +118,18 @@ impl Provisioner {
     pub fn is_disabled(&self) -> bool {
         matches!(self, Self::Disabled)
     }
+
+    /// The image new cells are pinned to (`mock` without Docker).
+    pub fn default_image(&self) -> &str {
+        match self {
+            Self::Docker(provisioner) => provisioner.default_image(),
+            Self::Mock | Self::Disabled => MOCK_IMAGE,
+        }
+    }
 }
+
+/// The image a mock cell is pinned to until an upgrade moves it.
+pub const MOCK_IMAGE: &str = "mock";
 
 pub struct DockerProvisioner {
     docker: Docker,
@@ -147,16 +158,20 @@ impl DockerProvisioner {
         })
     }
 
+    /// Create or update the tenant's cell so it runs `image` with the
+    /// current specification, and start it. A container that differs (a new
+    /// image, limits or credential) is recreated; the volumes keep the data.
     pub async fn ensure_tenant(
         &self,
         tenant_id: Uuid,
         slug: &str,
         admin_secret: &str,
+        image: &str,
     ) -> Result<CellRuntime, ProvisionerError> {
         let names = self.names(tenant_id);
         let labels = resource_labels(tenant_id);
 
-        self.ensure_image().await?;
+        self.ensure_image(image).await?;
         self.move_network_into_pool(&names, tenant_id).await?;
         self.ensure_network(&names.network, tenant_id, &labels)
             .await?;
@@ -166,7 +181,7 @@ impl DockerProvisioner {
             .await?;
 
         let public_url = self.config.public_url.templated(slug, tenant_id);
-        let spec_hash = self.spec_hash(&names, admin_secret, public_url.as_deref());
+        let spec_hash = self.spec_hash(&names, image, admin_secret, public_url.as_deref());
         // Development: the port Docker published before, kept across a recreate.
         let mut host_port = None;
         let recreate = match self.inspect_container(&names.container).await? {
@@ -210,6 +225,7 @@ impl DockerProvisioner {
             };
             self.create_container(
                 &names,
+                image,
                 tenant_id,
                 &spec_hash,
                 admin_secret,
@@ -235,6 +251,7 @@ impl DockerProvisioner {
                     .await?;
                 self.create_container(
                     &names,
+                    image,
                     tenant_id,
                     &spec_hash,
                     admin_secret,
@@ -246,7 +263,7 @@ impl DockerProvisioner {
                 container = self.start_until_ready(&names).await?;
             }
         }
-        self.runtime(&names, container, &spec_hash)
+        self.runtime(&names, image, container, &spec_hash)
     }
 
     async fn start_until_ready(
@@ -519,7 +536,9 @@ impl DockerProvisioner {
     }
 
     /// The cell image, recorded with each backup.
-    pub fn image(&self) -> &str {
+    /// The image of cells created from now on (`STARMAIL_DOCKER_IMAGE`);
+    /// an existing cell runs the image it is pinned to.
+    pub fn default_image(&self) -> &str {
         &self.config.image
     }
 
@@ -699,6 +718,7 @@ impl DockerProvisioner {
         tenant_id: Uuid,
         slug: &str,
         admin_secret: &str,
+        image: &str,
         format: ArchiveFormat,
         archive: impl futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static,
     ) -> Result<(), ProvisionerError> {
@@ -739,7 +759,7 @@ impl DockerProvisioner {
             Err(error) => return Err(error.into()),
         }
 
-        self.ensure_image().await?;
+        self.ensure_image(image).await?;
         self.ensure_network(&names.network, tenant_id, &labels)
             .await?;
         self.ensure_volume(&names.config_volume, tenant_id, &labels)
@@ -747,7 +767,7 @@ impl DockerProvisioner {
         self.ensure_volume(&names.data_volume, tenant_id, &labels)
             .await?;
         let public_url = self.config.public_url.templated(slug, tenant_id);
-        let spec_hash = self.spec_hash(&names, admin_secret, public_url.as_deref());
+        let spec_hash = self.spec_hash(&names, image, admin_secret, public_url.as_deref());
         let published =
             self.config.public_url == CellPublicUrl::Published && self.config.publish_admin_port;
         let url = if published {
@@ -757,6 +777,7 @@ impl DockerProvisioner {
         };
         self.create_container(
             &names,
+            image,
             tenant_id,
             &spec_hash,
             admin_secret,
@@ -780,23 +801,23 @@ impl DockerProvisioner {
                     .await?;
             }
             ArchiveFormat::StalwartBackup => {
-                self.restore_store_backup(&names, tenant_id, archive)
+                self.restore_store_backup(&names, tenant_id, image, archive)
                     .await?;
             }
         }
         Ok(())
     }
 
-    async fn ensure_image(&self) -> Result<(), ProvisionerError> {
+    async fn ensure_image(&self, image: &str) -> Result<(), ProvisionerError> {
         match self
             .docker
-            .inspect_image(&self.config.image, None::<InspectImageOptions>)
+            .inspect_image(image, None::<InspectImageOptions>)
             .await
         {
             Ok(_) => Ok(()),
             Err(error) if is_not_found(&error) && self.config.pull_missing_image => {
                 let options = CreateImageOptionsBuilder::default()
-                    .from_image(&self.config.image)
+                    .from_image(image)
                     .build();
                 self.docker
                     .create_image(Some(options), None, None)
@@ -805,7 +826,7 @@ impl DockerProvisioner {
                 Ok(())
             }
             Err(error) if is_not_found(&error) => {
-                Err(ProvisionerError::ImageMissing(self.config.image.clone()))
+                Err(ProvisionerError::ImageMissing(image.to_owned()))
             }
             Err(error) => Err(error.into()),
         }
@@ -958,9 +979,11 @@ impl DockerProvisioner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_container(
         &self,
         names: &ResourceNames,
+        image: &str,
         tenant_id: Uuid,
         spec_hash: &str,
         admin_secret: &str,
@@ -1020,7 +1043,7 @@ impl DockerProvisioner {
                 ),
                 ContainerCreateBody {
                     hostname: Some(names.container.clone()),
-                    image: Some(self.config.image.clone()),
+                    image: Some(image.to_owned()),
                     env: Some(
                         [
                             Some(format!(
@@ -1058,6 +1081,7 @@ impl DockerProvisioner {
         &self,
         names: &ResourceNames,
         tenant_id: Uuid,
+        image: &str,
         archive: impl futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static,
     ) -> Result<(), ProvisionerError> {
         let helper = format!("{}-restore", names.container);
@@ -1103,7 +1127,7 @@ impl DockerProvisioner {
                         .build(),
                 ),
                 ContainerCreateBody {
-                    image: Some(self.config.image.clone()),
+                    image: Some(image.to_owned()),
                     cmd: Some(vec![
                         "--config".to_owned(),
                         "/etc/stalwart/config.json".to_owned(),
@@ -1262,6 +1286,7 @@ impl DockerProvisioner {
     fn runtime(
         &self,
         names: &ResourceNames,
+        image: &str,
         container: ContainerInspectResponse,
         spec_hash: &str,
     ) -> Result<CellRuntime, ProvisionerError> {
@@ -1286,7 +1311,7 @@ impl DockerProvisioner {
             metadata: json!({
                 "containerId": container_id,
                 "containerName": names.container,
-                "image": self.config.image,
+                "image": image,
                 "network": names.network,
                 "volumes": {
                     "config": names.config_volume,
@@ -1313,6 +1338,7 @@ impl DockerProvisioner {
     fn spec_hash(
         &self,
         names: &ResourceNames,
+        image: &str,
         admin_secret: &str,
         public_url: Option<&str>,
     ) -> String {
@@ -1327,7 +1353,7 @@ impl DockerProvisioner {
         };
         let mut value = format!(
             "v3\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
-            self.config.image,
+            image,
             names.network,
             names.config_volume,
             names.data_volume,
@@ -1610,15 +1636,21 @@ mod tests {
             "starmail-cell-018f22d283f07c2b9f73846c52da9068"
         );
         assert_ne!(names.config_volume, names.data_volume);
-        assert_eq!(provisioner.spec_hash(&names, "a", None).len(), 64);
+        let image = "starmail/stalwart-oss:1.3.2";
+        assert_eq!(provisioner.spec_hash(&names, image, "a", None).len(), 64);
         assert_ne!(
-            provisioner.spec_hash(&names, "a", None),
-            provisioner.spec_hash(&names, "b", None),
+            provisioner.spec_hash(&names, image, "a", None),
+            provisioner.spec_hash(&names, image, "b", None),
             "rotating the admin secret must change the container spec"
         );
         assert_ne!(
-            provisioner.spec_hash(&names, "a", None),
-            provisioner.spec_hash(&names, "a", Some("https://acme.mail.example.com")),
+            provisioner.spec_hash(&names, image, "a", None),
+            provisioner.spec_hash(&names, "starmail/stalwart-oss:1.3.3", "a", None),
+            "a new image must recreate the cell"
+        );
+        assert_ne!(
+            provisioner.spec_hash(&names, image, "a", None),
+            provisioner.spec_hash(&names, image, "a", Some("https://acme.mail.example.com")),
             "a new public address must recreate the cell, which reads it at start"
         );
     }

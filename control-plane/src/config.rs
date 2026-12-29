@@ -73,6 +73,10 @@ pub struct Config {
     /// `STARMAIL_EDGE_TOKEN`: bearer token the mail edge presents to read
     /// the mail routes; without it the route endpoint answers 404.
     pub edge_token: Option<String>,
+    /// `STARMAIL_CELL_UPGRADE_IMAGES`: the images a cell upgrade may move
+    /// cells to (comma separated, each pinned to a tag or digest), besides
+    /// `STARMAIL_DOCKER_IMAGE`.
+    pub cell_upgrade_images: Vec<String>,
 }
 
 /// How mail reaches the cells: every tenant domain points its MX at one
@@ -437,6 +441,19 @@ impl Config {
             _ => return Err(ConfigError::Invalid("STARMAIL_DOMAIN_VERIFICATION")),
         };
 
+        let mut cell_upgrade_images: Vec<String> = Vec::new();
+        for image in optional("STARMAIL_CELL_UPGRADE_IMAGES", "").split(',') {
+            let image = image.trim();
+            if image.is_empty() {
+                continue;
+            }
+            if !pinned_image(image) {
+                return Err(ConfigError::Invalid("STARMAIL_CELL_UPGRADE_IMAGES"));
+            }
+            if image != docker.image && !cell_upgrade_images.iter().any(|known| known == image) {
+                cell_upgrade_images.push(image.to_owned());
+            }
+        }
         let webhooks_allow_private = parse_bool("STARMAIL_WEBHOOK_ALLOW_PRIVATE", false)?;
         if webhooks_allow_private && !matches!(auth, AuthConfig::Dev { .. }) {
             return Err(ConfigError::PrivateWebhooksWithOidc);
@@ -563,8 +580,31 @@ impl Config {
             alertmanager_token,
             mail,
             edge_token,
+            cell_upgrade_images,
         })
     }
+
+    /// Every image a cell may be upgraded (or rolled back) to: the default
+    /// first, then `STARMAIL_CELL_UPGRADE_IMAGES`.
+    pub fn cell_images(&self) -> Vec<String> {
+        std::iter::once(self.docker.image.clone())
+            .chain(self.cell_upgrade_images.iter().cloned())
+            .collect()
+    }
+}
+
+/// An image reference pinned to a tag or digest, never `latest`.
+pub fn pinned_image(image: &str) -> bool {
+    let name = image.rsplit('/').next().unwrap_or_default();
+    let pinned = image.contains('@') || name.contains(':');
+    !image.trim().is_empty()
+        && image.len() <= 255
+        && pinned
+        && !image.ends_with(":latest")
+        && !image.ends_with(':')
+        && image
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/:@._-".contains(&byte))
 }
 
 /// A Docker container name or id.
@@ -582,9 +622,7 @@ fn valid_container_name(name: &str) -> bool {
 
 impl DockerProvisionerConfig {
     fn validate(&self) -> Result<(), ConfigError> {
-        let image_name = self.image.rsplit('/').next().unwrap_or_default();
-        let pinned = self.image.contains('@') || image_name.contains(':');
-        if self.image.trim().is_empty() || !pinned || self.image.ends_with(":latest") {
+        if !pinned_image(&self.image) {
             return Err(ConfigError::UnpinnedDockerImage);
         }
         if self.resource_prefix.is_empty()
@@ -1086,5 +1124,9 @@ mod tests {
             docker_config("starmail/stalwart-oss:latest").validate(),
             Err(ConfigError::UnpinnedDockerImage)
         ));
+        assert!(pinned_image("registry.example:5000/stalwart:1.3.3"));
+        assert!(!pinned_image("registry.example:5000/stalwart"));
+        assert!(!pinned_image("starmail/stalwart-oss:"));
+        assert!(!pinned_image("starmail/stalwart-oss:1.3.3 --privileged"));
     }
 }

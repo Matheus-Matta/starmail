@@ -15,6 +15,7 @@
 //!   recovered the job.
 
 mod migrate;
+mod upgrade;
 
 use std::{
     collections::HashMap,
@@ -54,6 +55,8 @@ const LEASE_SECONDS: i64 = 300;
 const HEARTBEAT: Duration = Duration::from_secs(30);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
 const SUPPORTED_KINDS: &[&str] = &[
+    "upgrade_cell",
+    "rollback_cell",
     "provision_tenant",
     "suspend_tenant",
     "rotate_cell_credentials",
@@ -585,6 +588,8 @@ impl Worker {
             "backup_tenant" => self.backup_tenant(job).await,
             "restore_tenant" => self.restore_tenant(job).await,
             "migrate_mailbox" => self.migrate_mailbox(job).await,
+            "upgrade_cell" => self.upgrade_cell(job).await,
+            "rollback_cell" => self.rollback_cell(job).await,
             other => Err(WorkerError::UnsupportedJob(other.to_owned())),
         }
     }
@@ -606,12 +611,14 @@ impl Worker {
         let sso_applied = pending_sso.as_ref().map(|(_, generation)| *generation);
         let (provider, runtime) = match &self.provisioner {
             Provisioner::Docker(docker) => {
+                let image = self.cell_image(job.tenant_id).await?;
                 let runtime = self
                     .start_configured_cell(
                         docker,
                         job.tenant_id,
                         &slug,
                         &secret,
+                        &image,
                         &policy,
                         purge_trash,
                         pending_sso.as_ref().map(|(config, _)| config),
@@ -619,7 +626,10 @@ impl Worker {
                     .await?;
                 ("docker", runtime)
             }
-            Provisioner::Mock => ("mock", mock_runtime(job.tenant_id)),
+            Provisioner::Mock => {
+                self.cell_image(job.tenant_id).await?;
+                ("mock", mock_runtime(job.tenant_id))
+            }
             Provisioner::Disabled => return Err(WorkerError::ProvisionerDisabled),
         };
 
@@ -680,11 +690,12 @@ impl Worker {
         tenant_id: Uuid,
         slug: &str,
         secret: &str,
+        image: &str,
         policy: &MailPolicy,
         purge_trash: bool,
         sso: Option<&SsoConfig>,
     ) -> Result<CellRuntime, WorkerError> {
-        let mut runtime = docker.ensure_tenant(tenant_id, slug, secret).await?;
+        let mut runtime = docker.ensure_tenant(tenant_id, slug, secret, image).await?;
         // Short-lived management tokens: the cell reads the token settings
         // at start, so a change is followed by a restart (which may move the
         // published port, hence the new runtime).
@@ -700,7 +711,7 @@ impl Worker {
         }
         if restart {
             docker.restart_tenant(tenant_id).await?;
-            runtime = docker.ensure_tenant(tenant_id, slug, secret).await?;
+            runtime = docker.ensure_tenant(tenant_id, slug, secret, image).await?;
         }
         // The mail policy is cell configuration too: a new or resumed cell
         // gets the current one before it is ready.
@@ -1075,7 +1086,10 @@ impl Worker {
         let slug = self.tenant_slug(job.tenant_id).await?;
         let runtime = match &self.provisioner {
             Provisioner::Docker(docker) => {
-                let mut runtime = docker.ensure_tenant(job.tenant_id, &slug, &secret).await?;
+                let image = self.cell_image(job.tenant_id).await?;
+                let mut runtime = docker
+                    .ensure_tenant(job.tenant_id, &slug, &secret, &image)
+                    .await?;
                 // The recreated container keeps its registry, and with it
                 // the certificate: the pin stays with the cell.
                 let identity = self.cell_identity(job.tenant_id).await?;
@@ -1330,6 +1344,13 @@ impl Worker {
         let mut writer = store.create(&key, tenant_id, backup_id).await?;
         let copied: Result<(ArchiveFormat, Option<String>), WorkerError> = match &self.provisioner {
             Provisioner::Docker(docker) => {
+                let image = match self.cell_image(tenant_id).await {
+                    Ok(image) => image,
+                    Err(error) => {
+                        writer.abandon().await;
+                        return Err(error);
+                    }
+                };
                 let online = match (
                     self.online_backups && restart,
                     docker.is_running(tenant_id).await,
@@ -1344,12 +1365,7 @@ impl Worker {
                 if online {
                     self.online_snapshot(docker, tenant_id, &mut writer)
                         .await
-                        .map(|()| {
-                            (
-                                ArchiveFormat::StalwartBackup,
-                                Some(docker.image().to_owned()),
-                            )
-                        })
+                        .map(|()| (ArchiveFormat::StalwartBackup, Some(image.clone())))
                 } else {
                     let copy = async {
                         docker.stop_tenant(tenant_id).await?;
@@ -1372,7 +1388,7 @@ impl Worker {
                         Ok(())
                     };
                     copy.and(started)
-                        .map(|()| (ArchiveFormat::Volume, Some(docker.image().to_owned())))
+                        .map(|()| (ArchiveFormat::Volume, Some(image)))
                 }
             }
             Provisioner::Mock => {
@@ -1703,7 +1719,7 @@ impl Worker {
         let key = DataKey::open(&self.secrets, job.tenant_id, backup_id, sealed_key)?;
 
         let safety_backup = if take_safety_backup {
-            Some(self.safety_backup(job).await?)
+            Some(self.safety_backup(job, "pre_restore").await?)
         } else {
             None
         };
@@ -1733,8 +1749,9 @@ impl Worker {
                         }
                     }
                 });
+                let image = self.cell_image(job.tenant_id).await?;
                 docker
-                    .replace_data(job.tenant_id, &slug, &secret, format, archive)
+                    .replace_data(job.tenant_id, &slug, &secret, &image, format, archive)
                     .await?;
                 // Tokens the old store issued mean nothing to the restored one.
                 self.tokens
@@ -1747,6 +1764,7 @@ impl Worker {
                         job.tenant_id,
                         &slug,
                         &secret,
+                        &image,
                         &policy,
                         purge_trash,
                         (sso_generation > 0).then_some(&sso),
@@ -1769,9 +1787,14 @@ impl Worker {
         Ok((restored_bytes, safety_backup, generation, sso_generation))
     }
 
-    /// The restore job's safety backup of the current data, taken once even
-    /// when the job is retried. The cell is left stopped.
-    async fn safety_backup(&self, job: &ClaimedJob) -> Result<Uuid, WorkerError> {
+    /// A restore's or an upgrade's safety backup of the current data
+    /// (`trigger` `pre_restore` or `pre_upgrade`), taken once even when the
+    /// job is retried. The cell is left stopped.
+    async fn safety_backup(
+        &self,
+        job: &ClaimedJob,
+        trigger: &'static str,
+    ) -> Result<Uuid, WorkerError> {
         let existing: Option<(Uuid, String)> =
             sqlx::query_as("SELECT id, status FROM backups WHERE source_job_id = $1")
                 .bind(job.id)
@@ -1785,13 +1808,14 @@ impl Worker {
                 sqlx::query(
                     r#"
                     INSERT INTO backups (id, tenant_id, trigger, requested_by, source_job_id)
-                    VALUES ($1, $2, 'pre_restore', $3, $4)
+                    VALUES ($1, $2, $5, $3, $4)
                     "#,
                 )
                 .bind(id)
                 .bind(job.tenant_id)
                 .bind(format!("system:{}", self.worker_id))
                 .bind(job.id)
+                .bind(trigger)
                 .execute(&self.pool)
                 .await?;
                 id
@@ -1809,14 +1833,22 @@ impl Worker {
             "tenant.backup_completed",
             "backup",
             backup_id.to_string(),
-            json!({
-                "backupId": backup_id,
-                "trigger": "pre_restore",
-                "restoreJobId": job.id,
-                "sizeBytes": snapshot.stored.size_bytes,
-                "sha256": snapshot.stored.sha256,
-                "online": snapshot.format == ArchiveFormat::StalwartBackup,
-            }),
+            {
+                let mut metadata = json!({
+                    "backupId": backup_id,
+                    "trigger": trigger,
+                    "sizeBytes": snapshot.stored.size_bytes,
+                    "sha256": snapshot.stored.sha256,
+                    "online": snapshot.format == ArchiveFormat::StalwartBackup,
+                });
+                let job_key = if trigger == "pre_restore" {
+                    "restoreJobId"
+                } else {
+                    "upgradeJobId"
+                };
+                metadata[job_key] = json!(job.id);
+                metadata
+            },
         )
         .await?;
         tx.commit().await?;
@@ -2362,6 +2394,28 @@ impl Worker {
             .ok_or(WorkerError::TenantNotFound)
     }
 
+    /// The image the tenant's cell runs. A cell is pinned to the default
+    /// image when first started; only a cell upgrade changes it after.
+    async fn cell_image(&self, tenant_id: Uuid) -> Result<String, WorkerError> {
+        sqlx::query_scalar::<_, String>(
+            r#"
+            WITH pinned AS (
+                UPDATE tenants SET cell_image = $2
+                WHERE id = $1 AND cell_image IS NULL
+                RETURNING cell_image
+            )
+            SELECT cell_image FROM pinned
+            UNION ALL
+            SELECT cell_image FROM tenants WHERE id = $1 AND cell_image IS NOT NULL
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(self.provisioner.default_image())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(WorkerError::TenantNotFound)
+    }
+
     async fn tenant_status(&self, tenant_id: Uuid) -> Result<String, WorkerError> {
         sqlx::query_scalar::<_, String>("SELECT status FROM tenants WHERE id = $1")
             .bind(tenant_id)
@@ -2899,6 +2953,8 @@ enum WorkerError {
     Migration(String),
     #[error("{0}")]
     CellTls(#[from] crate::cell_tls::CellTlsError),
+    #[error("the upgraded cell failed its check: {0}")]
+    UpgradeCheck(String),
 }
 
 /// The longest an online backup may take on the cell.

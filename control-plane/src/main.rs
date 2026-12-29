@@ -71,6 +71,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .with_alertmanager_token(config.alertmanager_token.clone())
                 .with_insecure_migrations(config.migration_allow_insecure)
                 .with_audit_archive(config.audit_archive.is_some())
+                .with_cell_images(config.cell_images())
                 .with_mail(
                     config.mail.clone(),
                     config.edge_token.clone(),
@@ -101,6 +102,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .with_alertmanager_token(config.alertmanager_token.clone())
                 .with_insecure_migrations(config.migration_allow_insecure)
                 .with_audit_archive(config.audit_archive.is_some())
+                .with_cell_images(config.cell_images())
                 .with_mail(
                     config.mail.clone(),
                     config.edge_token.clone(),

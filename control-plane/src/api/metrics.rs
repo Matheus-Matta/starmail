@@ -290,6 +290,71 @@ async fn database_metrics(state: &AppState, out: &mut String) -> Result<(), sqlx
     }
     family.sample(&[("status", "failed_last_day")], failed_migrations as f64);
 
+    // Which image the cells run (a fleet mid-upgrade runs two), and the
+    // upgrades: one halted, or a cell its rollback could not return,
+    // needs an operator.
+    let images: Vec<(String, i64)> = sqlx::query_as(
+        r#"
+        SELECT cell_image, count(*) FROM tenants
+        WHERE status IN ('active', 'suspended') AND cell_image IS NOT NULL
+        GROUP BY cell_image ORDER BY cell_image
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_cells_by_image",
+        "Active and suspended tenant cells, by the image they are pinned to.",
+    );
+    for (image, count) in &images {
+        family.sample(&[("image", image)], *count as f64);
+    }
+    let upgrades: Vec<(String, i64)> =
+        sqlx::query_as("SELECT status, count(*) FROM cell_upgrades GROUP BY status")
+            .fetch_all(pool)
+            .await?;
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_cell_upgrades",
+        "Cell upgrades, by status.",
+    );
+    for status in [
+        "canary",
+        "awaiting_promotion",
+        "rolling",
+        "completed",
+        "halted",
+        "rolling_back",
+        "rolled_back",
+    ] {
+        let count = upgrades
+            .iter()
+            .find(|(name, _)| name == status)
+            .map_or(0, |(_, count)| *count);
+        family.sample(&[("status", status)], count as f64);
+    }
+    // A cell left on neither image: the latest attempt for each live
+    // tenant, so a later successful rollback or upgrade clears it.
+    let stranded: i64 = sqlx::query_scalar(
+        r#"
+        SELECT count(*) FROM (
+            SELECT DISTINCT ON (c.tenant_id) c.status
+            FROM cell_upgrade_cells c JOIN tenants t ON t.id = c.tenant_id
+            WHERE t.status IN ('active', 'suspended')
+            ORDER BY c.tenant_id, c.updated_at DESC
+        ) latest WHERE status = 'rollback_failed'
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+    Family::gauge(
+        &mut body,
+        "starmail_cell_upgrade_rollback_failed_cells",
+        "Cells an upgrade could not return to their previous image.",
+    )
+    .sample(&[], stranded as f64);
+
     let rows = sqlx::query_as::<_, TenantRow>(
         r#"
         SELECT t.id, t.slug, t.status, t.plan,

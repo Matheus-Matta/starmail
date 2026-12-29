@@ -58,6 +58,30 @@ groups:
             the worker's "audit archive" log lines and the bucket's Object
             Lock setting and credentials.
 
+      - alert: StarMailCellUpgradeHalted
+        expr: starmail_cell_upgrades{status="halted"} > 0
+        for: 0m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellupgradehalted
+          summary: A cell upgrade halted on a failing cell
+          description: >-
+            A cell failed its check on the new image and was returned to its
+            previous image; no other cell is upgraded until the upgrade is
+            rolled back. The fleet may run two images meanwhile.
+
+      - alert: StarMailCellRollbackFailed
+        expr: starmail_cell_upgrade_rollback_failed_cells > 0
+        for: 0m
+        labels: {severity: critical, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellrollbackfailed
+          summary: A cell could not be returned to its previous image
+          description: >-
+            {{ $value }} cell(s) failed on a new image and again on the
+            image they ran before; their tenants' mail is likely down.
+            Restore the cell's pre_upgrade safety backup.
+
       - alert: StarMailJobQueueLag
         expr: starmail_jobs_oldest_pending_age_seconds > 600
         for: 10m

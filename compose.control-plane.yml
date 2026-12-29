@@ -12,6 +12,12 @@ x-control-plane-environment: &control-plane-environment
   # (control-plane/README.md, "Rotating the master key").
   STARMAIL_MASTER_KEY_PREVIOUS: ${STARMAIL_MASTER_KEY_PREVIOUS:-}
   STARMAIL_DEV_ACTOR_TOKENS: ${STARMAIL_DEV_ACTOR_TOKENS:-}
+  # The image of new cells; existing cells keep the image they are pinned
+  # to until a cell upgrade moves them (control-plane/README.md, "Cell
+  # upgrades"). STARMAIL_CELL_UPGRADE_IMAGES: further pinned images an
+  # upgrade may target, comma separated; docker-proxy allows them too.
+  STARMAIL_DOCKER_IMAGE: ${STARMAIL_CELL_IMAGE:-starmail/stalwart-oss:1.3.2}
+  STARMAIL_CELL_UPGRADE_IMAGES: ${STARMAIL_CELL_UPGRADE_IMAGES:-}
   # dns (default) or accept-all (development only, never with OIDC).
   STARMAIL_DOMAIN_VERIFICATION: ${STARMAIL_DOMAIN_VERIFICATION:-dns}
   # Development only: let webhooks target http:// and private addresses
@@ -126,7 +132,6 @@ services:
       STARMAIL_RUNTIME_MODE: worker
       STARMAIL_PROVISIONER: docker
       STARMAIL_WORKER_ID: compose-docker-worker-1
-      STARMAIL_DOCKER_IMAGE: ${STARMAIL_CELL_IMAGE:-starmail/stalwart-oss:1.3.2}
       STARMAIL_DOCKER_RESOURCE_PREFIX: starmail
       # No Docker socket here: the worker reaches the daemon only through
       # docker-proxy, which allows just the calls it makes on StarMail's own
@@ -192,7 +197,8 @@ services:
       STARMAIL_DOCKER_PROXY_BIND: 0.0.0.0:2375
       STARMAIL_DOCKER_PROXY_UPSTREAM: unix:///var/run/docker.sock
       STARMAIL_DOCKER_RESOURCE_PREFIX: starmail
-      STARMAIL_DOCKER_PROXY_IMAGES: ${STARMAIL_CELL_IMAGE:-starmail/stalwart-oss:1.3.2}
+      # Every image a cell runs or may be upgraded to.
+      STARMAIL_DOCKER_PROXY_IMAGES: ${STARMAIL_CELL_IMAGE:-starmail/stalwart-oss:1.3.2},${STARMAIL_CELL_UPGRADE_IMAGES:-}
       # Containers that may be inspected and attached to tenant networks.
       STARMAIL_DOCKER_PROXY_PEERS: starmail-control-plane-control-plane-worker-1,starmail-control-plane-mail-edge-1
       # Tenant networks must take their subnet from this pool.

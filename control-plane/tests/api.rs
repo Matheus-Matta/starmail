@@ -33,6 +33,9 @@ use tower::ServiceExt;
 mod spec;
 use uuid::Uuid;
 
+/// Cell images upgrades may target; mock cells refuse the failing one.
+const UPGRADE_IMAGE: &str = "starmail/stalwart-oss:1.3.3";
+const FAILING_IMAGE: &str = "starmail/stalwart-oss:1.3.3-mock-fail";
 const ADMIN: &str = "integration-platform-admin-token-0000000000000000";
 const ACME_OPERATOR: &str = "integration-acme-operator-token-000000000000000";
 const BETA_AUDITOR: &str = "integration-beta-auditor-token-0000000000000000";
@@ -70,7 +73,7 @@ impl Harness {
                mailboxes, domains, tenant_secrets, tenant_quotas, usage_samples,
                webhook_deliveries, webhook_endpoints, scim_tokens, alerts, mail_migrations,
                platform_secrets, audit_signing_keys, legal_holds, backups, audit_archive_segments,
-               tenants
+               cell_upgrade_cells, cell_upgrades, tenants
                RESTART IDENTITY CASCADE"#,
         )
         .execute(&pool)
@@ -97,6 +100,11 @@ impl Harness {
                 .with_alertmanager_token(Some(ALERTMANAGER_TOKEN.to_owned()))
                 // Migration sources in these tests listen on loopback.
                 .with_insecure_migrations(true)
+                .with_cell_images(vec![
+                    "starmail/stalwart-oss:1.3.2".to_owned(),
+                    UPGRADE_IMAGE.to_owned(),
+                    FAILING_IMAGE.to_owned(),
+                ])
                 .with_mail(
                     MailConfig {
                         hostname: Some("mx.starmail.test".to_owned()),
@@ -7123,6 +7131,12 @@ async fn every_operation_is_isolated_between_tenants() {
         ("GET", "/v1/platform/keys"),
         ("POST", "/v1/platform/keys/root/rotate"),
         ("POST", "/v1/platform/keys/root/retire"),
+        ("GET", "/v1/platform/cell-images"),
+        ("GET", "/v1/platform/cell-upgrades"),
+        ("POST", "/v1/platform/cell-upgrades"),
+        ("GET", "/v1/platform/cell-upgrades/{upgradeId}"),
+        ("POST", "/v1/platform/cell-upgrades/{upgradeId}/promote"),
+        ("POST", "/v1/platform/cell-upgrades/{upgradeId}/rollback"),
         ("GET", "/v1/jobs"),
         ("GET", "/v1/me"),
         ("GET", "/v1/audit-events"),
@@ -7139,7 +7153,16 @@ async fn every_operation_is_isolated_between_tenants() {
         );
     }
     // Platform-only and machine-only operations refuse a tenant administrator.
+    let upgrade = format!("/v1/platform/cell-upgrades/{}", Uuid::now_v7());
+    let promote = format!("{upgrade}/promote");
+    let rollback = format!("{upgrade}/rollback");
     for (method, uri) in [
+        ("GET", "/v1/platform/cell-images"),
+        ("GET", "/v1/platform/cell-upgrades"),
+        ("POST", "/v1/platform/cell-upgrades"),
+        ("GET", upgrade.as_str()),
+        ("POST", promote.as_str()),
+        ("POST", rollback.as_str()),
         ("GET", "/metrics"),
         ("GET", "/internal/v1/mail-routes"),
         ("GET", "/v1/alerts"),
@@ -7642,4 +7665,363 @@ async fn audit_archive_ships_every_event_write_once() {
     // A bucket without Object Lock is reported as such.
     fake.lock().unwrap().lock_enabled = false;
     assert!(!s3.bucket_lock_enabled().await.unwrap());
+}
+
+async fn cell_images(h: &Harness) -> Vec<(String, Option<String>)> {
+    sqlx::query_as("SELECT slug, cell_image FROM tenants WHERE status = 'active' ORDER BY slug")
+        .fetch_all(&h.pool)
+        .await
+        .unwrap()
+}
+
+async fn wait_upgrade(h: &Harness, upgrade: &str, status: &str) -> Value {
+    h.wait_for(
+        &format!("cell upgrade to become {status}"),
+        &format!("SELECT EXISTS (SELECT 1 FROM cell_upgrades WHERE id = $1::uuid AND status = '{status}')"),
+        upgrade,
+    )
+    .await;
+    let (code, body) = h
+        .admin(
+            "GET",
+            &format!("/v1/platform/cell-upgrades/{upgrade}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    body["data"].clone()
+}
+
+/// Upgrade canaries: cells keep the image they are pinned to; an upgrade
+/// moves its canaries first, promotion (after the soak, without critical
+/// alerts) the rest; a failing cell goes back to its image and halts the
+/// upgrade; a rollback returns every upgraded cell.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn cell_upgrades_canary_promote_halt_and_rollback() {
+    use starmail_control_plane::backup::BackupStore;
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let root =
+        std::env::temp_dir().join(format!("starmail-it-upgrades-{}", Uuid::now_v7().simple()));
+    let worker = {
+        let worker = h
+            .worker("upgrade-worker")
+            .with_backup_store(Some(BackupStore::new(&root)));
+        tokio::spawn(async move {
+            let _ = worker.run().await;
+        })
+    };
+    let mut tenants = Vec::new();
+    for slug in ["upg-a", "upg-b", "upg-c"] {
+        tenants.push(h.create_tenant(&format!("tenant-{slug}"), slug).await);
+    }
+    for tenant in &tenants {
+        h.wait_tenant(tenant, "active").await;
+    }
+    let (a, b, c) = (&tenants[0], &tenants[1], &tenants[2]);
+    // Started cells are pinned to the provisioner's image.
+    assert!(
+        cell_images(&h)
+            .await
+            .iter()
+            .all(|(_, image)| image.as_deref() == Some("mock"))
+    );
+    let (status, images) = h.admin("GET", "/v1/platform/cell-images", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{images}");
+    assert_eq!(images["data"]["cells"]["mock"]["active"], 3);
+    assert_eq!(
+        images["data"]["defaultImage"],
+        "starmail/stalwart-oss:1.3.2"
+    );
+    assert_eq!(images["data"]["allowedImages"].as_array().unwrap().len(), 3);
+
+    // Platform administrators only; configured images only; real canaries.
+    let create = |image: &str, canaries: Vec<&String>, safety: bool, soak: i64| {
+        json!({"targetImage": image, "canaryTenantIds": canaries,
+               "safetyBackup": safety, "soakSeconds": soak})
+    };
+    let (status, _) = h
+        .call(
+            Some(ACME_OPERATOR),
+            "POST",
+            "/v1/platform/cell-upgrades",
+            Some("upg-forbidden"),
+            None,
+            Some(create(UPGRADE_IMAGE, vec![a], true, 0)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = h
+        .admin(
+            "POST",
+            "/v1/platform/cell-upgrades",
+            Some("upg-unknown-image"),
+            Some(create("evil/stalwart:6.6.6", vec![a], true, 0)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "image_not_allowed");
+    let stranger = Uuid::now_v7().to_string();
+    let (status, body) = h
+        .admin(
+            "POST",
+            "/v1/platform/cell-upgrades",
+            Some("upg-unknown-tenant"),
+            Some(create(UPGRADE_IMAGE, vec![&stranger], true, 0)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["error"]["details"]["canaries"][0]["reason"],
+        "not_found"
+    );
+
+    // The canary, with its safety backup, soaking for an hour.
+    let (status, body) = h
+        .admin(
+            "POST",
+            "/v1/platform/cell-upgrades",
+            Some("upg-1"),
+            Some(create(UPGRADE_IMAGE, vec![a], true, 3600)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let upgrade = body["data"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(body["data"]["status"], "canary");
+    let (status, body) = h
+        .admin(
+            "POST",
+            "/v1/platform/cell-upgrades",
+            Some("upg-second"),
+            Some(create(UPGRADE_IMAGE, vec![b], true, 0)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "upgrade_in_progress");
+    let data = wait_upgrade(&h, &upgrade, "awaiting_promotion").await;
+    assert_eq!(data["counts"]["upgraded"], 1, "{data}");
+    let canary = &data["cells"][0];
+    assert_eq!(canary["tenantId"], a.as_str());
+    assert_eq!(canary["fromImage"], "mock");
+    let backup = canary["backupId"]
+        .as_str()
+        .expect("a safety backup")
+        .to_owned();
+    let (trigger, backup_status): (String, String) =
+        sqlx::query_as("SELECT trigger, status FROM backups WHERE id = $1::uuid")
+            .bind(&backup)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (trigger.as_str(), backup_status.as_str()),
+        ("pre_upgrade", "completed")
+    );
+    let images = cell_images(&h).await;
+    assert_eq!(images[0].1.as_deref(), Some(UPGRADE_IMAGE), "{images:?}");
+    assert_eq!(
+        images[1].1.as_deref(),
+        Some("mock"),
+        "only the canary moved"
+    );
+
+    // Promotion waits for the soak, then for critical alerts to resolve.
+    let promote = format!("/v1/platform/cell-upgrades/{upgrade}/promote");
+    let (status, body) = h.admin("POST", &promote, Some("upg-promote-1"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "canary_soaking");
+    assert!(
+        body["error"]["details"]["retryAfterSeconds"]
+            .as_i64()
+            .unwrap()
+            > 3000
+    );
+    sqlx::query("UPDATE cell_upgrades SET soak_seconds = 0 WHERE id = $1::uuid")
+        .bind(&upgrade)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"INSERT INTO alerts (id, fingerprint, starts_at, tenant_id, audience, name, severity, status)
+           VALUES ($1, 'abc123', now(), $2::uuid, 'platform', 'StarMailCellDown', 'critical', 'firing')"#,
+    )
+    .bind(Uuid::now_v7())
+    .bind(a)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (status, body) = h.admin("POST", &promote, Some("upg-promote-2"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "alerts_firing");
+    assert_eq!(
+        body["error"]["details"]["alerts"][0]["name"],
+        "StarMailCellDown"
+    );
+    sqlx::query("UPDATE alerts SET status = 'resolved', resolved_at = now()")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, body) = h.admin("POST", &promote, Some("upg-promote-3"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["status"], "rolling");
+    let data = wait_upgrade(&h, &upgrade, "completed").await;
+    assert_eq!(data["counts"]["upgraded"], 3, "{data}");
+    assert!(
+        cell_images(&h)
+            .await
+            .iter()
+            .all(|(_, image)| image.as_deref() == Some(UPGRADE_IMAGE))
+    );
+    let (status, body) = h.admin("POST", &promote, Some("upg-promote-4"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // Rolled back after completion: every cell returns to its image.
+    let rollback = format!("/v1/platform/cell-upgrades/{upgrade}/rollback");
+    let (status, body) = h
+        .admin("POST", &rollback, Some("upg-rollback-1"), None)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let data = wait_upgrade(&h, &upgrade, "rolled_back").await;
+    assert_eq!(data["counts"]["rolled_back"], 3, "{data}");
+    assert!(
+        cell_images(&h)
+            .await
+            .iter()
+            .all(|(_, image)| image.as_deref() == Some("mock"))
+    );
+
+    // A cell that fails its check goes back to its image and halts the
+    // upgrade; nothing is promoted and nothing new starts until rollback.
+    let (status, body) = h
+        .admin(
+            "POST",
+            "/v1/platform/cell-upgrades",
+            Some("upg-2"),
+            Some(create(FAILING_IMAGE, vec![b, c], false, 0)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let failing = body["data"]["id"].as_str().unwrap().to_owned();
+    let data = wait_upgrade(&h, &failing, "halted").await;
+    h.wait_idle(b).await;
+    h.wait_idle(c).await;
+    let data = {
+        let (_, body) = h
+            .admin(
+                "GET",
+                &format!("/v1/platform/cell-upgrades/{failing}"),
+                None,
+                None,
+            )
+            .await;
+        assert!(
+            data["error"].as_str().unwrap().contains("refuses"),
+            "{data}"
+        );
+        body["data"].clone()
+    };
+    for cell in data["cells"].as_array().unwrap() {
+        assert!(
+            ["rolled_back", "skipped"].contains(&cell["status"].as_str().unwrap()),
+            "{data}"
+        );
+        assert!(cell["backupId"].is_null(), "no safety backup was asked for");
+    }
+    assert!(
+        cell_images(&h)
+            .await
+            .iter()
+            .all(|(_, image)| image.as_deref() == Some("mock"))
+    );
+    let (status, body) = h
+        .admin(
+            "POST",
+            &format!("/v1/platform/cell-upgrades/{failing}/promote"),
+            Some("upg-2-promote"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = h
+        .admin(
+            "POST",
+            "/v1/platform/cell-upgrades",
+            Some("upg-3"),
+            Some(create(UPGRADE_IMAGE, vec![a], false, 0)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "upgrade_in_progress");
+    let (status, body) = h
+        .admin(
+            "POST",
+            &format!("/v1/platform/cell-upgrades/{failing}/rollback"),
+            Some("upg-2-rollback"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        body["data"]["status"], "rolled_back",
+        "nothing was upgraded"
+    );
+
+    // Audited, under the platform and under each tenant.
+    let platform: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_events WHERE resource_type = 'cell_upgrade' ORDER BY created_at, id",
+    )
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    for action in [
+        "cell_upgrade.created",
+        "cell_upgrade.canary_completed",
+        "cell_upgrade.promoted",
+        "cell_upgrade.completed",
+        "cell_upgrade.rollback_requested",
+        "cell_upgrade.rolled_back",
+        "cell_upgrade.halted",
+    ] {
+        assert!(
+            platform.iter().any(|a| a == action),
+            "{action}: {platform:?}"
+        );
+    }
+    let actions: Vec<String> = audit_actions(&h, a)
+        .await
+        .into_iter()
+        .map(|(a, _)| a)
+        .collect();
+    for action in [
+        "tenant.backup_completed",
+        "tenant.cell_upgraded",
+        "tenant.cell_upgrade_rolled_back",
+    ] {
+        assert!(actions.iter().any(|a| a == action), "{action}: {actions:?}");
+    }
+    let failed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'tenant.cell_upgrade_failed' AND tenant_id = ANY($1::uuid[])",
+    )
+    .bind(vec![b.parse::<Uuid>().unwrap(), c.parse::<Uuid>().unwrap()])
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(failed >= 1);
+
+    let (status, _, metrics) = h.call_raw(METRICS_TOKEN, "/metrics").await;
+    assert_eq!(status, StatusCode::OK);
+    let metrics = String::from_utf8(metrics).unwrap();
+    assert!(
+        metrics.contains("starmail_cells_by_image{image=\"mock\"} 3"),
+        "{metrics}"
+    );
+    assert!(metrics.contains("starmail_cell_upgrades{status=\"rolled_back\"} 2"));
+    assert!(metrics.contains("starmail_cell_upgrades{status=\"halted\"} 0"));
+    assert!(metrics.contains("starmail_cell_upgrade_rollback_failed_cells 0"));
+
+    worker.abort();
+    let _ = std::fs::remove_dir_all(&root);
 }
