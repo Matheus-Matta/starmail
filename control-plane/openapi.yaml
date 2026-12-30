@@ -893,6 +893,62 @@ paths:
                   data: { $ref: '#/components/schemas/LoginDiscovery' }
         '400': { description: 'Neither or both of `domain` and `email`, or not a domain' }
         '404': { description: No active tenant signs in with this domain }
+  /v1/tenants/{tenantId}/secret-notices:
+    get:
+      summary: Secrets the tenant must rotate after a derivation-root rotation
+      description: >-
+        Webhook endpoints whose signing secret, and live SCIM tokens that, were
+        issued under a root other than the current one. `reason` is
+        `previous_root` (works until the platform retires that root) or
+        `retired_root` (stopped working). Requires `read_tenant`, which shows
+        the counts; endpoints are listed only with `view_audit` and tokens
+        only with `manage_scim` (otherwise `null`). At most 100 of each.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: The notice
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      actionRequired: { type: boolean }
+                      rotation:
+                        type: object
+                        nullable: true
+                        properties:
+                          rotatedAt: { type: string, format: date-time }
+                      counts:
+                        type: object
+                        properties:
+                          webhookEndpoints: { type: integer }
+                          scimTokens: { type: integer }
+                      webhookEndpoints:
+                        type: array
+                        nullable: true
+                        items:
+                          type: object
+                          properties:
+                            id: { type: string, format: uuid }
+                            url: { type: string }
+                            description: { type: string, nullable: true }
+                            reason: { type: string, enum: [previous_root, retired_root] }
+                      scimTokens:
+                        type: array
+                        nullable: true
+                        items:
+                          type: object
+                          properties:
+                            id: { type: string, format: uuid }
+                            description: { type: string, nullable: true }
+                            expiresAt: { type: string, format: date-time }
+                            reason: { type: string, enum: [previous_root, retired_root] }
+        '403': { description: The actor may not read the tenant }
+        '404': { description: No such tenant }
   /v1/tenants/{tenantId}/scim-tokens:
     get:
       summary: List the tenant's SCIM tokens
@@ -1127,6 +1183,9 @@ paths:
         as previous. Webhook secrets and SCIM tokens issued under the previous
         root keep working until it is retired; new ones use the new root. Every
         process loads the new root within 30 seconds. One rotation at a time.
+        Each live tenant holding such secrets gets a `secrets.rotation_required`
+        audit event (delivered to its webhooks) naming them, and sees them in
+        `GET /v1/tenants/{tenantId}/secret-notices`.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       responses:
@@ -1142,6 +1201,7 @@ paths:
                     properties:
                       currentRootId: { type: string }
                       previousRootId: { type: string }
+                      tenantsNotified: { type: integer, description: Tenants told to rotate secrets }
         '403': { description: Not a platform administrator }
         '409': { description: 'A rotation is in progress (`root_rotation_in_progress`): retire the previous root first' }
   /v1/platform/keys/root/retire:
@@ -1153,7 +1213,8 @@ paths:
         webhook endpoints or live SCIM tokens still depend on it
         (`root_has_dependents`, with `details.dependents`), unless `force` is
         set: then those tokens stop working and those endpoints' deliveries
-        fail until their secret is rotated.
+        fail until their secret is rotated, and each tenant concerned gets a
+        `secrets.invalidated` audit event naming them.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1179,6 +1240,7 @@ paths:
                       currentRootId: { type: string }
                       retiredRootId: { type: string }
                       dependents: { $ref: '#/components/schemas/RootDependents' }
+                      tenantsNotified: { type: integer, description: Tenants told what stopped working (forced retirement) }
         '403': { description: Not a platform administrator }
         '409': { description: 'No rotation in progress (`no_previous_root`), still settling, or dependents remain' }
   /v1/platform/cell-images:

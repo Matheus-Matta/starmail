@@ -9087,3 +9087,199 @@ async fn cell_hosts_report_their_network_guard() {
     worker.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+async fn secret_notices(h: &Harness, token: &str, tenant: &str) -> (StatusCode, Value) {
+    h.call(
+        Some(token),
+        "GET",
+        &format!("/v1/tenants/{tenant}/secret-notices"),
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn tenants_are_told_which_secrets_to_rotate() {
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let (receiver, base) = Receiver::start().await;
+    let worker = h.spawn_worker("notice-worker");
+    let acme = h.create_tenant("tenant-notice-acme", "notice-acme").await;
+    let beta = h.create_tenant("tenant-notice-beta", "notice-beta").await;
+    h.wait_tenant(&acme, "active").await;
+    h.wait_tenant(&beta, "active").await;
+    h.wait_idle(&acme).await;
+    keys::load_root(&h.pool, h.secrets.clone()).await.unwrap();
+    h.bind("oidc|acme-admin", &acme, "tenant_admin").await;
+    h.bind("oidc|acme-operator", &acme, "tenant_operator").await;
+
+    let (status, hook) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{acme}/webhooks"),
+            Some("notice-hook"),
+            Some(json!({"url": format!("{base}/hook"), "eventTypes": ["secrets.*"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{hook}");
+    let secret = hook["secret"].as_str().unwrap().to_owned();
+    let hook_id = hook["data"]["id"].as_str().unwrap().to_owned();
+    let (status, scim) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{acme}/scim-tokens"),
+            Some("notice-scim"),
+            Some(json!({"description": "IdP", "expiresInDays": 30})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{scim}");
+    let token_id = scim["data"]["id"].as_str().unwrap().to_owned();
+
+    // Nothing to do before a rotation.
+    let (status, body) = secret_notices(&h, ACME_ADMIN, &acme).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["actionRequired"], false, "{body}");
+    assert!(body["data"]["rotation"].is_null());
+    assert_eq!(body["data"]["webhookEndpoints"], json!([]));
+    assert_eq!(body["data"]["scimTokens"], json!([]));
+
+    // A rotation tells the tenants that depend on the old root, and no other.
+    let (status, rotated) = h
+        .admin(
+            "POST",
+            "/v1/platform/keys/root/rotate",
+            Some("notice-rotate"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    assert_eq!(rotated["data"]["tenantsNotified"], 1, "{rotated}");
+    let r0 = rotated["data"]["previousRootId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (received, event) = receiver
+        .wait_event("/hook", "secrets.rotation_required")
+        .await;
+    assert!(
+        verify_signature(&received, &secret),
+        "signed with the secret the tenant still holds"
+    );
+    assert_eq!(event["tenantId"], acme.as_str());
+    assert_eq!(event["resource"]["id"], r0.as_str());
+    assert_eq!(event["data"]["webhookEndpointIds"], json!([hook_id]));
+    assert_eq!(event["data"]["scimTokenIds"], json!([token_id]));
+    assert_eq!(event["data"]["webhookEndpoints"], 1);
+    assert_eq!(
+        event["data"]["notice"],
+        format!("/v1/tenants/{acme}/secret-notices")
+    );
+    let beta_told: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE tenant_id = $1::uuid AND action LIKE 'secrets.%'",
+    )
+    .bind(&beta)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(beta_told, 0);
+
+    // The console's notice: everything to a tenant administrator, counts
+    // only to an operator, nothing to another tenant's actor.
+    let (status, body) = secret_notices(&h, ACME_ADMIN, &acme).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let data = &body["data"];
+    assert_eq!(data["actionRequired"], true, "{body}");
+    assert!(data["rotation"]["rotatedAt"].is_string());
+    assert_eq!(data["webhookEndpoints"][0]["id"], hook_id.as_str());
+    assert_eq!(data["webhookEndpoints"][0]["reason"], "previous_root");
+    assert_eq!(data["scimTokens"][0]["id"], token_id.as_str());
+    assert_eq!(data["scimTokens"][0]["reason"], "previous_root");
+    let (status, body) = secret_notices(&h, ACME_OPERATOR, &acme).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["counts"],
+        json!({"webhookEndpoints": 1, "scimTokens": 1})
+    );
+    assert!(body["data"]["webhookEndpoints"].is_null(), "{body}");
+    assert!(body["data"]["scimTokens"].is_null());
+    let (status, _) = secret_notices(&h, BETA_AUDITOR, &acme).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, body) = secret_notices(&h, ADMIN, &beta).await;
+    assert_eq!(body["data"]["actionRequired"], false, "{body}");
+
+    // Rotating the webhook secret clears it from the notice.
+    let version = h
+        .version(&format!("/v1/tenants/{acme}/webhooks/{hook_id}"))
+        .await;
+    let (status, moved) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("/v1/tenants/{acme}/webhooks/{hook_id}/rotate-secret"),
+            Some("notice-hook-rotate"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let secret_2 = moved["secret"].as_str().unwrap().to_owned();
+    let (_, body) = secret_notices(&h, ACME_ADMIN, &acme).await;
+    assert_eq!(body["data"]["webhookEndpoints"], json!([]), "{body}");
+    assert_eq!(body["data"]["counts"]["scimTokens"], 1);
+
+    // A forced retirement tells the tenant what stopped working.
+    sqlx::query(
+        "UPDATE platform_secrets SET created_at = now() - interval '1 hour'
+         WHERE purpose = 'derivation_root'",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (status, retired) = h
+        .admin(
+            "POST",
+            "/v1/platform/keys/root/retire",
+            Some("notice-retire"),
+            Some(json!({"force": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{retired}");
+    assert_eq!(retired["data"]["tenantsNotified"], 1, "{retired}");
+    let (received, event) = receiver.wait_event("/hook", "secrets.invalidated").await;
+    assert!(verify_signature(&received, &secret_2));
+    assert_eq!(event["data"]["scimTokenIds"], json!([token_id]));
+    assert_eq!(event["data"]["webhookEndpointIds"], json!([]));
+    let (_, body) = secret_notices(&h, ACME_ADMIN, &acme).await;
+    assert_eq!(body["data"]["actionRequired"], true, "{body}");
+    assert!(body["data"]["rotation"].is_null());
+    assert_eq!(body["data"]["scimTokens"][0]["reason"], "retired_root");
+
+    // Revoking the token leaves nothing to do.
+    let (status, _) = h
+        .call(
+            Some(ADMIN),
+            "DELETE",
+            &format!("/v1/tenants/{acme}/scim-tokens/{token_id}"),
+            Some("notice-scim-revoke"),
+            Some(1),
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{status}");
+    let (_, body) = secret_notices(&h, ACME_ADMIN, &acme).await;
+    assert_eq!(body["data"]["actionRequired"], false, "{body}");
+
+    // The platform audit counts the tenants told.
+    let told: Vec<Value> = sqlx::query_scalar(
+        "SELECT metadata->'tenantsNotified' FROM audit_events
+         WHERE action LIKE 'platform.root_%' ORDER BY created_at",
+    )
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(told, [json!(1), json!(1)]);
+    worker.abort();
+}

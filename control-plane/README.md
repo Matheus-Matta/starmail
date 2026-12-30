@@ -386,6 +386,28 @@ rotates the secret. One rotation runs at a time: retire the previous root
 before rotating again. Both steps are audited (`platform.root_rotated`,
 `platform.root_retired`).
 
+Tenants are told what to rotate:
+
+- At rotation, every live tenant holding webhook secrets or live SCIM tokens
+  issued under the previous root gets a `secrets.rotation_required` audit
+  event. Its `data` names them (`webhookEndpointIds`, `scimTokenIds`, at most
+  100 each, with counts) and points at the notice. Like any tenant audit
+  event it reaches the tenant's webhooks subscribed to `secrets.*`, signed
+  with the secret the endpoint still holds.
+- A forced retirement sends `secrets.invalidated` the same way, naming what
+  stopped working. An endpoint whose own secret stopped working may still
+  receive it, signed with its old secret, while the worker has not reloaded
+  the roots (up to 30 s); its later deliveries fail. The console still shows
+  it.
+- `GET /v1/tenants/{tenantId}/secret-notices` lists what is not under the
+  current root, each with `reason` `previous_root` (works until retirement)
+  or `retired_root` (stopped). `read_tenant` sees the counts; endpoints are
+  listed with `view_audit`, tokens with `manage_scim`. The console shows it
+  as a banner above the tenant's tabs, with links to the webhook and SCIM
+  tabs, until nothing is left.
+- The rotation and retirement responses, and their platform audit events,
+  report `tenantsNotified`.
+
 Values sealed by releases before key ids (`v1.`) stay readable with any
 configured key and are re-sealed like the others. Backups are not
 rewritten: their data keys are re-sealed, and the files stay encrypted

@@ -40,6 +40,49 @@ async fn key_status(State(state): State<AppState>, actor: Actor) -> Result<Json<
     Ok(Json(json!({ "data": data })))
 }
 
+/// Tenant event: secrets issued under the previous root keep working until
+/// it is retired, and should be rotated before then.
+pub const ROTATION_REQUIRED: &str = "secrets.rotation_required";
+/// Tenant event: a forced retirement ended secrets issued under that root.
+pub const INVALIDATED: &str = "secrets.invalidated";
+
+/// Tells every live tenant with secrets issued under `root_id` which ones,
+/// in a tenant audit event: its webhooks receive it (as any audit event) and
+/// its console shows the notice (`GET /v1/tenants/{id}/secret-notices`).
+/// Returns how many tenants were told.
+async fn notify_tenants(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &Actor,
+    action: &str,
+    root_id: &str,
+    extra: Value,
+) -> Result<usize, ApiError> {
+    let tenants = keys::secrets_under(&mut **tx, root_id).await?;
+    for tenant in &tenants {
+        let mut metadata = json!({
+            "webhookEndpoints": tenant.webhook_endpoints.len(),
+            "scimTokens": tenant.scim_tokens.len(),
+            "webhookEndpointIds": tenant.webhook_endpoints.iter().take(keys::NOTICE_IDS).collect::<Vec<_>>(),
+            "scimTokenIds": tenant.scim_tokens.iter().take(keys::NOTICE_IDS).collect::<Vec<_>>(),
+            "notice": format!("/v1/tenants/{}/secret-notices", tenant.tenant_id),
+        });
+        if let (Some(target), Value::Object(fields)) = (metadata.as_object_mut(), &extra) {
+            target.extend(fields.clone());
+        }
+        insert_audit(
+            tx,
+            actor,
+            Some(tenant.tenant_id),
+            action,
+            "derivation_root",
+            root_id.to_owned(),
+            metadata,
+        )
+        .await?;
+    }
+    Ok(tenants.len())
+}
+
 fn rotation_error(error: RootRotationError) -> ApiError {
     match error {
         RootRotationError::InProgress => ApiError::conflict(
@@ -88,6 +131,14 @@ async fn rotate_root(
         .map_err(rotation_error)?;
     let root_id = crate::crypto::root_id(&root);
     let previous_id = crate::crypto::root_id(&previous);
+    let notified = notify_tenants(
+        &mut tx,
+        &actor,
+        ROTATION_REQUIRED,
+        &previous_id,
+        json!({"rotatedRootId": previous_id, "currentRootId": root_id}),
+    )
+    .await?;
     insert_audit(
         &mut tx,
         &actor,
@@ -95,10 +146,14 @@ async fn rotate_root(
         "platform.root_rotated",
         "derivation_root",
         root_id.clone(),
-        json!({"previousRootId": previous_id}),
+        json!({"previousRootId": previous_id, "tenantsNotified": notified}),
     )
     .await?;
-    let body = json!({"data": {"currentRootId": root_id, "previousRootId": previous_id}});
+    let body = json!({"data": {
+        "currentRootId": root_id,
+        "previousRootId": previous_id,
+        "tenantsNotified": notified,
+    }});
     key.finish(&mut tx, &actor, StatusCode::OK, &body).await?;
     tx.commit().await?;
     // This process at once; the others within keys::ROOT_REFRESH.
@@ -138,6 +193,16 @@ async fn retire_root(
         keys::retire_root(&mut tx, &state.secrets, request.force)
             .await
             .map_err(rotation_error)?;
+    // Only a forced retirement leaves anything behind: tell those tenants
+    // what stopped working.
+    let notified = notify_tenants(
+        &mut tx,
+        &actor,
+        INVALIDATED,
+        &retired_id,
+        json!({"retiredRootId": retired_id}),
+    )
+    .await?;
     insert_audit(
         &mut tx,
         &actor,
@@ -149,6 +214,7 @@ async fn retire_root(
             "force": request.force,
             "webhookEndpoints": dependents.webhook_endpoints,
             "scimTokens": dependents.scim_tokens,
+            "tenantsNotified": notified,
         }),
     )
     .await?;
@@ -156,6 +222,7 @@ async fn retire_root(
         "currentRootId": crate::crypto::root_id(&current),
         "retiredRootId": retired_id,
         "dependents": dependents,
+        "tenantsNotified": notified,
     }});
     key.finish(&mut tx, &actor, StatusCode::OK, &body).await?;
     tx.commit().await?;

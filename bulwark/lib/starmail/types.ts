@@ -297,6 +297,20 @@ export interface LegalHold {
   releaseReason: string | null;
 }
 
+/** Why a secret must be rotated: it works until the previous root is retired, or it already stopped. */
+export type SecretNoticeReason = 'previous_root' | 'retired_root';
+
+/** What the tenant must rotate after a root rotation (`GET /v1/tenants/{id}/secret-notices`). */
+export interface SecretNotices {
+  actionRequired: boolean;
+  rotation: { rotatedAt: string } | null;
+  counts: { webhookEndpoints: number; scimTokens: number };
+  /** Null when the actor may not see webhooks. */
+  webhookEndpoints: Array<{ id: string; url: string; description: string | null; reason: SecretNoticeReason }> | null;
+  /** Null when the actor may not manage SCIM. */
+  scimTokens: Array<{ id: string; description: string | null; expiresAt: string; reason: SecretNoticeReason }> | null;
+}
+
 export type AlertSeverity = 'critical' | 'warning' | 'info';
 
 /** An alert as the tenant sees it (`GET /v1/tenants/{id}/alerts`). */

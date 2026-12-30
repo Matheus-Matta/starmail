@@ -31,6 +31,13 @@ describe('controlPlaneRoute', () => {
       file: false,
     });
     expect(controlPlaneRoute('POST', ['tenants', TENANT, 'domains', OTHER, 'dns-records'], none)).toEqual({ ok: false, status: 405 });
+    expect(controlPlaneRoute('GET', ['tenants', TENANT, 'secret-notices'], none)).toEqual({
+      ok: true,
+      path: `/v1/tenants/${TENANT}/secret-notices`,
+      search: '',
+      file: false,
+    });
+    expect(controlPlaneRoute('POST', ['tenants', TENANT, 'secret-notices'], none)).toEqual({ ok: false, status: 405 });
   });
 
   it('refuses anything else', () => {

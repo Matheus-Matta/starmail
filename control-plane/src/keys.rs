@@ -469,6 +469,83 @@ pub async fn root_status(pool: &PgPool, secrets: &SecretBox) -> Result<RootStatu
     })
 }
 
+/// The stored root ids and, during a rotation, when it began: read from the
+/// database, so it is right even before this process reloads its roots.
+/// Before any root is stored (start-up stores one), this process's own.
+pub async fn root_ids(
+    pool: &PgPool,
+    secrets: &SecretBox,
+) -> Result<(String, Option<String>, Option<DateTime<Utc>>), KeyError> {
+    let stored: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM platform_secrets WHERE purpose = $1)")
+            .bind(ROOT_PURPOSE)
+            .fetch_one(pool)
+            .await?;
+    if !stored {
+        return Ok((secrets.root_id(), secrets.previous_root_id(), None));
+    }
+    let stored = read_roots(pool, secrets).await?;
+    Ok((
+        crate::crypto::root_id(&stored.current),
+        stored.previous.as_ref().map(crate::crypto::root_id),
+        stored.rotated_at,
+    ))
+}
+
+/// At most this many ids of each kind are named per tenant in a notice.
+pub const NOTICE_IDS: usize = 100;
+
+/// One tenant's secrets issued under a root: webhook endpoints whose secret
+/// came from it and live SCIM tokens issued under it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TenantSecretsUnder {
+    pub tenant_id: Uuid,
+    pub webhook_endpoints: Vec<Uuid>,
+    pub scim_tokens: Vec<Uuid>,
+}
+
+/// Every live tenant with secrets issued under `root_id`, by tenant id.
+pub async fn secrets_under<'e, E>(
+    executor: E,
+    root_id: &str,
+) -> Result<Vec<TenantSecretsUnder>, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let rows = sqlx::query_as::<_, (Uuid, Vec<Uuid>, Vec<Uuid>)>(
+        r#"
+        SELECT uses.tenant_id,
+               COALESCE(array_agg(uses.id ORDER BY uses.id)
+                        FILTER (WHERE uses.kind = 'webhook'), '{}'),
+               COALESCE(array_agg(uses.id ORDER BY uses.id)
+                        FILTER (WHERE uses.kind = 'scim'), '{}')
+        FROM (
+            SELECT tenant_id, id, 'webhook' AS kind
+            FROM webhook_endpoints WHERE secret_root = $1
+            UNION ALL
+            SELECT tenant_id, id, 'scim' FROM scim_tokens
+            WHERE root_id = $1 AND revoked_at IS NULL AND expires_at > now()
+        ) AS uses
+        JOIN tenants ON tenants.id = uses.tenant_id
+        WHERE tenants.status <> 'deleted'
+        GROUP BY uses.tenant_id ORDER BY uses.tenant_id
+        "#,
+    )
+    .bind(root_id)
+    .fetch_all(executor)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(tenant_id, webhook_endpoints, scim_tokens)| TenantSecretsUnder {
+                tenant_id,
+                webhook_endpoints,
+                scim_tokens,
+            },
+        )
+        .collect())
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ResealReport {
     pub resealed: u64,

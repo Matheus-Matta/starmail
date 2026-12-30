@@ -94,10 +94,26 @@ pub async fn require_tenant(
     tenant_id: Uuid,
     permission: Permission,
 ) -> Result<(), ApiError> {
-    if actor.platform_admin {
-        return Ok(());
+    if tenant_allows(pool, actor, tenant_id, permission).await? {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "the actor does not have the required tenant permission",
+        ))
     }
+}
 
+/// Whether the actor holds `permission` on the tenant, without refusing:
+/// for responses that show more to actors allowed more.
+pub async fn tenant_allows(
+    pool: &PgPool,
+    actor: &Actor,
+    tenant_id: Uuid,
+    permission: Permission,
+) -> Result<bool, sqlx::Error> {
+    if actor.platform_admin {
+        return Ok(true);
+    }
     let roles = sqlx::query_scalar::<_, String>(
         "SELECT role FROM effective_role_bindings WHERE actor_id = $1 AND tenant_id = $2",
     )
@@ -105,14 +121,7 @@ pub async fn require_tenant(
     .bind(tenant_id)
     .fetch_all(pool)
     .await?;
-
-    if roles.iter().any(|role| role_allows(role, permission)) {
-        Ok(())
-    } else {
-        Err(ApiError::forbidden(
-            "the actor does not have the required tenant permission",
-        ))
-    }
+    Ok(roles.iter().any(|role| role_allows(role, permission)))
 }
 
 fn role_allows(role: &str, permission: Permission) -> bool {

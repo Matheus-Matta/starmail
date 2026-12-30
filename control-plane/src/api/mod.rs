@@ -21,6 +21,7 @@ mod migrations;
 mod platform_keys;
 mod scim;
 mod scim_tokens;
+mod secret_notices;
 mod sso;
 mod tenants;
 mod webhooks;
@@ -270,6 +271,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/v1", mail_policy::routes())
         .nest("/v1", login_discovery::routes())
         .nest("/v1", scim_tokens::routes())
+        .nest("/v1", secret_notices::routes())
         .nest("/v1", sso::routes())
         .nest("/v1", backups::routes())
         .nest("/v1", legal_holds::routes())

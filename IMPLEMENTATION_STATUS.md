@@ -2576,3 +2576,72 @@ Not covered yet:
 
 Remaining: per-host credentials (R10), the tenant notice of secrets to
 rotate (R3), external penetration test and licence review.
+
+## 2026-12-30 — Tenants told which secrets to rotate (R3)
+
+Delivered:
+
+- At a root rotation, every live tenant holding webhook secrets or live SCIM
+  tokens issued under the previous root gets a `secrets.rotation_required`
+  tenant audit event. Its `data` names them (`webhookEndpointIds`,
+  `scimTokenIds`, up to 100 each, and counts) and points at the notice. It
+  reaches the tenant's webhooks like any audit event (`secrets.*`), signed
+  with the secret the endpoint still holds, and shows in its audit log.
+- A forced retirement sends `secrets.invalidated` the same way, naming what
+  stopped working. Tenants with nothing under the root are not told.
+- `GET /v1/tenants/{tenantId}/secret-notices`: what is not under the current
+  root, each with `reason` `previous_root` or `retired_root`, and when the
+  rotation began. `read_tenant` sees the counts; endpoints are listed with
+  `view_audit`, tokens with `manage_scim`. Root ids are read from the
+  database, so a process that has not reloaded its roots answers correctly.
+- Rotation and retirement responses, and their platform audit events,
+  report `tenantsNotified`.
+- Console: a banner above the tenant's tabs while anything is listed
+  (amber; red once something stopped working), naming up to five of each
+  with what to do, and buttons to the webhook and SCIM tabs. English and
+  Portuguese. The console proxy allows the new route (GET only).
+- `rbac::tenant_allows`, a non-refusing permission check.
+- OpenAPI, control-plane README, THREAT_MODEL (R3 row).
+
+Validation:
+
+- 157 unit tests (new: `reason`) and `tests/routes.rs`; clippy clean; fmt.
+- Integration: 27 of 27, with the new
+  `tenants_are_told_which_secrets_to_rotate`. It covers:
+  - no notice before a rotation;
+  - the event to the affected tenant only, signed, naming the endpoint and
+    token;
+  - the notice in full for a tenant administrator, counts only for an
+    operator, 403 for another tenant's actor;
+  - a rotated secret leaving the notice;
+  - `secrets.invalidated` after a forced retirement, `retired_root` reasons;
+  - an empty notice once the token is revoked;
+  - `tenantsNotified` in the platform audit.
+- The first full run failed the isolation matrix: the new route answered
+  500 there, because that test never stores a root (start-up always does).
+  The notice now falls back to the process's roots when none is stored.
+- Console: 47 unit tests (route test extended), `tsc` and ESLint clean.
+- Live (API and worker as separate containers): `e2e_notice`, 22 of 22.
+  - Both endpoints and the token named in the event, signed with the
+    secret each endpoint held; the tenant without old secrets not told.
+  - An auditor saw the endpoints, not the tokens.
+  - After the forced retirement, the endpoint that had moved received
+    `secrets.invalidated` signed with its new secret.
+  - The first run expected the endpoint that had not moved to fail that
+    delivery at once. It was delivered: the worker had not reloaded the
+    roots yet (up to 30 s) and still signed with the old one. The check now
+    waits for the reload, and that endpoint's next delivery fails as
+    "retired".
+- Live through the console's server (`next dev`): `e2e_notice_console`,
+  6 of 6 (the notice through the proxy, other methods 405, cleared after
+  revocation, retirement without force then told no one). The first run
+  timed out while the dev server compiled the route.
+
+Not covered yet:
+
+- The banner itself was not rendered in a browser; its data path was.
+- Tenants must still act; there are no e-mail reminders and no deadline
+  that forces retirement on its own.
+
+Remaining: per-host credentials (R10), external penetration test and
+licence review.

@@ -20,6 +20,7 @@ import { BackupsTab } from './backups-tab';
 import { MailPolicySection } from './mail-policy';
 import { SsoSection } from './sso';
 import { TenantAlerts } from './alerts';
+import { SecretNoticesBanner } from './secret-notices';
 
 type Tab = 'overview' | 'domains' | 'mailboxes' | 'migrations' | 'access' | 'jobs' | 'audit' | 'webhooks' | 'scim' | 'backups';
 
@@ -121,6 +122,7 @@ export function TenantView({
       {tenant ? (
         <>
           <BreakGlassBanner identity={identity} tenantId={tenantId} onEnded={accessChanged} />
+          <SecretNoticesBanner identity={identity} tenantId={tenantId} onOpen={onTab} />
           <nav className="flex flex-wrap gap-1 border-b border-border" role="tablist">
             {tabs.map((entry) => (
               <button
