@@ -274,6 +274,7 @@ impl Worker {
         crate::placement::HostReport::read(
             self.netguard_status.as_deref(),
             self.provisioner.cell_resolvers(),
+            self.secrets.holds_master_key(),
         )
     }
 
@@ -451,6 +452,26 @@ impl Worker {
         match scoped {
             Some(host) if host == self.cell_host => {
                 info!(cell_host = %host, "host-scoped worker: database role checked");
+                if self.secrets.holds_master_key() {
+                    warn!(
+                        cell_host = %host,
+                        "this host's worker holds the master key: issue the host a sealing key \
+                         (POST /v1/platform/cell-hosts/{{host}}/sealing-key) and start it with \
+                         STARMAIL_HOST_SEALING_KEY instead"
+                    );
+                    return Ok(());
+                }
+                let issued: Option<String> =
+                    sqlx::query_scalar("SELECT starmail_host_sealing_key_id()")
+                        .fetch_one(&self.pool)
+                        .await?;
+                if issued.as_deref() != Some(self.secrets.key_id()) {
+                    return Err(WorkerRunError::HostSealingKey {
+                        host,
+                        issued: issued.is_some(),
+                    });
+                }
+                info!(cell_host = %host, "host sealing key checked; no master key held");
                 Ok(())
             }
             other => Err(WorkerRunError::HostScope {
@@ -475,6 +496,19 @@ impl Worker {
             .await?;
         if !held {
             return Ok(());
+        }
+        // Hosts without the master key reach their tenants' data keys only
+        // through grants: kept current on every check, so a cell placed or
+        // moved there waits seconds, not an interval.
+        match crate::keys::sync_grants(&self.pool, &self.secrets).await {
+            Ok(report) if report.granted > 0 => {
+                // Values still under the master key would not open there.
+                if let Err(error) = crate::keys::reseal_all(&self.pool, &self.secrets).await {
+                    warn!(%error, "re-sealing under tenant data keys failed");
+                }
+            }
+            Ok(_) => {}
+            Err(error) => warn!(%error, "tenant data key grants could not be updated"),
         }
         if self.due("expiry", RECOVERY_INTERVAL).await? {
             // Expired access already grants nothing; this removes it and
@@ -829,6 +863,11 @@ impl Worker {
                   -- The tenant's host, or the one the job names; a tenant
                   -- not placed yet goes to the first worker to claim it.
                   AND COALESCE(j.cell_host, t.cell_host, $4) = $4
+                  -- Without the master key, only tenants whose data key
+                  -- this host was granted.
+                  AND (NOT $5 OR EXISTS (
+                      SELECT 1 FROM tenant_key_grants g
+                      WHERE g.tenant_id = j.tenant_id AND g.host = $4))
                   AND (
                       j.kind = ANY($3)
                       OR NOT EXISTS (
@@ -855,6 +894,7 @@ impl Worker {
         .bind(&kinds)
         .bind(&unordered)
         .bind(&self.cell_host)
+        .bind(!self.secrets.holds_master_key())
         .fetch_optional(&self.pool)
         .await
     }
@@ -862,6 +902,14 @@ impl Worker {
     async fn process(&self, job: &ClaimedJob) -> Result<(), WorkerError> {
         if self.provisioner.is_disabled() {
             return Err(WorkerError::ProvisionerDisabled);
+        }
+        // The tenant's data key, for every value the job seals or opens. A
+        // host's worker claims only tenants it has a grant for; one
+        // dropped meanwhile defers the job.
+        if !crate::keys::ensure_tenant_key(&self.pool, &self.secrets, job.tenant_id).await?
+            && !self.secrets.holds_master_key()
+        {
+            return Err(WorkerError::DependencyNotReady);
         }
         match job.kind.as_str() {
             "provision_tenant" => self.provision_tenant(job).await,
@@ -3336,6 +3384,8 @@ enum WorkerError {
     CellAdmin(#[from] CellAdminError),
     #[error("secret handling failed: {0}")]
     Crypto(#[from] CryptoError),
+    #[error("tenant data key: {0}")]
+    TenantKey(#[from] crate::keys::KeyError),
     #[error("{0}")]
     Dns(#[from] DnsError),
     #[error("backups are not configured: set STARMAIL_BACKUP_DIR on the worker")]
@@ -3388,6 +3438,11 @@ pub enum WorkerRunError {
         expected: String,
         found: Option<String>,
     },
+    #[error(
+        "STARMAIL_HOST_SEALING_KEY is not host {host}'s current sealing key{}: issue one with POST /v1/platform/cell-hosts/{host}/sealing-key and start the worker with it",
+        if *issued { " (a newer one was issued)" } else { " (none was issued)" }
+    )]
+    HostSealingKey { host: String, issued: bool },
 }
 
 /// Drops rate-limit buckets that are full again (indistinguishable from

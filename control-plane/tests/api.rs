@@ -441,12 +441,15 @@ async fn two_tenants_are_provisioned_and_fully_isolated() {
     .unwrap();
     assert_eq!(unwiped, 0);
     let secrets = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM tenant_secrets WHERE purpose = 'cell_admin' AND sealed LIKE 'v2.%'",
+        "SELECT count(*) FROM tenant_secrets WHERE purpose = 'cell_admin' AND sealed LIKE 't1.%'",
     )
     .fetch_one(&h.pool)
     .await
     .unwrap();
-    assert_eq!(secrets, 2, "each tenant has its own sealed cell credential");
+    assert_eq!(
+        secrets, 2,
+        "each tenant has its own cell credential, sealed under its data key"
+    );
 
     h.bind("oidc|acme-operator", &acme, "tenant_operator").await;
     h.bind("oidc|beta-auditor", &beta, "tenant_auditor").await;
@@ -3482,7 +3485,7 @@ async fn backups_restores_and_legal_holds() {
         !String::from_utf8_lossy(&file).contains("mock cell data"),
         "the archive is encrypted"
     );
-    assert!(sealed.starts_with("v2."));
+    assert!(sealed.starts_with("t1."), "under the tenant's data key");
     assert_eq!(backup["location"], "local");
     assert_eq!(backup["online"], false, "a stopped-cell copy");
     assert!(
@@ -6472,10 +6475,14 @@ async fn master_key_rotation_reseals_and_keeps_integrations() {
     .fetch_one(&h.pool)
     .await
     .unwrap();
+    assert_eq!(old.sealed_by(&cell_admin), SealedBy::TenantKey);
     let admin_password = old.open(tenant, "cell_admin", &cell_admin).unwrap();
+    // Sealed under the master key itself, as before data keys and key ids.
     let legacy = format!(
         "v1.{}",
-        old.seal(tenant, "cell_admin", &admin_password)
+        SecretBox::from_hex(MASTER_KEY)
+            .unwrap()
+            .seal(tenant, "cell_admin", &admin_password)
             .unwrap()
             .rsplit_once('.')
             .unwrap()
@@ -6502,9 +6509,12 @@ async fn master_key_rotation_reseals_and_keeps_integrations() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, body) = h.admin("GET", "/v1/platform/keys", None, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // The root and the tenant's data key under the master key, the queued
+    // password under the data key, the legacy value.
     assert_eq!(body["data"]["currentKeyId"], old.key_id());
-    assert_eq!(body["data"]["total"], 3, "{body}");
-    assert_eq!(body["data"]["current"], 2);
+    assert_eq!(body["data"]["total"], 4, "{body}");
+    assert_eq!(body["data"]["current"], 3);
+    assert_eq!(body["data"]["tenantKeyed"], 1);
     assert_eq!(body["data"]["legacy"], 1);
     assert_eq!(body["data"]["previousKeysRetirable"], false);
     assert!(!body.to_string().contains(MASTER_KEY));
@@ -6519,12 +6529,15 @@ async fn master_key_rotation_reseals_and_keeps_integrations() {
     );
     let rotated = keys::load_root(&h.pool, rotated).await.unwrap();
     let status = keys::status(&h.pool, &rotated).await.unwrap();
-    assert_eq!((status.total, status.current, status.legacy), (3, 0, 1));
+    // Values under the data key need no re-sealing.
+    assert_eq!((status.total, status.current, status.legacy), (4, 1, 1));
     assert_eq!(status.previous.len(), 1);
     assert_eq!(status.previous[0].key_id, old.key_id());
     assert_eq!(status.previous[0].count, 2);
     assert!(!status.previous_keys_retirable);
 
+    // The root and the data key re-sealed; the legacy value moved to the
+    // data key.
     let report = keys::reseal_all(&h.pool, &rotated).await.unwrap();
     assert_eq!((report.resealed, report.unreadable), (3, 0));
     assert_eq!(
@@ -6533,7 +6546,10 @@ async fn master_key_rotation_reseals_and_keeps_integrations() {
         "nothing left to do"
     );
     let status = keys::status(&h.pool, &rotated).await.unwrap();
-    assert_eq!((status.total, status.current), (3, 3));
+    assert_eq!(
+        (status.total, status.current, status.tenant_keyed),
+        (4, 4, 2)
+    );
     assert!(status.previous_keys_retirable);
 
     // The old key can go: the new one alone opens everything, and every
@@ -6548,7 +6564,12 @@ async fn master_key_rotation_reseals_and_keeps_integrations() {
     .fetch_one(&h.pool)
     .await
     .unwrap();
-    assert_eq!(new_only.sealed_by(&cell_admin), SealedBy::Current);
+    assert_eq!(new_only.sealed_by(&cell_admin), SealedBy::TenantKey);
+    assert!(
+        keys::ensure_tenant_key(&h.pool, &new_only, tenant)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         new_only.open(tenant, "cell_admin", &cell_admin).unwrap(),
         admin_password
@@ -7172,6 +7193,8 @@ async fn every_operation_is_isolated_between_tenants() {
         ("PATCH", "/v1/platform/cell-hosts/{host}"),
         ("DELETE", "/v1/platform/cell-hosts/{host}"),
         ("POST", "/v1/platform/cell-hosts/{host}/drain"),
+        ("POST", "/v1/platform/cell-hosts/{host}/sealing-key"),
+        ("DELETE", "/v1/platform/cell-hosts/{host}/sealing-key"),
         ("GET", "/v1/jobs"),
         ("GET", "/v1/me"),
         ("GET", "/v1/audit-events"),
@@ -9020,6 +9043,7 @@ async fn cell_hosts_report_their_network_guard() {
     let report = |guard: Option<GuardStatus>, cells: Option<&[&str]>| HostReport {
         guard,
         cell_resolvers: cells.map(|cells| cells.iter().map(|c| (*c).to_owned()).collect()),
+        holds_master_key: true,
     };
     for (host, report) in [
         (
@@ -9530,11 +9554,12 @@ async fn host_scoped_workers_see_only_their_hosts_tenants() {
     .await
     .expect_err("a job for another host's tenant");
     assert!(error.to_string().contains("row-level security"), "{error}");
+    // A host's state is the platform's to set, on any host row.
     let error = sqlx::query("UPDATE cell_hosts SET state = 'cordoned' WHERE id = 'host-a'")
         .execute(&scoped)
         .await
-        .map(|done| done.rows_affected());
-    assert_eq!(error.unwrap(), 0, "another host's row is read-only");
+        .expect_err("another host's state");
+    assert!(error.to_string().contains("permission denied"), "{error}");
     let error = sqlx::query(
         "INSERT INTO worker_task_runs (task, last_run_at, last_worker) VALUES ('expiry', now(), 'x')",
     )
@@ -9649,6 +9674,497 @@ async fn host_scoped_workers_see_only_their_hosts_tenants() {
 
     fleet.abort();
     scoped_worker.abort();
+    scoped.close().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A host issued a sealing key runs its worker without the master key: the
+/// tenant values it needs are sealed under their tenants' data keys, which
+/// it opens through grants made only for the tenants it may see. Grants
+/// follow moves, and revoking the key takes them away.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn sealed_hosts_hold_no_master_key() {
+    use sqlx::postgres::PgConnectOptions;
+    use starmail_control_plane::backup::BackupStore;
+    use std::str::FromStr;
+
+    const ROLE: &str = "starmail_it_host_b";
+    const PASSWORD: &str = "it-host-b-password-0000";
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    keys::load_root(&h.pool, h.secrets.clone()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DO $$ BEGIN
+           IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{ROLE}') THEN
+             CREATE ROLE {ROLE} LOGIN IN ROLE starmail_cell_host;
+           END IF;
+         END $$"
+    )))
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER ROLE {ROLE} PASSWORD '{PASSWORD}'"
+    )))
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let database = sqlx::query_scalar::<_, String>("SELECT current_database()")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT CONNECT ON DATABASE {database} TO {ROLE}"
+    )))
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO cell_hosts (id) VALUES ('host-a'), ('host-b')")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO cell_host_roles (role, host) VALUES ($1, 'host-b')")
+        .bind(ROLE)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let options = PgConnectOptions::from_str(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .unwrap()
+        .username(ROLE)
+        .password(PASSWORD);
+    let scoped = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let host_b_worker = |secrets: SecretBox| {
+        Worker::new(
+            scoped.clone(),
+            "host-b-sealed".to_owned(),
+            Duration::from_millis(10),
+            3,
+            Provisioner::Mock,
+            secrets.with_root(&[7; 32]),
+            DomainVerifier::AcceptAll,
+        )
+        .with_cell_host("host-b")
+        .with_host_scope(true)
+        .with_usage_interval(Duration::from_secs(3600))
+    };
+    const STRANGER: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee";
+
+    // No key issued yet: a worker with a sealing key refuses to start.
+    let refused = host_b_worker(
+        SecretBox::from_hex(STRANGER)
+            .unwrap()
+            .with_host_grants("host-b"),
+    )
+    .run()
+    .await;
+    assert!(
+        matches!(
+            refused,
+            Err(
+                starmail_control_plane::worker::WorkerRunError::HostSealingKey {
+                    issued: false,
+                    ..
+                }
+            )
+        ),
+        "{refused:?}"
+    );
+
+    // A tenant value sealed under the master key before data keys existed.
+    // (host-b counts as online: its worker starts below.)
+    sqlx::query("UPDATE cell_hosts SET last_seen_at = now() WHERE id = 'host-b'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, body) = h
+        .admin(
+            "POST",
+            "/v1/tenants",
+            Some("sealed-b"),
+            Some(json!({"slug": "sealed-b", "displayName": "B", "cellHost": "host-b"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let on_b = body["data"]["id"].as_str().unwrap().to_owned();
+    let on_b_id = Uuid::parse_str(&on_b).unwrap();
+    // (A queued job's mailbox password, the job not due for a day and
+    // queued after the tenant's other work.)
+    let legacy = SecretBox::from_hex(MASTER_KEY)
+        .unwrap()
+        .seal(on_b_id, "mailbox_password", b"from before")
+        .unwrap();
+    assert!(legacy.starts_with("v2."));
+    let legacy_job = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO jobs (id, tenant_id, kind, status, available_at, created_at, payload)
+         VALUES ($1, $2, 'mailbox.provision', 'pending', now() + interval '1 day',
+                 now() + interval '1 day', jsonb_build_object('sealedPassword', $3::text))",
+    )
+    .bind(legacy_job)
+    .bind(on_b_id)
+    .bind(&legacy)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+
+    // Issue host-b a key: shown once, never listed.
+    let (status, body) = h
+        .admin(
+            "POST",
+            "/v1/platform/cell-hosts/host-b/sealing-key",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let first_key = body["data"]["key"].as_str().unwrap().to_owned();
+    assert_eq!(body["data"]["generation"], 1);
+    let (_, body) = h
+        .admin(
+            "POST",
+            "/v1/platform/cell-hosts/host-b/sealing-key",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(body["data"]["generation"], 2, "issued again: a new key");
+    let host_key = body["data"]["key"].as_str().unwrap().to_owned();
+    assert_ne!(first_key, host_key);
+    let (_, listed) = h
+        .admin("GET", "/v1/platform/cell-hosts/host-b", None, None)
+        .await;
+    assert_eq!(listed["data"]["sealingKeyGeneration"], 2, "{listed}");
+    assert!(!listed.to_string().contains(&host_key));
+    let refused = host_b_worker(
+        SecretBox::from_hex(&first_key)
+            .unwrap()
+            .with_host_grants("host-b"),
+    )
+    .run()
+    .await;
+    assert!(
+        matches!(
+            refused,
+            Err(
+                starmail_control_plane::worker::WorkerRunError::HostSealingKey { issued: true, .. }
+            )
+        ),
+        "the replaced key: {refused:?}"
+    );
+
+    let root = std::env::temp_dir().join(format!("starmail-it-sealed-{}", Uuid::now_v7().simple()));
+    let store = BackupStore::new(&root);
+    let fleet = {
+        let worker = h
+            .worker("host-a-fleet")
+            .with_cell_host("host-a")
+            .with_backup_store(Some(store.clone()))
+            .with_shared_backups(true)
+            .with_usage_interval(Duration::from_secs(3600));
+        tokio::spawn(async move {
+            let _ = worker.run().await;
+        })
+    };
+    let host_box = SecretBox::from_hex(&host_key)
+        .unwrap()
+        .with_host_grants("host-b");
+    assert!(!host_box.holds_master_key());
+    let sealed_worker = {
+        let worker = host_b_worker(host_box.clone())
+            .with_backup_store(Some(store.clone()))
+            .with_shared_backups(true);
+        tokio::spawn(async move {
+            let _ = worker.run().await;
+        })
+    };
+
+    // The sealed host provisions its tenant: cell keys, admin password and
+    // mailbox password all under the tenant's data key.
+    h.wait_tenant(&on_b, "active").await;
+    assert_eq!(
+        audit_actor(&h, &on_b, "tenant.provisioned")
+            .await
+            .as_deref(),
+        Some("system:host-b-sealed")
+    );
+    let domain_b = h.create_domain(&on_b, "sealed-b.example").await;
+    h.wait_for(
+        "host-b's domain to be active",
+        "SELECT EXISTS (SELECT 1 FROM domains WHERE id = $1::uuid AND status = 'active')",
+        &domain_b,
+    )
+    .await;
+    let (status, body) = h.create_mailbox(&on_b, &domain_b, "alice").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    h.wait_mailbox(body["data"]["id"].as_str().unwrap(), "active")
+        .await;
+    let under_master: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tenant_secrets WHERE tenant_id = $1 AND left(sealed, 3) <> 't1.'",
+    )
+    .bind(on_b_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(under_master, 0);
+    h.wait_for(
+        "the earlier value moved to the data key",
+        "SELECT left(payload->>'sealedPassword', 3) = 't1.' FROM jobs WHERE id = $1::uuid",
+        &legacy_job.to_string(),
+    )
+    .await;
+    assert!(
+        keys::ensure_tenant_key(&scoped, &host_box, on_b_id)
+            .await
+            .unwrap()
+    );
+    let moved: String =
+        sqlx::query_scalar("SELECT payload->>'sealedPassword' FROM jobs WHERE id = $1")
+            .bind(legacy_job)
+            .fetch_one(&scoped)
+            .await
+            .unwrap();
+    assert_eq!(
+        host_box.open(on_b_id, "mailbox_password", &moved).unwrap(),
+        b"from before"
+    );
+
+    // A tenant on host-a: no grant for host-b, and its values do not open
+    // there even if copied over.
+    let (status, body) = h
+        .admin(
+            "POST",
+            "/v1/tenants",
+            Some("sealed-a"),
+            Some(json!({"slug": "sealed-a", "displayName": "A", "cellHost": "host-a"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let on_a = body["data"]["id"].as_str().unwrap().to_owned();
+    let on_a_id = Uuid::parse_str(&on_a).unwrap();
+    h.wait_tenant(&on_a, "active").await;
+    assert!(
+        !keys::ensure_tenant_key(&scoped, &host_box, on_a_id)
+            .await
+            .unwrap()
+    );
+    let a_admin: String = sqlx::query_scalar(
+        "SELECT sealed FROM tenant_secrets WHERE tenant_id = $1 AND purpose = 'cell_admin'",
+    )
+    .bind(on_a_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(a_admin.starts_with("t1."));
+    assert!(host_box.open(on_a_id, "cell_admin", &a_admin).is_err());
+    assert!(host_box.open(on_b_id, "cell_admin", &a_admin).is_err());
+
+    // What the host role may read: its own grants, its tenants' data keys
+    // under the master key (which it cannot open), no host keys; its host
+    // row's settings are not its own.
+    let grants: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT tenant_id, host FROM tenant_key_grants")
+            .fetch_all(&scoped)
+            .await
+            .unwrap();
+    assert_eq!(grants, vec![(on_b_id, "host-b".to_owned())]);
+    let (tenant_key_of, sealed_key): (Uuid, String) =
+        sqlx::query_as("SELECT tenant_id, sealed FROM tenant_keys")
+            .fetch_one(&scoped)
+            .await
+            .unwrap();
+    assert_eq!(tenant_key_of, on_b_id, "only its own tenant's");
+    assert!(
+        host_box
+            .open(
+                on_b_id,
+                starmail_control_plane::crypto::TENANT_KEY_PURPOSE,
+                &sealed_key
+            )
+            .is_err(),
+        "sealed under the master key"
+    );
+    let error = sqlx::query("SELECT 1 FROM cell_host_sealing_keys LIMIT 1")
+        .fetch_optional(&scoped)
+        .await
+        .expect_err("the hosts' keys");
+    assert!(error.to_string().contains("permission denied"), "{error}");
+    let error = sqlx::query("UPDATE cell_hosts SET relay_fingerprint = NULL WHERE id = 'host-b'")
+        .execute(&scoped)
+        .await
+        .expect_err("its relay credential is the platform's to set");
+    assert!(error.to_string().contains("permission denied"), "{error}");
+    let error = sqlx::query("SELECT * FROM starmail_tenants_of_host('host-a')")
+        .fetch_all(&scoped)
+        .await
+        .expect_err("other hosts' tenants");
+    assert!(error.to_string().contains("permission denied"), "{error}");
+
+    // Moving host-a's tenant to host-b grants its key there; moving it back
+    // and the work aging out takes the grant away again.
+    let version = h.version(&format!("/v1/tenants/{on_a}")).await;
+    let (status, body) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("/v1/tenants/{on_a}/move"),
+            Some("sealed-move"),
+            Some(version),
+            Some(json!({"cellHost": "host-b"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    h.wait_for(
+        "the moved cell to run on host-b",
+        r#"SELECT EXISTS (SELECT 1 FROM tenants t JOIN cells c ON c.tenant_id = t.id
+           WHERE t.id = $1::uuid AND t.cell_host = 'host-b' AND t.cell_host_previous IS NULL
+             AND c.status = 'ready')"#,
+        &on_a,
+    )
+    .await;
+    assert_eq!(
+        audit_actor(&h, &on_a, "tenant.moved").await.as_deref(),
+        Some("system:host-b-sealed")
+    );
+    h.wait_idle(&on_a).await;
+    let version = h.version(&format!("/v1/tenants/{on_a}")).await;
+    let (status, body) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("/v1/tenants/{on_a}/move"),
+            Some("sealed-move-back"),
+            Some(version),
+            Some(json!({"cellHost": "host-a"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    h.wait_for(
+        "the cell back on host-a, released on host-b",
+        r#"SELECT EXISTS (SELECT 1 FROM tenants t JOIN cells c ON c.tenant_id = t.id
+           WHERE t.id = $1::uuid AND t.cell_host = 'host-a' AND t.cell_host_previous IS NULL
+             AND c.status = 'ready')
+           AND (SELECT count(*) FROM audit_events WHERE tenant_id = $1::uuid
+                AND action = 'tenant.cell_released' AND actor_id = 'system:host-b-sealed') = 1"#,
+        &on_a,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE jobs SET updated_at = now() - interval '11 minutes'
+         WHERE tenant_id = $1::uuid AND cell_host = 'host-b'",
+    )
+    .bind(&on_a)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    h.wait_for(
+        "host-b's grant for the tenant to go",
+        "SELECT NOT EXISTS (SELECT 1 FROM tenant_key_grants WHERE tenant_id = $1::uuid AND host = 'host-b')",
+        &on_a,
+    )
+    .await;
+
+    // The listing, the key status and the metrics.
+    let (_, body) = h
+        .admin("GET", "/v1/platform/cell-hosts/host-b", None, None)
+        .await;
+    assert_eq!(body["data"]["holdsMasterKey"], false, "{body}");
+    assert_eq!(body["data"]["tenantKeyGrants"], 1);
+    let (_, body) = h
+        .admin("GET", "/v1/platform/cell-hosts/host-a", None, None)
+        .await;
+    assert_eq!(body["data"]["holdsMasterKey"], true, "{body}");
+    assert_eq!(body["data"]["sealingKeyGeneration"], Value::Null);
+    let (_, body) = h.admin("GET", "/v1/platform/keys", None, None).await;
+    assert!(body["data"]["tenantKeyed"].as_i64().unwrap() > 0, "{body}");
+    assert_eq!(body["data"]["previousKeysRetirable"], true);
+    let (_, _, metrics) = h.call_raw(METRICS_TOKEN, "/metrics").await;
+    let metrics = String::from_utf8(metrics).unwrap();
+    for line in [
+        "starmail_cell_host_sealing_key{host=\"host-b\"} 1",
+        "starmail_cell_host_sealing_key{host=\"host-a\"} 0",
+        "starmail_cell_host_holds_master_key{host=\"host-b\"} 0",
+        "starmail_cell_host_holds_master_key{host=\"host-a\"} 1",
+        "starmail_cell_host_tenant_key_grants{host=\"host-b\"} 1",
+    ] {
+        assert!(metrics.contains(line), "{line}\n{metrics}");
+    }
+
+    // A deleted tenant keeps no grant, even on a host it still names.
+    let version = h.version(&format!("/v1/tenants/{on_a}")).await;
+    let (status, body) = h
+        .call(
+            Some(ADMIN),
+            "DELETE",
+            &format!("/v1/tenants/{on_a}"),
+            Some("sealed-delete-a"),
+            Some(version),
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    h.wait_tenant(&on_a, "deleted").await;
+    sqlx::query("UPDATE tenants SET cell_host = 'host-b' WHERE id = $1::uuid")
+        .bind(&on_a)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    keys::sync_grants(&h.pool, &h.secrets).await.unwrap();
+    let deleted_grants: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tenant_key_grants WHERE tenant_id = $1::uuid")
+            .bind(&on_a)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(deleted_grants, 0);
+
+    // Revoked: no grants, nothing more opens there, and it is audited.
+    let (status, _) = h
+        .admin(
+            "DELETE",
+            "/v1/platform/cell-hosts/host-b/sealing-key",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = h
+        .admin(
+            "DELETE",
+            "/v1/platform/cell-hosts/host-b/sealing-key",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM tenant_key_grants")
+        .fetch_one(&scoped)
+        .await
+        .unwrap();
+    assert_eq!(visible, 0);
+    let fresh = SecretBox::from_hex(&host_key)
+        .unwrap()
+        .with_host_grants("host-b");
+    assert!(
+        !keys::ensure_tenant_key(&scoped, &fresh, on_b_id)
+            .await
+            .unwrap()
+    );
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action IN
+         ('cell_host.sealing_key_issued', 'cell_host.sealing_key_revoked')",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 3);
+
+    fleet.abort();
+    sealed_worker.abort();
     scoped.close().await;
     let _ = std::fs::remove_dir_all(&root);
 }

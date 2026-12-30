@@ -9,7 +9,7 @@
 #   STARMAIL_CELL_HOST=host-b \
 #   STARMAIL_WORKER_SCOPE=host \
 #   STARMAIL_DATABASE_URL=postgres://starmail_host_b:...@db.internal:5432/starmail \
-#   STARMAIL_MASTER_KEY=... \
+#   STARMAIL_HOST_SEALING_KEY=... \
 #   STARMAIL_EDGE_ROUTES_URL=https://api.internal/internal/v1/mail-routes \
 #   STARMAIL_EDGE_TOKEN=... \
 #   docker compose -f compose.cell-host.yml up -d
@@ -23,6 +23,16 @@
 #   GRANT CONNECT ON DATABASE starmail TO starmail_host_b;
 #   INSERT INTO cell_hosts (id) VALUES ('host-b') ON CONFLICT DO NOTHING;
 #   INSERT INTO cell_host_roles (role, host) VALUES ('starmail_host_b', 'host-b');
+#
+# Issue the host its sealing key, and give it to the worker as
+# STARMAIL_HOST_SEALING_KEY, with no STARMAIL_MASTER_KEY on this host: the
+# worker then opens only the data keys of tenants granted to this host. It
+# is shown once; issuing again replaces it (and the worker must restart):
+#
+#   POST /v1/platform/cell-hosts/host-b/sealing-key
+#
+# (Without a sealing key the worker needs STARMAIL_MASTER_KEY, and the
+# host holds the key to every tenant's values: StarMailScopedHostHoldsMasterKey.)
 #
 # Then register the relay on the host, with the certificate SHA-256 the
 # edge logs at start ("mail edge: relay listening"). It is also the edge's
@@ -40,7 +50,9 @@ name: starmail-cell-host
 x-worker-environment: &worker-environment
   DATABASE_URL: ${STARMAIL_DATABASE_URL:?the control plane's Postgres}
   STARMAIL_DATABASE_MAX_CONNECTIONS: 10
-  STARMAIL_MASTER_KEY: ${STARMAIL_MASTER_KEY:?the control plane's master key}
+  # The host's own sealing key (recommended), or else the master key.
+  STARMAIL_HOST_SEALING_KEY: ${STARMAIL_HOST_SEALING_KEY:-}
+  STARMAIL_MASTER_KEY: ${STARMAIL_MASTER_KEY:-}
   STARMAIL_MASTER_KEY_PREVIOUS: ${STARMAIL_MASTER_KEY_PREVIOUS:-}
   STARMAIL_AUTH_MODE: ${STARMAIL_AUTH_MODE:-dev}
   STARMAIL_DEV_ADMIN_TOKEN: ${STARMAIL_DEV_ADMIN_TOKEN:-dev-platform-admin-token-change-me-000000000000}

@@ -7,6 +7,9 @@
 //! * `POST /v1/platform/cell-hosts/{host}/drain`: cordon it and move every
 //!   cell elsewhere.
 //! * `DELETE /v1/platform/cell-hosts/{host}`: forget a host without cells.
+//! * `POST /v1/platform/cell-hosts/{host}/sealing-key`: issue the host a new
+//!   sealing key (shown once), so its worker runs without the master key.
+//! * `DELETE /v1/platform/cell-hosts/{host}/sealing-key`: revoke it.
 //! * `POST /v1/tenants/{tenant_id}/move`: move one cell to another host.
 //!
 //! Hosts register themselves: a worker started with `STARMAIL_CELL_HOST`
@@ -46,6 +49,10 @@ pub fn routes() -> Router<AppState> {
             get(get_one).patch(update).delete(remove),
         )
         .route("/platform/cell-hosts/{host}/drain", post(drain))
+        .route(
+            "/platform/cell-hosts/{host}/sealing-key",
+            post(issue_sealing_key).delete(revoke_sealing_key),
+        )
         .route("/tenants/{tenant_id}/move", post(move_tenant))
 }
 
@@ -62,7 +69,11 @@ const HOST_COLUMNS: &str = r#"
     COALESCE(cardinality(h.guard_resolvers) > 0 AND cardinality(h.cell_resolvers) > 0
              AND h.cell_resolvers <@ h.guard_resolvers, false) AS dns_restricted,
     ARRAY(SELECT r.role::text FROM cell_host_roles r WHERE r.host = h.id ORDER BY r.role)
-        AS database_roles
+        AS database_roles,
+    h.holds_master_key,
+    k.generation AS sealing_key_generation, k.key_id AS sealing_key_id,
+    k.issued_at AS sealing_key_issued_at,
+    (SELECT count(*) FROM tenant_key_grants g WHERE g.host = h.id) AS tenant_key_grants
 "#;
 
 #[derive(Debug, FromRow, Serialize)]
@@ -99,12 +110,23 @@ pub struct CellHost {
     /// The PostgreSQL roles mapped to this host (`cell_host_roles`): a
     /// worker connecting as one sees only this host's tenants.
     database_roles: Vec<String>,
+    /// Whether the host's workers hold the master key, as they last
+    /// reported; `null` before any reported it.
+    holds_master_key: Option<bool>,
+    /// The host's sealing key, if one was issued: its generation, public id
+    /// and when it was issued. The key itself is never shown again.
+    sealing_key_generation: Option<i32>,
+    sealing_key_id: Option<String>,
+    sealing_key_issued_at: Option<DateTime<Utc>>,
+    /// Tenants whose data key is granted to the host.
+    tenant_key_grants: i64,
 }
 
 async fn list(State(state): State<AppState>, actor: Actor) -> Result<Json<Value>, ApiError> {
     rbac::require_platform_admin(&actor)?;
     let hosts = sqlx::query_as::<_, CellHost>(sqlx::AssertSqlSafe(format!(
-        "SELECT {HOST_COLUMNS} FROM cell_hosts h ORDER BY h.id"
+        "SELECT {HOST_COLUMNS} FROM cell_hosts h
+         LEFT JOIN cell_host_sealing_keys k ON k.host = h.id ORDER BY h.id"
     )))
     .bind(ONLINE_WINDOW.as_secs_f64())
     .fetch_all(&state.pool)
@@ -114,7 +136,8 @@ async fn list(State(state): State<AppState>, actor: Actor) -> Result<Json<Value>
 
 async fn find(executor: impl sqlx::PgExecutor<'_>, host: &str) -> Result<CellHost, ApiError> {
     sqlx::query_as::<_, CellHost>(sqlx::AssertSqlSafe(format!(
-        "SELECT {HOST_COLUMNS} FROM cell_hosts h WHERE h.id = $2"
+        "SELECT {HOST_COLUMNS} FROM cell_hosts h
+         LEFT JOIN cell_host_sealing_keys k ON k.host = h.id WHERE h.id = $2"
     )))
     .bind(ONLINE_WINDOW.as_secs_f64())
     .bind(host)
@@ -367,6 +390,81 @@ async fn remove(
         "cell_host",
         host.clone(),
         json!({"state": current.state, "lastSeenAt": current.last_seen_at}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Issues `host` a new sealing key and returns it, once. A key issued
+/// before stops working: the host's grants are made again under the new
+/// one, and its worker must be restarted with it.
+async fn issue_sealing_key(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(host): Path<String>,
+) -> Result<(StatusCode, HeaderMap, Json<Value>), ApiError> {
+    rbac::require_platform_admin(&actor)?;
+    let mut tx = state.pool.begin().await?;
+    find(&mut *tx, &host).await?;
+    let issued = crate::keys::issue_host_key(&mut tx, &state.secrets, &host)
+        .await
+        .map_err(ApiError::internal)?;
+    insert_audit(
+        &mut tx,
+        &actor,
+        None,
+        "cell_host.sealing_key_issued",
+        "cell_host",
+        host.clone(),
+        json!({"generation": issued.generation, "keyId": issued.key_id}),
+    )
+    .await?;
+    tx.commit().await?;
+    // Grants now rather than at the next maintenance check; then, in the
+    // background, tenant values still under the master key move to their
+    // data keys, which the host can open.
+    if let Err(error) = crate::keys::sync_grants(&state.pool, &state.secrets).await {
+        tracing::warn!(%error, "tenant data key grants could not be updated");
+    }
+    let (pool, secrets) = (state.pool.clone(), state.secrets.clone());
+    tokio::spawn(async move {
+        if let Err(error) = crate::keys::reseal_all(&pool, &secrets).await {
+            tracing::warn!(%error, "re-sealing under tenant data keys failed");
+        }
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok((StatusCode::CREATED, headers, Json(json!({"data": issued}))))
+}
+
+/// Revokes `host`'s sealing key: its worker can open no tenant's values
+/// until a new key is issued (or it is given the master key).
+async fn revoke_sealing_key(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(host): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    rbac::require_platform_admin(&actor)?;
+    let mut tx = state.pool.begin().await?;
+    find(&mut *tx, &host).await?;
+    if !crate::keys::revoke_host_key(&mut tx, &host)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::not_found("sealing key"));
+    }
+    insert_audit(
+        &mut tx,
+        &actor,
+        None,
+        "cell_host.sealing_key_revoked",
+        "cell_host",
+        host.clone(),
+        json!({}),
     )
     .await?;
     tx.commit().await?;

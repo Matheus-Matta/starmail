@@ -27,6 +27,20 @@
 //! 3. `POST /v1/platform/keys/root/retire` drops the previous root once
 //!    nothing depends on it (or with `force`). Audit exports it signed stay
 //!    verifiable: every verifying key is kept in `audit_signing_keys`.
+//!
+//! Tenant data keys and host sealing keys (see [`crate::crypto`]):
+//!
+//! * [`ensure_tenant_key`] loads a tenant's data key into a box, creating
+//!   it on first use (with the master key) or opening the host's grant.
+//! * [`issue_host_key`] gives a host a new random sealing key, kept sealed
+//!   under the master key; its worker is started with it instead of the
+//!   master key. [`revoke_host_key`] takes it away.
+//! * [`sync_grants`] (the fleet's maintenance) wraps each tenant's data key
+//!   for every host with a sealing key that may see the tenant, and drops
+//!   the grants of hosts that no longer may.
+//! * [`reseal_all`] also moves tenant values still under the master key to
+//!   their tenant's data key. A master-key rotation then re-seals only the
+//!   data keys, the host keys and the platform's own secrets.
 
 use std::time::Duration;
 
@@ -36,7 +50,7 @@ use sqlx::PgPool;
 use tracing::{error, info};
 use uuid::Uuid;
 
-use crate::crypto::{CryptoError, SealedBy, SecretBox};
+use crate::crypto::{CryptoError, GRANT_PURPOSE, SealedBy, SecretBox, TENANT_KEY_PURPOSE};
 
 const ROOT_PURPOSE: &str = "derivation_root";
 const PREVIOUS_ROOT_PURPOSE: &str = "derivation_root_previous";
@@ -50,9 +64,12 @@ struct Source {
     select: &'static str,
     /// Replaces the value of row `$1` with `$3` if it is still `$2`.
     update: &'static str,
+    /// Tenant values, which belong under their tenant's data key; the
+    /// others belong under the current master key.
+    tenant_keyed: bool,
 }
 
-const SOURCES: [Source; 5] = [
+const SOURCES: [Source; 7] = [
     Source {
         name: "platform_secrets",
         select: r#"
@@ -63,6 +80,28 @@ const SOURCES: [Source; 5] = [
             ORDER BY purpose LIMIT $3"#,
         update: "UPDATE platform_secrets SET sealed = $3, resealed_at = now()
                  WHERE purpose = $1 AND sealed = $2",
+        tenant_keyed: false,
+    },
+    Source {
+        name: "tenant_keys",
+        select: r#"
+            SELECT tenant_id::text AS key, tenant_id, 'tenant_key' AS purpose, sealed
+            FROM tenant_keys
+            WHERE tenant_id::text > $1 AND left(sealed, length($2)) <> $2
+            ORDER BY 1 LIMIT $3"#,
+        update: "UPDATE tenant_keys SET sealed = $3 WHERE tenant_id::text = $1 AND sealed = $2",
+        tenant_keyed: false,
+    },
+    Source {
+        name: "cell_host_sealing_keys",
+        select: r#"
+            SELECT host AS key, '00000000-0000-0000-0000-000000000000'::uuid AS tenant_id,
+                   'cell_host_sealing_key:' || host AS purpose, sealed
+            FROM cell_host_sealing_keys
+            WHERE host > $1 AND left(sealed, length($2)) <> $2
+            ORDER BY 1 LIMIT $3"#,
+        update: "UPDATE cell_host_sealing_keys SET sealed = $3 WHERE host = $1 AND sealed = $2",
+        tenant_keyed: false,
     },
     Source {
         name: "tenant_secrets",
@@ -73,6 +112,7 @@ const SOURCES: [Source; 5] = [
             ORDER BY 1 LIMIT $3"#,
         update: "UPDATE tenant_secrets SET sealed = $3
                  WHERE tenant_id::text || '/' || purpose = $1 AND sealed = $2",
+        tenant_keyed: true,
     },
     Source {
         name: "backups",
@@ -84,6 +124,7 @@ const SOURCES: [Source; 5] = [
               AND left(sealed_key, length($2)) <> $2
             ORDER BY 1 LIMIT $3"#,
         update: "UPDATE backups SET sealed_key = $3 WHERE id::text = $1 AND sealed_key = $2",
+        tenant_keyed: true,
     },
     Source {
         name: "mail_migrations",
@@ -96,6 +137,7 @@ const SOURCES: [Source; 5] = [
             ORDER BY 1 LIMIT $3"#,
         update: "UPDATE mail_migrations SET sealed_password = $3
                  WHERE id::text = $1 AND sealed_password = $2",
+        tenant_keyed: true,
     },
     Source {
         name: "jobs",
@@ -109,17 +151,21 @@ const SOURCES: [Source; 5] = [
         update:
             "UPDATE jobs SET payload = jsonb_set(payload, '{sealedPassword}', to_jsonb($3::text))
                  WHERE id::text = $1 AND payload->>'sealedPassword' = $2",
+        tenant_keyed: true,
     },
 ];
 
 /// Stored values grouped by the prefix that names their key (`v1.` for
-/// values sealed before key ids existed).
+/// values sealed before key ids existed, `t1.` for values under their
+/// tenant's data key).
 const COUNT_BY_KEY: &str = r#"
-    SELECT CASE WHEN left(sealed, 3) = 'v1.' THEN 'v1.'
+    SELECT CASE WHEN left(sealed, 3) IN ('v1.', 't1.') THEN left(sealed, 3)
                 ELSE split_part(sealed, '.', 1) || '.' || split_part(sealed, '.', 2) || '.' END,
            count(*)
     FROM (
         SELECT sealed FROM platform_secrets
+        UNION ALL SELECT sealed FROM tenant_keys
+        UNION ALL SELECT sealed FROM cell_host_sealing_keys
         UNION ALL SELECT sealed FROM tenant_secrets
         UNION ALL SELECT sealed_key FROM backups WHERE sealed_key IS NOT NULL
         UNION ALL SELECT sealed_password FROM mail_migrations WHERE sealed_password IS NOT NULL
@@ -140,6 +186,10 @@ pub enum KeyError {
     Crypto(#[from] CryptoError),
     #[error("the host key file {0} cannot be read or made, or is not 64 hex characters")]
     HostKey(String),
+    #[error("the data key of tenant {0} cannot be opened")]
+    TenantKeyUnreadable(Uuid, #[source] CryptoError),
+    #[error("the sealing key of host {0} cannot be opened")]
+    HostSealingKeyUnreadable(String, #[source] CryptoError),
 }
 
 /// Loads the derivation roots (creating the first on first start) into the
@@ -585,12 +635,23 @@ pub struct ResealReport {
     pub unreadable: u64,
 }
 
-/// Re-seals every stored value that is not under the current key.
+/// Re-seals every stored value that is not where it belongs: tenant values
+/// under their tenant's data key, every other value under the current
+/// master key.
 pub async fn reseal_all(pool: &PgPool, secrets: &SecretBox) -> Result<ResealReport, KeyError> {
     const BATCH: i64 = 100;
-    let prefix = secrets.current_prefix();
+    let master_prefix = secrets.current_prefix();
     let mut report = ResealReport::default();
+    // A host's box re-seals nothing: it holds no master key.
+    if !secrets.holds_master_key() {
+        return Ok(report);
+    }
     for source in &SOURCES {
+        let prefix = if source.tenant_keyed {
+            crate::crypto::TENANT_PREFIX.to_owned()
+        } else {
+            master_prefix.clone()
+        };
         let mut after = String::new();
         loop {
             let rows = sqlx::query_as::<_, (String, Uuid, String, String)>(source.select)
@@ -603,6 +664,19 @@ pub async fn reseal_all(pool: &PgPool, secrets: &SecretBox) -> Result<ResealRepo
             after = last.0.clone();
             let full = rows.len() as i64 == BATCH;
             for (key, tenant_id, purpose, sealed) in rows {
+                if source.tenant_keyed {
+                    match ensure_tenant_key(pool, secrets, tenant_id).await {
+                        Ok(true) => {}
+                        // Its tenant is gone: so is the row, soon.
+                        Ok(false) => continue,
+                        Err(cause) => {
+                            report.unreadable += 1;
+                            error!(source = source.name, row = %key, error = %cause,
+                                "the tenant's data key cannot be loaded");
+                            continue;
+                        }
+                    }
+                }
                 match secrets.reseal(tenant_id, &purpose, &sealed) {
                     Ok(Some(resealed)) => {
                         // A value changed meanwhile (a job finished, a
@@ -634,7 +708,7 @@ pub async fn reseal_all(pool: &PgPool, secrets: &SecretBox) -> Result<ResealRepo
         info!(
             resealed = report.resealed,
             key_id = secrets.key_id(),
-            "sealed values re-sealed under the current master key"
+            "sealed values re-sealed under the current master key or their tenant's data key"
         );
     }
     Ok(report)
@@ -660,6 +734,9 @@ pub struct KeyStatus {
     pub legacy: i64,
     /// Values under a key that is not configured.
     pub unknown: i64,
+    /// Tenant values under their tenant's data key (counted as current:
+    /// a master-key rotation re-seals only the data keys).
+    pub tenant_keyed: i64,
     /// Every value is under the current key: the previous keys can go.
     pub previous_keys_retirable: bool,
 }
@@ -678,6 +755,7 @@ pub async fn status(pool: &PgPool, secrets: &SecretBox) -> Result<KeyStatus, sql
         previous: Vec::new(),
         legacy: 0,
         unknown: 0,
+        tenant_keyed: 0,
         previous_keys_retirable: false,
     };
     for (prefix, count) in groups {
@@ -687,9 +765,253 @@ pub async fn status(pool: &PgPool, secrets: &SecretBox) -> Result<KeyStatus, sql
             SealedBy::Previous(key_id) => status.previous.push(KeyCount { key_id, count }),
             SealedBy::Legacy => status.legacy += count,
             SealedBy::Unknown => status.unknown += count,
+            SealedBy::TenantKey => {
+                status.current += count;
+                status.tenant_keyed += count;
+            }
         }
     }
     status.previous.sort_by(|a, b| a.key_id.cmp(&b.key_id));
     status.previous_keys_retirable = status.current == status.total;
     Ok(status)
+}
+
+/// Loads `tenant_id`'s data key into `secrets` (and its clones). With the
+/// master key, the key is created on first use. A host's box opens the
+/// host's grant instead. `false`: no key to load, because the tenant does
+/// not exist (master key) or the host has no grant for it yet.
+pub async fn ensure_tenant_key(
+    pool: &PgPool,
+    secrets: &SecretBox,
+    tenant_id: Uuid,
+) -> Result<bool, KeyError> {
+    if tenant_id.is_nil() || secrets.has_tenant_key(tenant_id) {
+        return Ok(true);
+    }
+    let open = |purpose: &str, sealed: &str| -> Result<[u8; 32], KeyError> {
+        secrets
+            .open(tenant_id, purpose, sealed)
+            .map_err(|cause| KeyError::TenantKeyUnreadable(tenant_id, cause))?
+            .try_into()
+            .map_err(|_| KeyError::TenantKeyUnreadable(tenant_id, CryptoError::Open))
+    };
+    if let Some(host) = secrets.grant_host() {
+        let wrapped: Option<String> = sqlx::query_scalar(
+            "SELECT wrapped FROM tenant_key_grants WHERE tenant_id = $1 AND host = $2",
+        )
+        .bind(tenant_id)
+        .bind(host)
+        .fetch_optional(pool)
+        .await?;
+        let Some(wrapped) = wrapped else {
+            return Ok(false);
+        };
+        let material = open(GRANT_PURPOSE, &wrapped)?;
+        secrets.insert_tenant_key(tenant_id, material);
+        return Ok(true);
+    }
+    let select = "SELECT sealed FROM tenant_keys WHERE tenant_id = $1";
+    let mut sealed: Option<String> = sqlx::query_scalar(select)
+        .bind(tenant_id)
+        .fetch_optional(pool)
+        .await?;
+    if sealed.is_none() {
+        let mut material = [0_u8; 32];
+        getrandom::fill(&mut material).map_err(|_| CryptoError::Random)?;
+        let new = secrets.seal(tenant_id, TENANT_KEY_PURPOSE, &material)?;
+        // Whoever inserts first wins; everyone then reads the winner.
+        let inserted = sqlx::query(
+            "INSERT INTO tenant_keys (tenant_id, sealed) VALUES ($1, $2)
+             ON CONFLICT (tenant_id) DO NOTHING",
+        )
+        .bind(tenant_id)
+        .bind(&new)
+        .execute(pool)
+        .await;
+        match inserted {
+            Ok(_) => {}
+            Err(sqlx::Error::Database(cause)) if cause.is_foreign_key_violation() => {
+                return Ok(false);
+            }
+            Err(cause) => return Err(cause.into()),
+        }
+        sealed = sqlx::query_scalar(select)
+            .bind(tenant_id)
+            .fetch_optional(pool)
+            .await?;
+    }
+    let Some(sealed) = sealed else {
+        return Ok(false);
+    };
+    let material = open(TENANT_KEY_PURPOSE, &sealed)?;
+    secrets.insert_tenant_key(tenant_id, material);
+    Ok(true)
+}
+
+/// The purpose a host's sealing key is sealed for, under the master key.
+fn host_key_purpose(host: &str) -> String {
+    format!("cell_host_sealing_key:{host}")
+}
+
+/// A host's newly issued sealing key, shown once.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssuedHostKey {
+    pub host: String,
+    pub generation: i32,
+    pub key_id: String,
+    /// 64 hex characters: the host's `STARMAIL_HOST_SEALING_KEY`.
+    pub key: String,
+}
+
+/// Gives `host` a new random sealing key (replacing any earlier one) and
+/// drops its grants, which [`sync_grants`] then makes under the new key.
+pub async fn issue_host_key(
+    tx: &mut sqlx::PgConnection,
+    secrets: &SecretBox,
+    host: &str,
+) -> Result<IssuedHostKey, KeyError> {
+    let key = loop {
+        let mut key = [0_u8; 32];
+        getrandom::fill(&mut key).map_err(|_| CryptoError::Random)?;
+        // SecretBox refuses a key of one repeated byte.
+        if let Ok(host_box) = SecretBox::from_hex(&hex::encode(key)) {
+            break (key, host_box.key_id().to_owned());
+        }
+    };
+    let (key, key_id) = key;
+    let sealed = secrets.seal(Uuid::nil(), &host_key_purpose(host), &key)?;
+    let generation: i32 = sqlx::query_scalar(
+        r#"
+        INSERT INTO cell_host_sealing_keys (host, generation, key_id, sealed)
+        VALUES ($1, 1, $2, $3)
+        ON CONFLICT (host) DO UPDATE
+            SET generation = cell_host_sealing_keys.generation + 1,
+                key_id = EXCLUDED.key_id, sealed = EXCLUDED.sealed, issued_at = now()
+        RETURNING generation
+        "#,
+    )
+    .bind(host)
+    .bind(&key_id)
+    .bind(&sealed)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM tenant_key_grants WHERE host = $1")
+        .bind(host)
+        .execute(&mut *tx)
+        .await?;
+    Ok(IssuedHostKey {
+        host: host.to_owned(),
+        generation,
+        key_id,
+        key: hex::encode(key),
+    })
+}
+
+/// Takes `host`'s sealing key and grants away. `false`: it had none.
+pub async fn revoke_host_key(tx: &mut sqlx::PgConnection, host: &str) -> Result<bool, KeyError> {
+    let removed = sqlx::query("DELETE FROM cell_host_sealing_keys WHERE host = $1")
+        .bind(host)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    sqlx::query("DELETE FROM tenant_key_grants WHERE host = $1")
+        .bind(host)
+        .execute(&mut *tx)
+        .await?;
+    Ok(removed > 0)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GrantReport {
+    pub granted: u64,
+    pub dropped: u64,
+}
+
+/// Wraps each live tenant's data key for every host with a sealing key that
+/// may see the tenant (`starmail_tenants_of_host`: its cell is there, is
+/// leaving it, or has work queued for it), and drops every other grant,
+/// deleted tenants' included.
+/// Needs the master key: a host's box does nothing.
+pub async fn sync_grants(pool: &PgPool, secrets: &SecretBox) -> Result<GrantReport, KeyError> {
+    const BATCH: i64 = 500;
+    let mut report = GrantReport::default();
+    if !secrets.holds_master_key() {
+        return Ok(report);
+    }
+    report.dropped = sqlx::query(
+        r#"
+        DELETE FROM tenant_key_grants g
+        WHERE NOT EXISTS (SELECT 1 FROM cell_host_sealing_keys k
+                          WHERE k.host = g.host AND k.generation = g.generation)
+           OR g.tenant_id NOT IN (SELECT starmail_tenants_of_host(g.host))
+           OR EXISTS (SELECT 1 FROM tenants t WHERE t.id = g.tenant_id AND t.status = 'deleted')
+        "#,
+    )
+    .execute(pool)
+    .await?
+    .rows_affected();
+    let missing = sqlx::query_as::<_, (String, i32, String, Uuid)>(
+        r#"
+        SELECT k.host, k.generation, k.sealed, t.tenant_id
+        FROM cell_host_sealing_keys k
+        CROSS JOIN LATERAL starmail_tenants_of_host(k.host) AS t (tenant_id)
+        JOIN tenants ON tenants.id = t.tenant_id AND tenants.status <> 'deleted'
+        WHERE NOT EXISTS (SELECT 1 FROM tenant_key_grants g
+                          WHERE g.host = k.host AND g.tenant_id = t.tenant_id
+                            AND g.generation = k.generation)
+        ORDER BY k.host, t.tenant_id
+        LIMIT $1
+        "#,
+    )
+    .bind(BATCH)
+    .fetch_all(pool)
+    .await?;
+    let mut host_boxes: std::collections::HashMap<String, SecretBox> =
+        std::collections::HashMap::new();
+    for (host, generation, sealed, tenant_id) in missing {
+        let host_box = match host_boxes.get(&host) {
+            Some(host_box) => host_box.clone(),
+            None => {
+                let unreadable = |cause| KeyError::HostSealingKeyUnreadable(host.clone(), cause);
+                let key = secrets
+                    .open(Uuid::nil(), &host_key_purpose(&host), &sealed)
+                    .map_err(unreadable)?;
+                let host_box = SecretBox::from_hex(&hex::encode(key)).map_err(unreadable)?;
+                host_boxes.insert(host.clone(), host_box.clone());
+                host_box
+            }
+        };
+        if !ensure_tenant_key(pool, secrets, tenant_id).await? {
+            continue;
+        }
+        let Some(material) = secrets.tenant_key_material(tenant_id) else {
+            continue;
+        };
+        let wrapped = host_box.seal(tenant_id, GRANT_PURPOSE, &material)?;
+        report.granted += sqlx::query(
+            r#"
+            INSERT INTO tenant_key_grants (tenant_id, host, generation, wrapped)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (tenant_id, host) DO UPDATE
+                SET generation = EXCLUDED.generation, wrapped = EXCLUDED.wrapped,
+                    created_at = now()
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(&host)
+        .bind(generation)
+        .bind(&wrapped)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    }
+    if report.granted > 0 || report.dropped > 0 {
+        info!(
+            granted = report.granted,
+            dropped = report.dropped,
+            "tenant data key grants updated"
+        );
+    }
+    Ok(report)
 }

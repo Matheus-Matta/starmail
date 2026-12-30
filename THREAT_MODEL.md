@@ -294,10 +294,15 @@ tenant networks, and reaches other hosts' cells through their edge relay.
   host; it cannot read platform secrets, audit keys, webhook endpoints,
   SCIM tokens or other tenants' secrets, nor write for other tenants. Such
   a worker checks its role at start, does no fleet work and never loads
-  the derivation root. It still holds the master key, so the root must
-  have been rotated at least once (StarMailScopedHostsUnrotatedRoot).
-  *Tests:* integration `host_scoped_workers_see_only_their_hosts_tenants`;
-  live `e2e_r10`.
+  the derivation root. Given the host's sealing key, it holds no master
+  key either: tenant values are sealed under per-tenant data keys, and the
+  host opens only the data keys granted to it (`tenant_key_grants`, kept by
+  the fleet to the tenants it may see, dropped after moves, revocable).
+  A host still given the master key is reported and alerted on
+  (StarMailScopedHostHoldsMasterKey), and the root must have been rotated
+  once (StarMailScopedHostsUnrotatedRoot).
+  *Tests:* integration `host_scoped_workers_see_only_their_hosts_tenants`,
+  `sealed_hosts_hold_no_master_key`; live `e2e_r10`, `e2e_sealed`.
 
 ## Residual risks
 
@@ -314,7 +319,7 @@ Ranked by impact. Each is tracked until closed.
 | R7 | *Closed 2026-12-28.* The edge pins each cell's certificate (SHA-256, recorded when the worker installs the cell's own key) and withholds logins from any other server. The SMTP hop carries no credentials and stays plain on the private network. | — |
 | R8 | *Mitigated 2026-12-28; on commit and checked 2026-12-29.* The worker ships the audit log in signed, chained segments to a bucket with S3 Object Lock (Compliance mode), checking each lock. Events go out when their transaction commits (NOTIFY, then a short batch window), the interval remaining as a fallback. On a schedule, each segment is read back at its recorded version and checked against the database, and a mismatch pages. Remaining: events can still be rewritten in the seconds before they ship, or for one interval if notifications are off or lost. A superuser who controls the worker, too, can stop both shipping and checks, which shows as `StarMailAuditArchiveLagging`, `StarMailAuditArchiveUnverified` or `StarMailWorkerDown`. | Logical replication to a separate archiver would close the remaining seconds. |
 | R9 | No external penetration test or independent licence review yet. | Phase 6 exit criterion. |
-| R10 | *Mitigated 2026-12-30.* Each host's edge has its own relay credential (mutual TLS, a registered certificate, revocable per host), and a host's worker can use a database role that row-level security limits to its own tenants, with no access to platform secrets or other tenants' integrations, and without the derivation root. Remaining: a host still holds the master key, so it can open any sealed value it can read (only its tenants') and, while the previous root is the master key during a first rotation, derive what was issued under it; a registered host can still relay with any client address in the PROXY header (now attributable to that host); hosts left on the owner role (`STARMAIL_WORKER_SCOPE=fleet`) stay fully trusted. | Per-host master keys (each host's tenant secrets sealed to its own key); PROXY addresses checked against the edge that received the connection. |
+| R10 | *Mitigated 2026-12-30; no master key on hosts 2026-12-30.* Each host's edge has its own relay credential (mutual TLS, a registered certificate, revocable per host), and a host's worker can use a database role that row-level security limits to its own tenants, with no access to platform secrets or other tenants' integrations, and without the derivation root. Given its sealing key, it holds no master key: it opens only the data keys of tenants granted to its host, and losing a tenant (a move, ten minutes after its last work) or a revoked key takes the grant away. Remaining: a data key a host once opened stays known to it (data keys are not rotated when a cell leaves a host); a registered host can still relay with any client address in the PROXY header (now attributable to that host); hosts left on the owner role (`STARMAIL_WORKER_SCOPE=fleet`) or given the master key stay fully trusted (alerted). | Rotate a tenant's data key when its cell leaves a host; PROXY addresses checked against the edge that received the connection. |
 
 ## How to keep this current
 

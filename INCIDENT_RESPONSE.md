@@ -414,10 +414,11 @@ the rules are gone, cells can reach the host and private networks (R5).
 ### StarMailScopedHostsUnrotatedRoot
 
 At least one cell host has its own database role (`cell_host_roles`), but
-the derivation root was never rotated: it is still a master key. Every
-host's worker holds the master key to open its tenants' secrets, so such a
-host can derive any tenant's webhook secrets and SCIM tokens, and use those
-tokens on the API, whatever its database role allows (R10).
+the derivation root was never rotated: it is still a master key. A host
+whose worker holds the master key (no sealing key, see
+StarMailScopedHostHoldsMasterKey) can derive any tenant's webhook secrets
+and SCIM tokens, and use those tokens on the API, whatever its database
+role allows (R10).
 
 1. Rotate the root: `POST /v1/platform/keys/root/rotate`. Every process
    picks it up within 30 seconds; the metric drops to 0 at once.
@@ -427,6 +428,31 @@ tokens on the API, whatever its database role allows (R10).
    master key and still derives what was issued under it.
 3. If a host may already be compromised, retire with `force` and treat
    the tenants' webhook secrets and SCIM tokens as exposed.
+
+### StarMailScopedHostHoldsMasterKey
+
+The host's worker connects with the host's own database role, but was
+started with `STARMAIL_MASTER_KEY` rather than the host's sealing key. The
+master key opens every tenant's data key, so a compromise of that host
+reaches any tenant's sealed values it can read, now or after a role change.
+
+1. Issue the host a sealing key: `POST /v1/platform/cell-hosts/{host}/sealing-key`
+   (shown once; store it like the master key).
+2. On the host set `STARMAIL_HOST_SEALING_KEY` to it, unset
+   `STARMAIL_MASTER_KEY` and `STARMAIL_MASTER_KEY_PREVIOUS`, and restart
+   the worker. It checks at start that the key is the host's current one.
+3. Within seconds the fleet grants the host its tenants' data keys
+   (`tenantKeyGrants` in `GET /v1/platform/cell-hosts/{host}`); the
+   host's next check-in clears `holdsMasterKey` and the alert resolves.
+4. If the host may have been compromised while it held the master key,
+   rotate the master key (control-plane README, "Master-key rotation") so
+   its copy opens nothing stored afterwards. Its role only ever read its
+   own tenants' data keys, but those keys do not change with the master
+   key: treat those tenants' sealed values as exposed and rotate their
+   cell credentials (`POST /v1/tenants/{id}/rotate-credentials`).
+
+If a host's sealing key leaks, issue a new one (the old one stops opening
+grants at once) or revoke it with `DELETE` on the same path.
 
 ### StarMailTenantDnsUnrestricted
 

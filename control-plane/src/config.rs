@@ -18,6 +18,7 @@ pub struct Config {
     pub worker_poll_ms: u64,
     pub job_max_attempts: i32,
     pub log_format: String,
+    /// Empty on a cell host started with `STARMAIL_HOST_SEALING_KEY`.
     pub master_key: String,
     /// API request rate limits (`STARMAIL_RATE_LIMIT*`); `None` when off.
     pub rate_limits: Option<crate::rate_limit::RateLimitConfig>,
@@ -327,6 +328,11 @@ pub struct HostScope {
     /// metrics credentials come from; made when missing. Keep it on a
     /// volume of the host.
     pub key_file: std::path::PathBuf,
+    /// `STARMAIL_HOST_SEALING_KEY`: the sealing key issued to this host
+    /// (`POST /v1/platform/cell-hosts/{host}/sealing-key`). With it the
+    /// worker runs without the master key and opens only the data keys of
+    /// tenants granted to its host. Without it, `STARMAIL_MASTER_KEY`.
+    pub sealing_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -583,11 +589,27 @@ impl Config {
                     "" => return Err(ConfigError::Missing("STARMAIL_HOST_KEY_FILE")),
                     path => Some(HostScope {
                         key_file: std::path::PathBuf::from(path),
+                        sealing_key: match optional("STARMAIL_HOST_SEALING_KEY", "").trim() {
+                            "" => None,
+                            key => {
+                                crate::crypto::SecretBox::from_hex(key).map_err(|_| {
+                                    ConfigError::Invalid("STARMAIL_HOST_SEALING_KEY")
+                                })?;
+                                Some(key.to_owned())
+                            }
+                        },
                     }),
                 }
             }
             _ => return Err(ConfigError::Invalid("STARMAIL_WORKER_SCOPE")),
         };
+        if host_scope.is_none() && !optional("STARMAIL_HOST_SEALING_KEY", "").trim().is_empty() {
+            // A sealing key belongs to a host-scoped worker only.
+            return Err(ConfigError::Invalid("STARMAIL_HOST_SEALING_KEY"));
+        }
+        let sealing_key_given = host_scope
+            .as_ref()
+            .is_some_and(|scope| scope.sealing_key.is_some());
         let netguard_status = match optional("STARMAIL_NETGUARD_STATUS", "").trim() {
             "" => None,
             path => Some(std::path::PathBuf::from(path)),
@@ -612,17 +634,32 @@ impl Config {
 
         let rate_limits = rate_limits()?;
 
-        let master_key = required("STARMAIL_MASTER_KEY")?;
-        crate::crypto::SecretBox::from_hex(&master_key)
-            .map_err(|_| ConfigError::Invalid("STARMAIL_MASTER_KEY"))?;
+        // A host given its own sealing key keeps no master key at all.
+        let master_key = if sealing_key_given {
+            if !optional("STARMAIL_MASTER_KEY", "").trim().is_empty()
+                || !optional("STARMAIL_MASTER_KEY_PREVIOUS", "")
+                    .trim()
+                    .is_empty()
+            {
+                return Err(ConfigError::MasterKeyWithSealingKey);
+            }
+            String::new()
+        } else {
+            let master_key = required("STARMAIL_MASTER_KEY")?;
+            crate::crypto::SecretBox::from_hex(&master_key)
+                .map_err(|_| ConfigError::Invalid("STARMAIL_MASTER_KEY"))?;
+            master_key
+        };
         let master_key_previous: Vec<String> = optional("STARMAIL_MASTER_KEY_PREVIOUS", "")
             .split(',')
             .map(str::trim)
             .filter(|key| !key.is_empty())
             .map(str::to_owned)
             .collect();
-        crate::crypto::SecretBox::from_keys(&master_key, &master_key_previous)
-            .map_err(|_| ConfigError::Invalid("STARMAIL_MASTER_KEY_PREVIOUS"))?;
+        if !sealing_key_given {
+            crate::crypto::SecretBox::from_keys(&master_key, &master_key_previous)
+                .map_err(|_| ConfigError::Invalid("STARMAIL_MASTER_KEY_PREVIOUS"))?;
+        }
 
         Ok(Self {
             bind: optional("STARMAIL_BIND", "127.0.0.1:8088")
@@ -1093,6 +1130,10 @@ pub enum ConfigError {
     InsecureMigrationsWithOidc,
     #[error("STARMAIL_DOCKER_IMAGE must use a fixed tag or digest and must not use latest")]
     UnpinnedDockerImage,
+    #[error(
+        "STARMAIL_HOST_SEALING_KEY replaces the master key on a cell host: unset STARMAIL_MASTER_KEY and STARMAIL_MASTER_KEY_PREVIOUS there"
+    )]
+    MasterKeyWithSealingKey,
 }
 
 #[cfg(test)]

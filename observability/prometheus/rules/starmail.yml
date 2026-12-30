@@ -108,6 +108,21 @@ groups:
             worker holds, so a host can derive any tenant's webhook secrets
             and SCIM tokens despite its database role. Rotate the root.
 
+      - alert: StarMailScopedHostHoldsMasterKey
+        expr: >-
+          max by (host) (starmail_cell_host_holds_master_key) == 1
+          and on (host) max by (host) (starmail_cell_host_database_scoped) == 1
+        for: 1h
+        labels: {severity: warning, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailscopedhostholdsmasterkey
+          summary: 'Cell host {{ $labels.host }} has its own database role but holds the master key'
+          description: >-
+            The host's worker was started with STARMAIL_MASTER_KEY instead of
+            the host's sealing key, so it can open any tenant's sealed values
+            it reads. Issue the host a sealing key and restart its worker
+            with it.
+
       - alert: StarMailTenantDnsUnrestricted
         expr: >-
           max by (host) (starmail_cell_host_guard_dns_restricted) == 0

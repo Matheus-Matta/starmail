@@ -1365,6 +1365,46 @@ paths:
         '202': { description: '`data.moved` (tenant, from, to, job) and `data.skipped` (tenant, reason)' }
         '403': { description: Not a platform administrator }
         '404': { description: No such host }
+  /v1/platform/cell-hosts/{host}/sealing-key:
+    parameters:
+      - { name: host, in: path, required: true, schema: { type: string } }
+    post:
+      summary: Issue the host a sealing key (platform administrators)
+      description: >-
+        Generates a random sealing key for the host, keeps it sealed under
+        the master key and returns it once (`Cache-Control: no-store`).
+        Start the host's worker (`STARMAIL_WORKER_SCOPE=host`, with its own
+        database role) with it as `STARMAIL_HOST_SEALING_KEY` and without
+        `STARMAIL_MASTER_KEY`: it then opens only the data keys of tenants
+        granted to the host (on it, moving off it, or with work queued for
+        it). Issuing again replaces the key: grants are made again under
+        the new one and a worker with the old key stops at its next start.
+      responses:
+        '201':
+          description: The new key
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      host: { type: string }
+                      generation: { type: integer }
+                      keyId: { type: string }
+                      key: { type: string, description: 64 hex characters, shown only here }
+        '403': { description: Not a platform administrator }
+        '404': { description: No such host }
+    delete:
+      summary: Revoke the host's sealing key (platform administrators)
+      description: >-
+        Removes the key and every grant made with it: a worker started with
+        it opens no tenant's data key any more.
+      responses:
+        '204': { description: Revoked }
+        '403': { description: Not a platform administrator }
+        '404': { description: No such host, or it has no sealing key }
   /v1/platform/cell-upgrades:
     get:
       summary: Recent cell upgrades (platform administrators)
@@ -2009,6 +2049,11 @@ components:
               count: { type: integer }
         legacy: { type: integer, description: Values sealed before key ids existed }
         unknown: { type: integer, description: Values under a key that is not configured }
+        tenantKeyed:
+          type: integer
+          description: >-
+            Tenant values sealed under their tenant's data key (counted in
+            `current`): a master-key rotation re-seals only the data keys.
         previousKeysRetirable: { type: boolean }
         root:
           type: object
@@ -2089,6 +2134,15 @@ components:
           type: array
           items: { type: string }
           description: PostgreSQL roles mapped to the host (cell_host_roles); a worker connecting as one sees only this host's tenants.
+        holdsMasterKey:
+          type: [boolean, 'null']
+          description: Whether the host's workers last reported holding the master key; null before any reported.
+        sealingKeyGeneration:
+          type: [integer, 'null']
+          description: The generation of the host's sealing key; null when none was issued.
+        sealingKeyId: { type: [string, 'null'], description: Public id of the host's sealing key. }
+        sealingKeyIssuedAt: { type: [string, 'null'], format: date-time }
+        tenantKeyGrants: { type: integer, description: Tenants whose data key is granted to the host. }
         version: { type: integer }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }

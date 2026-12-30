@@ -114,6 +114,7 @@ async fn create(
     Json(request): Json<CreateMailboxRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     rbac::require_tenant(&state.pool, &actor, tenant_id, Permission::ManageMailboxes).await?;
+    state.load_tenant_key(tenant_id).await?;
     let local_part = validation::local_part(&request.local_part)?;
     let display_name = validation::mailbox_display_name(request.display_name.as_deref())?;
     validation::password(&request.password)?;
@@ -277,6 +278,7 @@ async fn mutate(
     spec: MailboxMutation,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     rbac::require_tenant(&state.pool, &actor, tenant_id, Permission::ManageMailboxes).await?;
+    state.load_tenant_key(tenant_id).await?;
     let expected = expected_version(&headers)?;
     let key = Key::from_request(
         &headers,

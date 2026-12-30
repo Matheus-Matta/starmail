@@ -274,6 +274,7 @@ async fn create(
     Json(request): Json<CreateRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     rbac::require_tenant(&state.pool, &actor, tenant_id, Permission::ManageMailboxes).await?;
+    state.load_tenant_key(tenant_id).await?;
     let insecure = state.migrations_allow_insecure;
     let host = source_host(&request.source.host, insecure)?;
     let security = source_security(request.source.security.as_deref(), insecure)?;
@@ -447,6 +448,7 @@ async fn cancel(
     headers: HeaderMap,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     rbac::require_tenant(&state.pool, &actor, tenant_id, Permission::ManageMailboxes).await?;
+    state.load_tenant_key(tenant_id).await?;
     let expected = expected_version(&headers)?;
     let key = Key::from_request(
         &headers,
@@ -510,6 +512,7 @@ async fn retry(
     Json(request): Json<RetryRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     rbac::require_tenant(&state.pool, &actor, tenant_id, Permission::ManageMailboxes).await?;
+    state.load_tenant_key(tenant_id).await?;
     source_password(&request.password)?;
     let expected = expected_version(&headers)?;
     let key = Key::from_request(

@@ -314,6 +314,39 @@ async fn database_metrics(state: &AppState, out: &mut String) -> Result<(), sqlx
     for (host, scoped) in &scoped {
         family.sample(&[("host", host)], if *scoped { 1.0 } else { 0.0 });
     }
+    let sealing: Vec<(String, bool, Option<bool>, i64)> = sqlx::query_as(
+        "SELECT h.id, k.host IS NOT NULL, h.holds_master_key,
+                (SELECT count(*) FROM tenant_key_grants g WHERE g.host = h.id)
+         FROM cell_hosts h LEFT JOIN cell_host_sealing_keys k ON k.host = h.id ORDER BY h.id",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_cell_host_sealing_key",
+        "1 when the host was issued a sealing key, so its workers can run without the master key.",
+    );
+    for (host, issued, _, _) in &sealing {
+        family.sample(&[("host", host)], if *issued { 1.0 } else { 0.0 });
+    }
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_cell_host_holds_master_key",
+        "1 when the host's workers last reported holding the master key; absent before any reported.",
+    );
+    for (host, _, holds, _) in &sealing {
+        if let Some(holds) = holds {
+            family.sample(&[("host", host)], if *holds { 1.0 } else { 0.0 });
+        }
+    }
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_cell_host_tenant_key_grants",
+        "Tenants whose data key is granted to the host (sealed under its sealing key).",
+    );
+    for (host, _, _, grants) in &sealing {
+        family.sample(&[("host", host)], *grants as f64);
+    }
     Family::gauge(
         &mut body,
         "starmail_derivation_root_is_master_key",

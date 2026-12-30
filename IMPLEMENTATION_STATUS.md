@@ -2751,3 +2751,118 @@ Not covered yet:
   their next usage run.
 
 Remaining: external penetration test and licence review.
+
+## 2026-12-30 — No master key on cell hosts (R10)
+
+Delivered:
+
+- Tenant data keys (`src/crypto.rs`, `src/keys.rs`, migration `0026`):
+  - every tenant value (cell keys and admin password, backup keys,
+    mailbox and migration passwords) is sealed under a random data key of
+    its tenant (`t1.<hex>`, tenant id and purpose still bound);
+  - the data key is kept sealed under the master key (`tenant_keys`) and
+    loaded, shared by every clone of a box, before a job runs or the API
+    seals a password (`keys::ensure_tenant_key`);
+  - the fleet re-seals tenant values still under the master key into
+    their data keys; a master-key rotation now re-seals only the data
+    keys, the hosts' keys and the platform's own secrets (`tenantKeyed`
+    in `GET /v1/platform/keys`).
+- Host sealing keys:
+  - `POST /v1/platform/cell-hosts/{host}/sealing-key` issues a random key,
+    returned once (`no-store`), kept sealed under the master key
+    (`cell_host_sealing_keys`), audited; issuing again replaces it;
+    `DELETE` revokes it;
+  - the fleet's maintenance (every 5 s, and at once after an issue) wraps
+    each live tenant's data key for every sealed host that may see it
+    (`tenant_key_grants`, the same rule as the host's row-level security)
+    and drops every other grant: moves, the ten-minute window, deleted
+    tenants, replaced or revoked keys.
+- Host worker without the master key (`STARMAIL_HOST_SEALING_KEY`, with
+  `STARMAIL_WORKER_SCOPE=host`; refused together with
+  `STARMAIL_MASTER_KEY` and outside host scope):
+  - checks at start that its key is the host's current one
+    (`starmail_host_sealing_key_id()`), or refuses to run;
+  - claims only jobs of tenants granted to its host, opens their data keys
+    from its grants, and seals what it makes under them;
+  - reports at check-in whether it holds the master key
+    (`holdsMasterKey`).
+- Database: host roles read their own grants and their tenants' rows of
+  `tenant_keys` (sealed under the master key), never the hosts' keys;
+  `starmail_tenants_of_host(text)` is not callable by them; they now write
+  only the check-in columns of their host row (no longer its state,
+  capacity, zone or relay credential).
+- `GET /v1/platform/cell-hosts` shows `holdsMasterKey`,
+  `sealingKeyGeneration`, `sealingKeyId`, `sealingKeyIssuedAt` and
+  `tenantKeyGrants`. Metrics `starmail_cell_host_sealing_key{host}`,
+  `starmail_cell_host_holds_master_key{host}`,
+  `starmail_cell_host_tenant_key_grants{host}`; alert
+  StarMailScopedHostHoldsMasterKey with a runbook and promtool test.
+- `compose.cell-host.yml` takes `STARMAIL_HOST_SEALING_KEY` (the master key
+  is now optional there), README "Per-host credentials", THREAT_MODEL (E,
+  R10), OpenAPI, `.env.example`.
+
+Validation:
+
+- Unit: 158 (the new `tenant_values_open_only_with_their_data_key`:
+  sealing before and after the data key is loaded, re-sealing, a host box
+  that opens only granted tenants, never seals under its own key, and
+  rejects a value moved into another tenant); routes test; clippy and fmt
+  clean.
+- Integration: 29 of 29, with the new `sealed_hosts_hold_no_master_key`:
+  - a worker with an unissued or a replaced key refuses to start;
+  - a queued password sealed under the master key before the key was
+    issued is moved to the data key and opens on the host;
+  - the sealed worker provisions its tenant, a mailbox and a move onto
+    the host and back;
+  - another host's tenant: no grant, its values do not open;
+  - what the host role reads, cannot read and cannot change;
+  - the grant goes after the ten-minute window and for a deleted tenant;
+  - listing, key status, metrics; revocation and its audit.
+  `master_key_rotation_reseals_and_keeps_integrations` and the isolation
+  tests were updated for data keys. In one full run the webhook test
+  (`webhooks_deliver_signed_events_and_audit_exports_verify`) timed out
+  waiting 15 s for a delivery while the machine was busy; it passed three
+  times alone and in the other full runs.
+- Found while testing:
+  - a host worker still given the master key could not read
+    `tenant_keys` through its role, so all its jobs failed; host roles now
+    read their own tenants' rows;
+  - the live run showed grants made for a deleted tenant still naming the
+    host; deleted tenants now get none.
+- promtool, `check-runbooks.py` (41 alerts), `check-pins.py`, licence gate
+  and both compose files: passed.
+- Live on two Docker daemons (`e2e_sealed`): 33 of 33.
+  - host-b (Docker-in-Docker) ran `compose.cell-host.yml` as
+    `starmail_host_b` with its sealing key and no master key in its
+    environment; its worker checked the key, reported
+    `holdsMasterKey: false` (host-a's fleet worker: true), and the metrics
+    showed it.
+  - It provisioned its tenant; every secret of that tenant was `t1.`;
+    mail from host-a's edge reached the cell through the relay and was
+    read over IMAPS with the password the API sealed.
+  - Its role saw one grant, could not read the hosts' keys nor change its
+    own host settings.
+  - A cell moved from host-a was restored by it, with a second grant.
+  - A new key: the worker restarted with the old one refused to run, and
+    with the new one ran again; both grants were remade and mail still
+    flowed.
+  - Revoked: no grants; a tenant placed on host-b waited in
+    `provisioning`; a key issued again let host-b provision it.
+  - The first live run failed 3 checks: grants were made for a deleted
+    tenant of an earlier run still naming host-b. Fixed (deleted tenants
+    get no grant, now also in the integration test), then 33 of 33.
+  - Cleanup: host-b's key revoked, its role and mapping dropped, the
+    Docker-in-Docker host removed, services stopped, the guard's table
+    deleted.
+
+Not covered yet:
+
+- A data key a host once opened stays known to it: data keys are not
+  rotated when a cell leaves a host.
+- A registered host can relay with any client address in the PROXY
+  header; that is attributable to it.
+- Hosts on the owner role or given the master key stay fully trusted
+  (reported and alerted).
+
+Remaining: external penetration test and licence review.
+

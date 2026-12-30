@@ -318,7 +318,8 @@ Each cell host can hold credentials that reach only its own tenants:
     job names the host (releasing a cell it no longer runs) until ten
     minutes after that job, with their cells, domains, mailboxes, secrets,
     backups, migrations and jobs;
-  - jobs that name its host, its own host row and periodic tasks;
+  - jobs that name its host, its own host row (of which it writes only
+    what a check-in reports) and periodic tasks;
   - audit events written, never read (platform events only about cell
     upgrades).
 
@@ -337,20 +338,49 @@ Each cell host can hold credentials that reach only its own tenants:
     from a key of its own (`STARMAIL_HOST_KEY_FILE`, made when missing).
     Cells it takes over are reconfigured at their next usage run, until
     then their metrics are unreadable.
-- It still holds the master key, to open its tenants' secrets. While the
-  derivation root has never been rotated, the root *is* that master key,
-  and any host could derive every tenant's webhook secrets and SCIM
-  tokens. Rotate the root once before giving hosts roles: the API exports
-  `starmail_derivation_root_is_master_key` and
-  `starmail_cell_host_database_scoped{host}`, alerts on both
-  (StarMailScopedHostsUnrotatedRoot), and `GET /v1/platform/cell-hosts`
-  lists each host's `databaseRoles`.
+- **Sealing key** (no master key on the host). Every tenant value is
+  sealed under a data key of its tenant (`t1.` values, migration `0026`),
+  kept sealed under the master key (`tenant_keys`) and, per host, under
+  that host's own sealing key (`tenant_key_grants`):
+  - `POST /v1/platform/cell-hosts/{host}/sealing-key` issues the host a
+    random key, returned once; give it to the host's worker as
+    `STARMAIL_HOST_SEALING_KEY`, with no `STARMAIL_MASTER_KEY` there (both
+    together are refused). Issuing again replaces it; `DELETE` revokes it.
+  - The fleet's maintenance (every 5 s) grants a tenant's data key to each
+    sealed host that may see the tenant (the same rule as the row-level
+    security above) and drops every other grant: a cell moved there waits
+    seconds; ten minutes after its last work on a tenant, a host loses the
+    grant.
+  - Such a worker checks at start that its key is the host's current one,
+    claims only jobs of tenants granted to it, and seals what it makes
+    under their data keys. Its role reads its own grants and its tenants'
+    rows of `tenant_keys` (sealed under the master key, so of use only to
+    a host still given it), never the hosts' keys.
+  - The fleet re-seals tenant values still under the master key into their
+    data keys (on upgrade, and as soon as a key is issued). A master-key
+    rotation then re-seals only the data keys, the hosts' keys and the
+    platform's own secrets.
+- Without a sealing key the worker needs the master key, which opens every
+  tenant's values; it warns at start, reports it at check-in
+  (`holdsMasterKey`), and the API exports
+  `starmail_cell_host_holds_master_key{host}` and
+  `starmail_cell_host_sealing_key{host}` (alert
+  StarMailScopedHostHoldsMasterKey). While the derivation root has never
+  been rotated, the root *is* the first master key: rotate it once before
+  giving hosts roles (`starmail_derivation_root_is_master_key`,
+  `starmail_cell_host_database_scoped{host}`, alert
+  StarMailScopedHostsUnrotatedRoot). `GET /v1/platform/cell-hosts` lists
+  each host's `databaseRoles`, `sealingKeyGeneration`, `tenantKeyGrants`
+  and `holdsMasterKey`.
 
 ### Secrets
 
-`STARMAIL_MASTER_KEY` (64 hex characters, required) seals secrets with
-XChaCha20-Poly1305 and can be rotated (below). The tenant id and purpose are
-authenticated data, so a ciphertext cannot be replayed into another tenant.
+`STARMAIL_MASTER_KEY` (64 hex characters, required except on a cell host
+given its sealing key) seals secrets with XChaCha20-Poly1305 and can be
+rotated (below). Tenant values are sealed under their tenant's data key,
+itself sealed under the master key ("Per-host credentials" above). The
+tenant id and purpose are authenticated data, so a ciphertext cannot be
+replayed into another tenant.
 Sealed values are:
 
 - the per-tenant cell administrator credential (`tenant_secrets`), injected

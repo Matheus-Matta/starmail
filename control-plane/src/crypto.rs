@@ -22,8 +22,17 @@
 //! and SCIM tokens record the root they came from) until it is retired. The
 //! roots are shared by every clone of a [`SecretBox`] and replaced in place
 //! when another process rotates them.
+//!
+//! Tenant values are sealed under a data key of their tenant (`t1.<hex>`),
+//! not the master key directly. The data key is itself sealed under the
+//! master key (`tenant_keys`) and, for each host running the tenant's cell,
+//! under that host's own sealing key (`tenant_key_grants`). A box built
+//! from a host's sealing key ([`SecretBox::with_host_grants`]) opens only
+//! the tenants whose grants it loaded. Data keys are loaded into the box
+//! (shared by its clones) by `crate::keys::ensure_tenant_key`.
 
 use std::{
+    collections::HashMap,
     fmt,
     sync::{Arc, RwLock},
 };
@@ -37,7 +46,37 @@ use uuid::Uuid;
 
 const LEGACY_PREFIX: &str = "v1.";
 const PREFIX: &str = "v2.";
+/// A value sealed under its tenant's data key.
+pub const TENANT_PREFIX: &str = "t1.";
 const NONCE_LEN: usize = 24;
+
+/// A tenant's data key, sealed under the master key (`tenant_keys`).
+pub const TENANT_KEY_PURPOSE: &str = "tenant_key";
+/// A tenant's data key, sealed under a host's sealing key
+/// (`tenant_key_grants`).
+pub const GRANT_PURPOSE: &str = "tenant_key_grant";
+
+/// Whether a tenant value with this purpose is sealed under the tenant's
+/// data key; the data key itself, in either wrapping, is not.
+fn tenant_keyed(tenant_id: Uuid, purpose: &str) -> bool {
+    !tenant_id.is_nil() && purpose != TENANT_KEY_PURPOSE && purpose != GRANT_PURPOSE
+}
+
+/// One tenant's data key and the cipher derived from it.
+struct TenantKey {
+    material: [u8; 32],
+    cipher: XChaCha20Poly1305,
+}
+
+impl TenantKey {
+    fn new(material: [u8; 32]) -> Self {
+        let key = hmac(&material, b"starmail/tenant-seal/v1");
+        Self {
+            material,
+            cipher: XChaCha20Poly1305::new(&key.into()),
+        }
+    }
+}
 
 /// One master key: its public id and the sealing cipher derived from it.
 struct MasterKey {
@@ -113,6 +152,8 @@ pub enum SealedBy {
     Legacy,
     /// A key that is not configured (or not a sealed value at all).
     Unknown,
+    /// Its tenant's data key: the master key does not seal it directly.
+    TenantKey,
 }
 
 #[derive(Clone)]
@@ -120,6 +161,11 @@ pub struct SecretBox {
     current: Arc<MasterKey>,
     previous: Arc<Vec<MasterKey>>,
     roots: Arc<RwLock<Arc<Roots>>>,
+    /// Tenant data keys loaded so far.
+    tenant_keys: Arc<RwLock<HashMap<Uuid, Arc<TenantKey>>>>,
+    /// A host's box: its key is the host's sealing key, not the master key,
+    /// and tenant data keys come from this host's grants.
+    host: Option<Arc<str>>,
 }
 
 impl fmt::Debug for SecretBox {
@@ -155,7 +201,56 @@ impl SecretBox {
             current: Arc::new(current),
             previous: Arc::new(retired),
             roots: Arc::new(RwLock::new(Arc::new(roots))),
+            tenant_keys: Arc::default(),
+            host: None,
         })
+    }
+
+    /// A box for `host`'s workers, from the host's sealing key given as
+    /// this box's key: tenant data keys come from the host's grants.
+    #[must_use]
+    pub fn with_host_grants(mut self, host: &str) -> Self {
+        self.host = Some(Arc::from(host));
+        self
+    }
+
+    /// The host whose grants this box opens, if it is a host's box.
+    pub fn grant_host(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
+    /// Whether this box holds the master key (it is not a host's box).
+    pub fn holds_master_key(&self) -> bool {
+        self.host.is_none()
+    }
+
+    /// Whether `tenant_id`'s data key is loaded.
+    pub fn has_tenant_key(&self, tenant_id: Uuid) -> bool {
+        self.tenant_keys
+            .read()
+            .expect("tenant keys lock")
+            .contains_key(&tenant_id)
+    }
+
+    /// Loads `tenant_id`'s data key into this box and every clone of it.
+    pub fn insert_tenant_key(&self, tenant_id: Uuid, material: [u8; 32]) {
+        self.tenant_keys
+            .write()
+            .expect("tenant keys lock")
+            .insert(tenant_id, Arc::new(TenantKey::new(material)));
+    }
+
+    /// The loaded data key of `tenant_id`, to wrap it for a host.
+    pub fn tenant_key_material(&self, tenant_id: Uuid) -> Option<[u8; 32]> {
+        self.tenant_key(tenant_id).map(|key| key.material)
+    }
+
+    fn tenant_key(&self, tenant_id: Uuid) -> Option<Arc<TenantKey>> {
+        self.tenant_keys
+            .read()
+            .expect("tenant keys lock")
+            .get(&tenant_id)
+            .cloned()
     }
 
     /// Uses `root` for every derived secret, in a box of its own.
@@ -220,6 +315,9 @@ impl SecretBox {
 
     /// Which key sealed `sealed`, from its prefix alone.
     pub fn sealed_by(&self, sealed: &str) -> SealedBy {
+        if sealed.starts_with(TENANT_PREFIX) {
+            return SealedBy::TenantKey;
+        }
         if sealed.starts_with(LEGACY_PREFIX) {
             return SealedBy::Legacy;
         }
@@ -240,29 +338,27 @@ impl SecretBox {
         format!("{PREFIX}{}.", self.current.id)
     }
 
+    /// Seals a value of `tenant_id` (nil for the platform's own) for
+    /// `purpose`: under the tenant's data key when it is loaded, under this
+    /// box's key otherwise. A host's box seals tenant values only under
+    /// their data key.
     pub fn seal(
         &self,
         tenant_id: Uuid,
         purpose: &str,
         plaintext: &[u8],
     ) -> Result<String, CryptoError> {
-        let mut nonce = [0_u8; NONCE_LEN];
-        getrandom::fill(&mut nonce).map_err(|_| CryptoError::Random)?;
-        let aad = associated_data(tenant_id, purpose);
-        let ciphertext = self
-            .current
-            .cipher
-            .encrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: plaintext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| CryptoError::Seal)?;
-        let mut sealed = Vec::with_capacity(NONCE_LEN + ciphertext.len());
-        sealed.extend_from_slice(&nonce);
-        sealed.extend_from_slice(&ciphertext);
+        if tenant_keyed(tenant_id, purpose) {
+            match self.tenant_key(tenant_id) {
+                Some(key) => {
+                    let sealed = encrypt(&key.cipher, tenant_id, purpose, plaintext)?;
+                    return Ok(format!("{TENANT_PREFIX}{}", hex::encode(sealed)));
+                }
+                None if self.host.is_some() => return Err(CryptoError::TenantKeyMissing),
+                None => {}
+            }
+        }
+        let sealed = encrypt(&self.current.cipher, tenant_id, purpose, plaintext)?;
         Ok(format!("{}{}", self.current_prefix(), hex::encode(sealed)))
     }
 
@@ -273,6 +369,13 @@ impl SecretBox {
         sealed: &str,
     ) -> Result<Vec<u8>, CryptoError> {
         let aad = associated_data(tenant_id, purpose);
+        if let Some(encoded) = sealed.strip_prefix(TENANT_PREFIX) {
+            let key = self
+                .tenant_key(tenant_id)
+                .ok_or(CryptoError::TenantKeyMissing)?;
+            let bytes = hex::decode(encoded).map_err(|_| CryptoError::Open)?;
+            return decrypt_with(&key.cipher, &bytes, &aad);
+        }
         if let Some(encoded) = sealed.strip_prefix(LEGACY_PREFIX) {
             let bytes = hex::decode(encoded).map_err(|_| CryptoError::Open)?;
             return std::iter::once(self.current.as_ref())
@@ -300,7 +403,14 @@ impl SecretBox {
         purpose: &str,
         sealed: &str,
     ) -> Result<Option<String>, CryptoError> {
-        if self.sealed_by(sealed) == SealedBy::Current {
+        // The value's place: its tenant's data key when that is loaded,
+        // otherwise the current master key.
+        let target = if tenant_keyed(tenant_id, purpose) && self.has_tenant_key(tenant_id) {
+            SealedBy::TenantKey
+        } else {
+            SealedBy::Current
+        };
+        if self.sealed_by(sealed) == target {
             return Ok(None);
         }
         let plaintext = self.open(tenant_id, purpose, sealed)?;
@@ -507,12 +617,46 @@ pub fn random_secret() -> Result<String, CryptoError> {
     Ok(hex::encode(bytes))
 }
 
+/// A random nonce followed by the ciphertext of `plaintext`, bound to its
+/// tenant and purpose.
+fn encrypt(
+    cipher: &XChaCha20Poly1305,
+    tenant_id: Uuid,
+    purpose: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let mut nonce = [0_u8; NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|_| CryptoError::Random)?;
+    let aad = associated_data(tenant_id, purpose);
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| CryptoError::Seal)?;
+    let mut sealed = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+    sealed.extend_from_slice(&nonce);
+    sealed.extend_from_slice(&ciphertext);
+    Ok(sealed)
+}
+
 fn decrypt(key: &MasterKey, bytes: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    decrypt_with(&key.cipher, bytes, aad)
+}
+
+fn decrypt_with(
+    cipher: &XChaCha20Poly1305,
+    bytes: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
     if bytes.len() <= NONCE_LEN {
         return Err(CryptoError::Open);
     }
     let (nonce, ciphertext) = bytes.split_at(NONCE_LEN);
-    key.cipher
+    cipher
         .decrypt(
             XNonce::from_slice(nonce),
             Payload {
@@ -568,6 +712,8 @@ pub enum CryptoError {
     UnknownKey,
     #[error("STARMAIL_MASTER_KEY_PREVIOUS repeats a key")]
     DuplicateKey,
+    #[error("the tenant's data key is not loaded")]
+    TenantKeyMissing,
 }
 
 #[cfg(test)]
@@ -881,5 +1027,76 @@ mod tests {
         assert_eq!(a.fingerprint("pw", b"x"), a.fingerprint("pw", b"x"));
         assert_ne!(a.fingerprint("pw", b"x"), b.fingerprint("pw", b"x"));
         assert_ne!(a.fingerprint("pw", b"x"), a.fingerprint("other", b"x"));
+    }
+    #[test]
+    fn tenant_values_open_only_with_their_data_key() {
+        const HOST_KEY: &str = "9a8b7c6d5e4f30211203f4e5d6c7b8a99a8b7c6d5e4f30211203f4e5d6c7b8a9";
+        let fleet = SecretBox::from_hex(KEY).unwrap();
+        let tenant = Uuid::now_v7();
+        let other = Uuid::now_v7();
+
+        // Before its data key is loaded, the master key seals (and the
+        // value is moved later); after, the data key does.
+        let early = fleet.seal(tenant, "cell_admin", b"early").unwrap();
+        assert!(early.starts_with(PREFIX));
+        let data_key = [7_u8; 32];
+        fleet.insert_tenant_key(tenant, data_key);
+        let sealed = fleet.seal(tenant, "cell_admin", b"secret").unwrap();
+        assert!(sealed.starts_with(TENANT_PREFIX));
+        assert_eq!(fleet.sealed_by(&sealed), SealedBy::TenantKey);
+        assert_eq!(
+            fleet.open(tenant, "cell_admin", &sealed).unwrap(),
+            b"secret"
+        );
+        assert!(fleet.open(tenant, "other_purpose", &sealed).is_err());
+        let moved = fleet.reseal(tenant, "cell_admin", &early).unwrap().unwrap();
+        assert!(moved.starts_with(TENANT_PREFIX));
+        assert_eq!(fleet.reseal(tenant, "cell_admin", &moved).unwrap(), None);
+        // The data key itself and platform values stay under the master key.
+        assert!(
+            fleet
+                .seal(tenant, TENANT_KEY_PURPOSE, &data_key)
+                .unwrap()
+                .starts_with(PREFIX)
+        );
+        assert!(
+            fleet
+                .seal(Uuid::nil(), "derivation_root", b"r")
+                .unwrap()
+                .starts_with(PREFIX)
+        );
+
+        // A host's box opens the value once its grant is loaded, and only
+        // for that tenant; it never seals a tenant value under its own key.
+        let wrapped = SecretBox::from_hex(HOST_KEY)
+            .unwrap()
+            .seal(tenant, GRANT_PURPOSE, &data_key)
+            .unwrap();
+        let host = SecretBox::from_hex(HOST_KEY).unwrap().with_host_grants("b");
+        assert!(!host.holds_master_key());
+        assert!(matches!(
+            host.open(tenant, "cell_admin", &sealed),
+            Err(CryptoError::TenantKeyMissing)
+        ));
+        assert!(matches!(
+            host.seal(other, "cell_admin", b"x"),
+            Err(CryptoError::TenantKeyMissing)
+        ));
+        let opened: [u8; 32] = host
+            .open(tenant, GRANT_PURPOSE, &wrapped)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        host.clone().insert_tenant_key(tenant, opened);
+        assert_eq!(host.open(tenant, "cell_admin", &sealed).unwrap(), b"secret");
+        assert!(
+            host.open(tenant, "cell_admin", &early).is_err(),
+            "no master key"
+        );
+        // The grant is bound to its tenant.
+        assert!(host.open(other, GRANT_PURPOSE, &wrapped).is_err());
+        // A value moved into another tenant's row does not open there.
+        host.insert_tenant_key(other, data_key);
+        assert!(host.open(other, "cell_admin", &sealed).is_err());
     }
 }

@@ -43,6 +43,8 @@ use tower_http::{
     trace::TraceLayer,
 };
 
+use uuid::Uuid;
+
 use crate::{crypto::SecretBox, error::ApiError};
 
 #[derive(Clone)]
@@ -85,6 +87,16 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Loads `tenant_id`'s data key before a tenant value is sealed, so it
+    /// is sealed under that key (and opens on the tenant's host). Call it
+    /// before taking the tenant's row lock: creating the key references it.
+    pub async fn load_tenant_key(&self, tenant_id: Uuid) -> Result<(), ApiError> {
+        crate::keys::ensure_tenant_key(&self.pool, &self.secrets, tenant_id)
+            .await
+            .map(|_| ())
+            .map_err(ApiError::internal)
+    }
+
     pub fn new(pool: PgPool, dev_admin_token: String, secrets: SecretBox) -> Self {
         Self {
             pool,

@@ -520,6 +520,7 @@ async fn create_user(
 ) -> ScimResult {
     let client = authenticate(&state, &headers, &tenant).await?;
     let tenant_id = client.tenant_id;
+    state.load_tenant_key(tenant_id).await?;
     let changes = scim::user_changes(&parse_body(&body)?, false)?;
     let user_name = changes.user_name.clone().unwrap_or_default();
     let (local, domain) = user_name
@@ -676,6 +677,7 @@ async fn update_user(
 ) -> ScimResult {
     let tenant_id = client.tenant_id;
     let user_id = Uuid::parse_str(user).map_err(|_| not_found())?;
+    state.load_tenant_key(tenant_id).await?;
     let profile = profile(&changes)?;
     if let Some(password) = &changes.password {
         check_password(password)?;

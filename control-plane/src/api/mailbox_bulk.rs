@@ -358,6 +358,7 @@ async fn import(
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     rbac::require_tenant(&state.pool, &actor, tenant_id, Permission::ManageMailboxes).await?;
+    state.load_tenant_key(tenant_id).await?;
     let request = parse_request(&headers, query, &body)?;
     let mut errors = Vec::new();
     let rows = check_rows(request.rows, &mut errors);

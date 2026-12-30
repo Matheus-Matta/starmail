@@ -36,6 +36,41 @@ tests:
         alertname: StarMailScopedHostsUnrotatedRoot
         exp_alerts: []
 
+  # A host with its own database role whose worker holds the master key;
+  # a fleet host holding it is expected.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_cell_host_holds_master_key{job="starmail-control-plane", instance="control-plane-api:8088", host="host-a"}'
+        values: "1x100"
+      - series: 'starmail_cell_host_database_scoped{job="starmail-control-plane", instance="control-plane-api:8088", host="host-a"}'
+        values: "0x100"
+      - series: 'starmail_cell_host_holds_master_key{job="starmail-control-plane", instance="control-plane-api:8088", host="host-b"}'
+        values: "1x80 0x20"
+      - series: 'starmail_cell_host_database_scoped{job="starmail-control-plane", instance="control-plane-api:8088", host="host-b"}'
+        values: "1x100"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: StarMailScopedHostHoldsMasterKey
+        exp_alerts: []
+      - eval_time: 65m
+        alertname: StarMailScopedHostHoldsMasterKey
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              audience: platform
+              host: host-b
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailscopedhostholdsmasterkey
+              summary: 'Cell host host-b has its own database role but holds the master key'
+              description: >-
+                The host's worker was started with STARMAIL_MASTER_KEY instead of
+                the host's sealing key, so it can open any tenant's sealed values
+                it reads. Issue the host a sealing key and restart its worker
+                with it.
+      - eval_time: 90m
+        alertname: StarMailScopedHostHoldsMasterKey
+        exp_alerts: []
+
   # Platform availability.
   - interval: 1m
     input_series:

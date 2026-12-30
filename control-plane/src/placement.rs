@@ -42,6 +42,9 @@ pub struct HostReport {
     pub guard: Option<crate::netguard::GuardStatus>,
     /// The resolvers cells on this host are given; `None` without Docker.
     pub cell_resolvers: Option<Vec<String>>,
+    /// The reporting worker holds the master key (it was not started with
+    /// a host sealing key).
+    pub holds_master_key: bool,
 }
 
 impl HostReport {
@@ -50,6 +53,7 @@ impl HostReport {
     pub fn read(
         status_path: Option<&std::path::Path>,
         cell_resolvers: Option<Vec<String>>,
+        holds_master_key: bool,
     ) -> Self {
         let guard = status_path.and_then(|path| match crate::netguard::read_status(path) {
             Ok(status) => status,
@@ -61,6 +65,7 @@ impl HostReport {
         Self {
             guard,
             cell_resolvers,
+            holds_master_key,
         }
     }
 }
@@ -84,13 +89,14 @@ pub async fn check_in(
     sqlx::query(
         r#"
         INSERT INTO cell_hosts (id, last_seen_at, last_worker, guard_applied_at,
-                                guard_resolvers, cell_resolvers)
-        VALUES ($1, now(), $2, now() - make_interval(secs => $5), $6, $7)
+                                guard_resolvers, cell_resolvers, holds_master_key)
+        VALUES ($1, now(), $2, now() - make_interval(secs => $5), $6, $7, $8)
         ON CONFLICT (id) DO UPDATE
             SET last_seen_at = now(), last_worker = EXCLUDED.last_worker,
                 guard_applied_at = EXCLUDED.guard_applied_at,
                 guard_resolvers = EXCLUDED.guard_resolvers,
-                cell_resolvers = EXCLUDED.cell_resolvers
+                cell_resolvers = EXCLUDED.cell_resolvers,
+                holds_master_key = EXCLUDED.holds_master_key
             WHERE $3 OR cell_hosts.last_seen_at IS NULL
                OR cell_hosts.last_seen_at < now() - make_interval(secs => $4)
         "#,
@@ -102,6 +108,7 @@ pub async fn check_in(
     .bind(guard_age)
     .bind(guard_resolvers)
     .bind(&report.cell_resolvers)
+    .bind(report.holds_master_key)
     .execute(pool)
     .await?;
     Ok(())
