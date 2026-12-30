@@ -3034,3 +3034,82 @@ Not covered yet:
 - Hosts on the owner role or given the master key stay fully trusted.
 
 Remaining: external penetration test and licence review.
+
+## 2026-12-30 — The relay checks other hosts' PROXY headers (R10)
+
+Delivered:
+
+- `src/edge/relay.rs`: after `OK`, the relay reads the asking edge's PROXY
+  v2 header instead of passing it through. It closes the connection when
+  the header is malformed, names another destination than the cell it
+  connected to, or names a client address that no client of another
+  host's edge can have: loopback, unspecified, multicast, broadcast,
+  link-local or the cell's own address always, and with
+  `STARMAIL_EDGE_RELAY_SOURCES=public` (the default) private, shared
+  (100.64/10), benchmarking and reserved addresses too (`any` for edges
+  that see private addresses). Then it writes its own header with the
+  checked addresses.
+- Each refusal is logged with the asking host, the reason and the claimed
+  source, and counted
+  (`starmail_edge_relay_proxy_refused_total{host,reason}`); alert
+  StarMailEdgeRelayProxyRefused with a runbook and promtool test.
+- Compose: `STARMAIL_EDGE_RELAY_SOURCES` on both edges (default `public`).
+- README (mail across hosts), THREAT_MODEL (B1, R10), INCIDENT_RESPONSE.
+
+Validation:
+
+- Unit 161 (new: `proxy_headers_the_edge_sends_are_read_back`,
+  `relayed_client_addresses_are_checked`; the relay test now covers a
+  registered edge sending loopback, private and wrong-destination headers,
+  closed before the cell hears anything, and the metric), routes 1,
+  clippy clean.
+- promtool, `check-runbooks.py` (43 alerts), both compose files: passed.
+- Live (`e2e_relay_proxy`, two Docker daemons): 17 of 17. With host-b's
+  relay on `public`, host-a's edge relaying this test's client (a private
+  Docker address) was refused and logged against host-a (`private`). A
+  forger holding host-a's registered relay certificate was closed for a
+  loopback source, a private source and another destination (logged
+  `internal`, `destination`), and reached the cell's greeting with a
+  public source naming the cell. With `any`, relayed mail was delivered
+  and read over IMAPS through host-a's edge, and loopback was still
+  refused. The first run stopped because the script spoke to the relay
+  before host-b's edge had the cell's route; it now waits for it.
+
+## 2026-12-30 — Licence compliance for a commercial service
+
+Delivered:
+
+- AGPL section 13 source offer:
+  - `GET /source` (public, `src/api/source.rs`): the AGPL components
+    (Stalwart cells, Bulwark with the administration screens), their
+    licence, the cell images in use, and `STARMAIL_SOURCE_URL`, where
+    their source is published; HTML, or JSON on request. In OpenAPI and
+    the isolation matrix.
+  - The edges name `STARMAIL_SOURCE_URL` in their SMTP, IMAP, submission
+    and POP3 greetings.
+  - `scripts/source-bundle.sh`: archives of Stalwart and Bulwark as built
+    (committed tree, build files, licences) with `SOURCES.md` (build steps,
+    SHA-256).
+  - Compose: `STARMAIL_SOURCE_URL` for the API, worker and both edges.
+- The control plane's own licensing:
+  - `scripts/dependency-licences.py`: every crate in the control plane's
+    graph must be under a permissive licence (an SPDX expression
+    satisfiable with MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0 and the
+    like); no crate may come from the Stalwart tree. 364 crates pass.
+  - `control-plane/THIRD_PARTY_NOTICES.md` (the 355 crates linked into
+    the binaries, with their licence and notice files, identical texts
+    once), copied into the image.
+  - Licence gate check 5: the dependency licences and that the notices are
+    current.
+- LICENSE_BOUNDARY.md, "Commercial deployment": what is AGPL and what may
+  stay proprietary, the source-offer steps, the public-repository caveat,
+  names. control-plane/README.md, "Source offer (AGPL)".
+
+Not covered:
+
+- The legal review itself (a lawyer).
+- This workspace's repository is public, control plane included. Keeping
+  the control plane private means making it private and publishing only
+  the source archives (the owner's decision).
+- Bulwark's npm dependencies are not checked (an AGPL program; only
+  compatibility matters).

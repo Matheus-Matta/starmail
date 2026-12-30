@@ -21,6 +21,19 @@ The API listens on <http://localhost:8088>, with its contract at
 <http://localhost:8088/openapi.yaml>. The development bearer token and master
 key are defined in Compose and must never be used outside a local environment.
 
+### Source offer (AGPL)
+
+The cells run Stalwart and the webmail runs Bulwark, both AGPL-3.0 programs
+with StarMail's changes, so their users must be offered the corresponding
+source. Build it with `scripts/source-bundle.sh <dir>`, publish it, and set
+`STARMAIL_SOURCE_URL` to that place on the API and the edges: the API
+serves the offer at `GET /source` (public; JSON with `Accept:
+application/json`) and the edges name it in their SMTP, IMAP, submission and
+POP3 greetings. Point Bulwark's `SOURCE_CODE_URL` there too. The image
+carries the notices of the control plane's own dependencies at
+`/usr/share/doc/starmail/THIRD_PARTY_NOTICES.md`. See LICENSE_BOUNDARY.md,
+"Commercial deployment".
+
 Example:
 
 ```powershell
@@ -290,7 +303,18 @@ control plane's Postgres and API.
     on their SMTP and client ports. What crosses it is what the edge would send the cell directly:
     the PROXY header with the client's address, then SMTP, or TLS pinned
     to the cell's certificate for mail clients. The relay is on the
-    cell's tenant network, which the cell trusts PROXY headers from.
+    cell's tenant network, which the cell trusts PROXY headers from, so
+    it checks the asking edge's header before writing its own: it must
+    be a PROXY v2 header for TCP, name the cell the relay connected to,
+    and name a client address that a client of another host's edge can
+    have. Loopback, link-local, multicast and the cell's own address are
+    always refused; with `STARMAIL_EDGE_RELAY_SOURCES=public` (the
+    default) private and reserved addresses too. Set `any` on hosts whose
+    edges see private addresses (behind a load balancer or NAT without
+    PROXY, or in development). A refused connection is closed, logged
+    with the asking host and counted
+    (`starmail_edge_relay_proxy_refused_total{host,reason}`, alert
+    StarMailEdgeRelayProxyRefused).
   - A cell on a host with no relay registered is deferred by the other
     hosts' edges.
   - Point MX and the client host name at any or every edge.

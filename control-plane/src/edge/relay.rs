@@ -15,11 +15,19 @@
 //! OK <cell address>:<port>        (or ERR <reason>, then the relay hangs up)
 //! ```
 //!
-//! after which the relay copies bytes both ways. What crosses it is what
-//! the asking edge would have sent the cell itself: the PROXY header with
-//! the client's address, then SMTP, or TLS pinned to the cell's own
-//! certificate for mail clients. The relay is attached to the cell's
-//! tenant network, which the cell trusts PROXY headers from.
+//! after which the asking edge sends what it would have sent the cell
+//! itself: the PROXY header (v2) with the client's address, then SMTP, or
+//! TLS pinned to the cell's own certificate for mail clients. The relay is
+//! attached to the cell's tenant network, which the cell trusts PROXY
+//! headers from, so it does not pass the asking edge's header on as sent:
+//! it reads it, and closes the connection when the header is malformed,
+//! names another destination than the cell, or names a client address no
+//! client of another host's edge can have (the platform's own: loopback,
+//! link-local, the cell's address; with `STARMAIL_EDGE_RELAY_SOURCES=public`,
+//! the default, any private or reserved address too). Each refusal is
+//! logged and counted with the asking host
+//! (`starmail_edge_relay_proxy_refused_total`). Then it writes its own
+//! header with the checked addresses, and copies bytes both ways.
 //!
 //! A relay connects only to its own host's cells (routes it holds without
 //! a `via`), on their SMTP or client ports.
@@ -39,6 +47,17 @@ use super::{
     EdgeConfig, EdgeConfigError, Io, Line, Route, Routes, TLS_HANDSHAKE_TIMEOUT,
     UPSTREAM_CONNECT_TIMEOUT, client::CellTls, metrics::METRICS, read_line,
 };
+
+/// Which client addresses a relay accepts in another host's PROXY header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelaySources {
+    /// Public addresses only: the default, for edges that see their
+    /// clients' own addresses.
+    Public,
+    /// Private addresses too: for edges behind a load balancer or NAT that
+    /// hides them, and for development.
+    Any,
+}
 
 /// The relay line is short: a token and an address.
 const MAX_RELAY_LINE: usize = 512;
@@ -408,9 +427,34 @@ async fn relay_one(
         .write_all(format!("OK {destination}\r\n").as_bytes())
         .await?;
     stream.get_mut().flush().await?;
-    let client = stream;
+    // The asking edge's PROXY header: checked, then written anew.
+    let mut client = stream;
+    let header = match timeout(RELAY_LINE_TIMEOUT, read_proxy_header(&mut client)).await {
+        Ok(Ok(header)) => header,
+        Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok("bad_request"),
+        Ok(Err(error)) => return Err(error),
+        Err(_) => return Ok("bad_request"),
+    };
+    let refusal = match header {
+        None => Err("malformed"),
+        Some((source, named)) => {
+            check_proxy(source, named, destination, config.relay_sources).map(|()| source)
+        }
+    };
+    let source = match refusal {
+        Ok(source) => source,
+        Err(reason) => {
+            warn!(%peer, host = %asking, reason, source = ?header.map(|(source, _)| source),
+                "mail edge: relayed PROXY header refused");
+            METRICS.relay_proxy_refused.inc(&[&asking, reason]);
+            return Ok("proxy_refused");
+        }
+    };
     let mut cell = cell;
-    // Bytes the asking edge sent after its line are in the reader's buffer.
+    cell.write_all(&super::proxy_v2_header(source, destination))
+        .await?;
+    // Bytes the asking edge sent after its header are in the reader's
+    // buffer.
     let buffered = client.buffer().to_vec();
     if !buffered.is_empty() {
         cell.write_all(&buffered).await?;
@@ -418,6 +462,108 @@ async fn relay_one(
     let mut client = client.into_inner();
     let _ = tokio::io::copy_bidirectional(&mut client, &mut cell).await;
     Ok("relayed")
+}
+
+/// The PROXY v2 header at the start of `reader`: its source and
+/// destination, or `None` when it is not one the edge sends (TCP over IPv4
+/// or IPv6, no extensions).
+async fn read_proxy_header<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<Option<(SocketAddr, SocketAddr)>> {
+    use tokio::io::AsyncReadExt;
+    let mut head = [0_u8; 16];
+    reader.read_exact(&mut head).await?;
+    let length = match (head[13], u16::from_be_bytes([head[14], head[15]])) {
+        (0x11, 12) => 12,
+        (0x21, 36) => 36,
+        _ => return Ok(None),
+    };
+    let mut body = [0_u8; 36];
+    reader.read_exact(&mut body[..length]).await?;
+    Ok(parse_proxy_v2(&head, &body[..length]))
+}
+
+fn parse_proxy_v2(head: &[u8; 16], body: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    const SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
+    if &head[..12] != SIGNATURE || head[12] != 0x21 {
+        return None;
+    }
+    let port = |at: usize| u16::from_be_bytes([body[at], body[at + 1]]);
+    match (head[13], body.len()) {
+        (0x11, 12) => {
+            let source = Ipv4Addr::new(body[0], body[1], body[2], body[3]);
+            let destination = Ipv4Addr::new(body[4], body[5], body[6], body[7]);
+            Some((
+                SocketAddr::new(source.into(), port(8)),
+                SocketAddr::new(destination.into(), port(10)),
+            ))
+        }
+        (0x21, 36) => {
+            let address = |at: usize| {
+                let octets: [u8; 16] = body[at..at + 16].try_into().unwrap_or_default();
+                canonical(Ipv6Addr::from(octets).into())
+            };
+            Some((
+                SocketAddr::new(address(0), port(32)),
+                SocketAddr::new(address(16), port(34)),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn canonical(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+/// Whether a relayed PROXY header may reach the cell at `destination`: it
+/// names that cell, and a client address that a client of another host's
+/// edge can have.
+fn check_proxy(
+    source: SocketAddr,
+    named: SocketAddr,
+    destination: SocketAddr,
+    sources: RelaySources,
+) -> Result<(), &'static str> {
+    use std::net::IpAddr;
+    let destination = SocketAddr::new(canonical(destination.ip()), destination.port());
+    if SocketAddr::new(canonical(named.ip()), named.port()) != destination {
+        return Err("destination");
+    }
+    let ip = canonical(source.ip());
+    let internal = ip == destination.ip()
+        || ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || match ip {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
+            IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
+        };
+    if internal {
+        return Err("internal");
+    }
+    let private = match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private()
+                || a == 0
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && v4.octets()[2] == 0)
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240
+        }
+        IpAddr::V6(v6) => v6.segments()[0] & 0xfe00 == 0xfc00,
+    };
+    if private && sources == RelaySources::Public {
+        return Err("private");
+    }
+    Ok(())
 }
 
 async fn refuse<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
@@ -484,7 +630,91 @@ mod tests {
             relay: None,
             relay_identity: None,
             relay_token: Some("relay-token".into()),
+            relay_sources: RelaySources::Public,
+            source_url: None,
         }
+    }
+
+    fn header(bytes: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
+        let head: [u8; 16] = bytes[..16].try_into().unwrap();
+        parse_proxy_v2(&head, &bytes[16..])
+    }
+
+    #[test]
+    fn proxy_headers_the_edge_sends_are_read_back() {
+        let source: SocketAddr = "203.0.113.7:40000".parse().unwrap();
+        let cell: SocketAddr = "172.23.0.2:25".parse().unwrap();
+        let bytes = crate::edge::proxy_v2_header(source, cell);
+        assert_eq!(header(&bytes), Some((source, cell)));
+        let source6: SocketAddr = "[2001:db8::1]:1".parse().unwrap();
+        let bytes = crate::edge::proxy_v2_header(source6, cell);
+        assert_eq!(
+            header(&bytes),
+            Some((
+                source6,
+                "[::ffff:172.23.0.2]:25".parse::<SocketAddr>().unwrap()
+            ))
+            .map(|(s, d)| (s, SocketAddr::new(canonical(d.ip()), d.port())))
+        );
+        // Not a header: another signature, a LOCAL command, extensions.
+        let mut bad = crate::edge::proxy_v2_header(source, cell);
+        bad[0] = b'X';
+        assert_eq!(header(&bad), None);
+        let mut local = crate::edge::proxy_v2_header(source, cell);
+        local[12] = 0x20;
+        assert_eq!(header(&local), None);
+    }
+
+    #[test]
+    fn relayed_client_addresses_are_checked() {
+        let cell: SocketAddr = "172.23.0.2:25".parse().unwrap();
+        let check =
+            |source: &str, sources| check_proxy(source.parse().unwrap(), cell, cell, sources);
+        assert_eq!(check("203.0.113.7:1", RelaySources::Public), Ok(()));
+        assert_eq!(check("[2001:db8::1]:1", RelaySources::Public), Ok(()));
+        for internal in [
+            "127.0.0.1:1",
+            "0.0.0.0:1",
+            "169.254.1.1:1",
+            "224.0.0.1:1",
+            "255.255.255.255:1",
+            "172.23.0.2:1",
+            "[::1]:1",
+            "[fe80::1]:1",
+            "[::ffff:127.0.0.1]:1",
+        ] {
+            assert_eq!(
+                check(internal, RelaySources::Any),
+                Err("internal"),
+                "{internal}"
+            );
+        }
+        for private in [
+            "10.0.0.1:1",
+            "172.16.5.5:1",
+            "192.168.1.1:1",
+            "100.64.0.1:1",
+            "198.18.0.1:1",
+            "240.0.0.1:1",
+            "[fd00::1]:1",
+        ] {
+            assert_eq!(
+                check(private, RelaySources::Public),
+                Err("private"),
+                "{private}"
+            );
+            assert_eq!(check(private, RelaySources::Any), Ok(()), "{private}");
+        }
+        // Another destination than the cell the relay connected to.
+        assert_eq!(
+            check_proxy(
+                "203.0.113.7:1".parse().unwrap(),
+                "172.23.0.3:25".parse().unwrap(),
+                cell,
+                RelaySources::Public
+            ),
+            Err("destination")
+        );
     }
 
     #[test]
@@ -519,7 +749,8 @@ mod tests {
         assert!(!allowed("cell-a:25", &config, &Routes::default()));
     }
 
-    /// A fake cell that answers each line with `seen <line>`.
+    /// A fake cell that reads the PROXY header, names its source, then
+    /// answers each line with `seen <line>`.
     async fn echo_cell(listener: TcpListener) {
         use tokio::io::AsyncBufReadExt;
         loop {
@@ -528,6 +759,13 @@ mod tests {
             };
             tokio::spawn(async move {
                 let mut stream = BufReader::new(stream);
+                let Ok(Some((source, _))) = read_proxy_header(&mut stream).await else {
+                    return;
+                };
+                let named = format!("proxy {source}\r\n");
+                if stream.get_mut().write_all(named.as_bytes()).await.is_err() {
+                    return;
+                }
                 let mut line = String::new();
                 while stream.read_line(&mut line).await.unwrap_or(0) > 0 {
                     let reply = format!("seen {}\r\n", line.trim_end());
@@ -600,14 +838,57 @@ mod tests {
             token: None,
         };
         let target = format!("127.0.0.1:{}", cell.port());
+        let client: SocketAddr = "203.0.113.7:40000".parse().unwrap();
         let (stream, destination) = open(&target, Some(&relay), as_a).await.unwrap();
         assert_eq!(destination, cell);
         let mut stream = BufReader::new(stream);
-        stream.get_mut().write_all(b"EHLO a\r\n").await.unwrap();
+        let mut sent = crate::edge::proxy_v2_header(client, destination);
+        sent.extend_from_slice(b"EHLO a\r\n");
+        stream.get_mut().write_all(&sent).await.unwrap();
         stream.get_mut().flush().await.unwrap();
         let mut reply = String::new();
         stream.read_line(&mut reply).await.unwrap();
+        assert_eq!(reply, "proxy 203.0.113.7:40000\r\n");
+        reply.clear();
+        stream.read_line(&mut reply).await.unwrap();
         assert_eq!(reply, "seen EHLO a\r\n");
+
+        // A registered edge naming a client it cannot have, or another
+        // destination: closed before the cell hears anything.
+        let refused = |source: &'static str, named: Option<SocketAddr>| {
+            let (relay, target) = (relay.clone(), target.clone());
+            let a = &a;
+            async move {
+                let as_a = RelayAuth {
+                    identity: Some(a),
+                    token: None,
+                };
+                let (stream, destination) = open(&target, Some(&relay), as_a).await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let header = crate::edge::proxy_v2_header(
+                    source.parse().unwrap(),
+                    named.unwrap_or(destination),
+                );
+                stream.get_mut().write_all(&header).await.unwrap();
+                stream.get_mut().write_all(b"EHLO a\r\n").await.unwrap();
+                stream.get_mut().flush().await.unwrap();
+                let mut reply = String::new();
+                matches!(stream.read_line(&mut reply).await, Ok(0) | Err(_))
+            }
+        };
+        assert!(refused("127.0.0.1:1", None).await, "loopback");
+        assert!(refused("10.1.2.3:1", None).await, "private, public only");
+        assert!(
+            refused("203.0.113.7:1", Some("127.0.0.1:1".parse().unwrap())).await,
+            "another destination"
+        );
+        let metrics = METRICS.render();
+        assert!(
+            metrics.contains(
+                "starmail_edge_relay_proxy_refused_total{host=\"host-a\",reason=\"internal\"}"
+            ),
+            "{metrics}"
+        );
 
         let error = |result: io::Result<(Box<dyn Io>, SocketAddr)>| match result {
             Ok(_) => panic!("the relay accepted"),

@@ -135,6 +135,19 @@ groups:
             it reads. Issue the host a sealing key and restart its worker
             with it.
 
+      - alert: StarMailEdgeRelayProxyRefused
+        expr: sum by (host) (increase(starmail_edge_relay_proxy_refused_total[15m])) > 0
+        labels: {severity: warning, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailedgerelayproxyrefused
+          summary: 'A relay refused PROXY headers from the edge of cell host {{ $labels.host }}'
+          description: >-
+            That host's edge, presenting its registered relay certificate,
+            named a client address it cannot have, another destination, or
+            sent no valid header. Either its edge is misconfigured (it sees
+            private client addresses: set STARMAIL_EDGE_RELAY_SOURCES=any on
+            the relays) or the host is forging client addresses.
+
       - alert: StarMailTenantDnsUnrestricted
         expr: >-
           max by (host) (starmail_cell_host_guard_dns_restricted) == 0

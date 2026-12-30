@@ -83,6 +83,22 @@ pub struct EdgeConfig {
     /// when set, presented to other relays and required from their edges
     /// on top of their certificate.
     pub relay_token: Option<String>,
+    /// `STARMAIL_EDGE_RELAY_SOURCES`: which client addresses this relay
+    /// accepts in the PROXY header of another host's edge.
+    pub relay_sources: relay::RelaySources,
+    /// `STARMAIL_SOURCE_URL`: the AGPL source offer, named in the greetings
+    /// of the cells' users (SMTP, IMAP, submission, POP3).
+    pub source_url: Option<String>,
+}
+
+impl EdgeConfig {
+    /// The text after the host name in a greeting.
+    pub(crate) fn greeting(&self, service: &str) -> String {
+        match &self.source_url {
+            Some(url) => format!("{service}; source code: {url}"),
+            None => service.to_owned(),
+        }
+    }
 }
 
 impl EdgeConfig {
@@ -220,6 +236,18 @@ impl EdgeConfig {
         {
             return Err(EdgeConfigError::Invalid("STARMAIL_EDGE_RELAY_TOKEN"));
         }
+        let relay_sources = match var("STARMAIL_EDGE_RELAY_SOURCES").as_deref() {
+            None | Some("public") => relay::RelaySources::Public,
+            Some("any") => relay::RelaySources::Any,
+            Some(_) => return Err(EdgeConfigError::Invalid("STARMAIL_EDGE_RELAY_SOURCES")),
+        };
+        let source_url = match var("STARMAIL_SOURCE_URL") {
+            None => None,
+            Some(raw) => Some(
+                crate::config::parse_source_url(&raw)
+                    .map_err(|_| EdgeConfigError::Invalid("STARMAIL_SOURCE_URL"))?,
+            ),
+        };
         // The relay certificate: needed to serve a relay, and to reach
         // cells on other hosts through theirs.
         let relay_bind = listener("STARMAIL_EDGE_RELAY_BIND")?;
@@ -253,6 +281,8 @@ impl EdgeConfig {
             relay,
             relay_identity,
             relay_token,
+            relay_sources,
+            source_url,
             metrics,
             bind,
             hostname,
@@ -583,7 +613,11 @@ impl<'a> Session<'a> {
     }
 
     async fn run(mut self) -> io::Result<()> {
-        let greeting = format!("220 {} ESMTP StarMail", self.config.hostname);
+        let greeting = format!(
+            "220 {} {}",
+            self.config.hostname,
+            self.config.greeting("ESMTP StarMail")
+        );
         self.reply(&greeting).await?;
         loop {
             let line = match timeout(COMMAND_TIMEOUT, read_line(self.client(), MAX_LINE)).await {
@@ -1231,6 +1265,40 @@ mod tests {
         assert_eq!(declared_size("FROM:<a@b.c> SIZE=x"), None);
     }
 
+    fn test_config() -> EdgeConfig {
+        EdgeConfig {
+            metrics: None,
+            bind: "127.0.0.1:0".parse().unwrap(),
+            hostname: "mx.starmail.test".into(),
+            routes_url: "http://unused".into(),
+            token: "x".repeat(32),
+            tls: None,
+            max_connections: 4,
+            refresh: Duration::from_secs(60),
+            max_message_bytes: 1_048_576,
+            clients: ClientListeners::default(),
+            cell_ports: CellPorts::default(),
+            cell_tls: None,
+            cell_host: None,
+            relay: None,
+            relay_identity: None,
+            relay_token: None,
+            relay_sources: relay::RelaySources::Any,
+            source_url: None,
+        }
+    }
+
+    #[test]
+    fn greetings_name_the_source_offer() {
+        let mut config = test_config();
+        assert_eq!(config.greeting("ESMTP StarMail"), "ESMTP StarMail");
+        config.source_url = Some("https://source.example/starmail".into());
+        assert_eq!(
+            config.greeting("ESMTP StarMail"),
+            "ESMTP StarMail; source code: https://source.example/starmail"
+        );
+    }
+
     #[test]
     fn proxy_headers() {
         let header = proxy_v2_header(
@@ -1413,6 +1481,8 @@ mod tests {
             relay: None,
             relay_identity: None,
             relay_token: None,
+            relay_sources: relay::RelaySources::Any,
+            source_url: None,
         });
         let edge = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let edge_address = edge.local_addr().unwrap();
@@ -1537,6 +1607,8 @@ mod tests {
             relay: None,
             relay_identity: None,
             relay_token: None,
+            relay_sources: relay::RelaySources::Any,
+            source_url: None,
         });
         let edge = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let edge_address = edge.local_addr().unwrap();

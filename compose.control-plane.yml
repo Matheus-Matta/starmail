@@ -12,6 +12,10 @@ x-control-plane-environment: &control-plane-environment
   # (control-plane/README.md, "Rotating the master key").
   STARMAIL_MASTER_KEY_PREVIOUS: ${STARMAIL_MASTER_KEY_PREVIOUS:-}
   STARMAIL_DEV_ACTOR_TOKENS: ${STARMAIL_DEV_ACTOR_TOKENS:-}
+  # Where the source of the AGPL components is published (GET /source;
+  # LICENSE_BOUNDARY.md, "Commercial deployment"). Set it before serving
+  # users.
+  STARMAIL_SOURCE_URL: ${STARMAIL_SOURCE_URL:-}
   # The image of new cells; existing cells keep the image they are pinned
   # to until a cell upgrade moves them (control-plane/README.md, "Cell
   # upgrades"). STARMAIL_CELL_UPGRADE_IMAGES: further pinned images an
@@ -355,6 +359,11 @@ services:
       STARMAIL_EDGE_RELAY_CERT: /var/lib/starmail-edge/relay.crt
       STARMAIL_EDGE_RELAY_KEY: /var/lib/starmail-edge/relay.key
       STARMAIL_EDGE_RELAY_TOKEN: ${STARMAIL_EDGE_RELAY_TOKEN:-}
+      # Client addresses accepted from other hosts' edges: public, or any
+      # (edges that see private addresses: behind NAT, or in development).
+      STARMAIL_EDGE_RELAY_SOURCES: ${STARMAIL_EDGE_RELAY_SOURCES:-public}
+      # Named in the greetings mail clients see (AGPL source offer).
+      STARMAIL_SOURCE_URL: ${STARMAIL_SOURCE_URL:-}
       RUST_LOG: starmail_control_plane=info
       RUST_LOG_FORMAT: json
     ports:

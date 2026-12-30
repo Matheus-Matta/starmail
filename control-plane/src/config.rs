@@ -44,6 +44,10 @@ pub struct Config {
     /// The API's own public base URL, for absolute links such as the SCIM
     /// base URL shown to tenant administrators.
     pub public_api_url: Option<String>,
+    /// `STARMAIL_SOURCE_URL`: where the corresponding source of the AGPL
+    /// components (the Stalwart cells, Bulwark) is offered to the users who
+    /// reach them over the network (AGPL section 13). Shown on `/source`.
+    pub source_url: Option<String>,
     /// `STARMAIL_BACKUP_DIR`: where the worker writes encrypted tenant
     /// backups. Unset: backup and restore jobs fail with a clear error.
     pub backup_dir: Option<std::path::PathBuf>,
@@ -290,6 +294,20 @@ pub fn parse_public_api_url(raw: &str, dev: bool) -> Result<String, ConfigError>
         return Err(ConfigError::Invalid("STARMAIL_PUBLIC_API_URL"));
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+/// `STARMAIL_SOURCE_URL`: an absolute http(s) URL with no credentials.
+pub fn parse_source_url(raw: &str) -> Result<String, ConfigError> {
+    let url =
+        url::Url::parse(raw.trim()).map_err(|_| ConfigError::Invalid("STARMAIL_SOURCE_URL"))?;
+    if !matches!(url.scheme(), "https" | "http")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(ConfigError::Invalid("STARMAIL_SOURCE_URL"));
+    }
+    Ok(url.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,6 +577,11 @@ impl Config {
             raw => Some(parse_public_api_url(raw, dev)?),
         };
 
+        let source_url = match optional("STARMAIL_SOURCE_URL", "").trim() {
+            "" => None,
+            raw => Some(parse_source_url(raw)?),
+        };
+
         let backup_dir = match optional("STARMAIL_BACKUP_DIR", "").trim() {
             "" => None,
             raw if std::path::Path::new(raw).is_absolute() => Some(std::path::PathBuf::from(raw)),
@@ -689,6 +712,7 @@ impl Config {
             cell_public_url,
             webmail_origin,
             public_api_url,
+            source_url,
             backup_dir,
             backup_s3,
             audit_archive,

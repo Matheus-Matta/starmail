@@ -216,6 +216,11 @@ services:
       STARMAIL_EDGE_RELAY_KEY: /var/lib/starmail-edge/relay.key
       # Optional on top of the relay certificates; the same on every edge.
       STARMAIL_EDGE_RELAY_TOKEN: ${STARMAIL_EDGE_RELAY_TOKEN:-}
+      # Client addresses accepted from other hosts' edges: public, or any
+      # (edges that see private addresses: behind NAT, or in development).
+      STARMAIL_EDGE_RELAY_SOURCES: ${STARMAIL_EDGE_RELAY_SOURCES:-public}
+      # Named in the greetings mail clients see (AGPL source offer).
+      STARMAIL_SOURCE_URL: ${STARMAIL_SOURCE_URL:-}
       STARMAIL_EDGE_TLS_CERT: ${STARMAIL_EDGE_TLS_CERT:-}
       STARMAIL_EDGE_TLS_KEY: ${STARMAIL_EDGE_TLS_KEY:-}
       STARMAIL_EDGE_IMAPS_BIND: ${STARMAIL_EDGE_IMAPS_BIND:-}

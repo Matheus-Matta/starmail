@@ -476,8 +476,9 @@ impl Session<'_> {
         const CAPABILITY: &str =
             "IMAP4rev1 IMAP4rev2 SASL-IR LITERAL+ ID AUTH=PLAIN AUTH=OAUTHBEARER AUTH=XOAUTH2";
         self.send(&format!(
-            "* OK [CAPABILITY {CAPABILITY}] {} StarMail IMAP ready",
-            self.config.hostname
+            "* OK [CAPABILITY {CAPABILITY}] {} {}",
+            self.config.hostname,
+            self.config.greeting("StarMail IMAP ready")
         ))
         .await?;
         for _ in 0..MAX_COMMANDS {
@@ -647,8 +648,9 @@ impl Session<'_> {
 
     async fn submission(mut self) -> io::Result<()> {
         self.send(&format!(
-            "220 {} ESMTP StarMail submission",
-            self.config.hostname
+            "220 {} {}",
+            self.config.hostname,
+            self.config.greeting("ESMTP StarMail submission")
         ))
         .await?;
         let mut helo: Option<String> = None;
@@ -799,8 +801,12 @@ impl Session<'_> {
     // ------------------------------------------------------------ POP3
 
     async fn pop3(mut self) -> io::Result<()> {
-        self.send(&format!("+OK {} StarMail POP3 ready", self.config.hostname))
-            .await?;
+        self.send(&format!(
+            "+OK {} {}",
+            self.config.hostname,
+            self.config.greeting("StarMail POP3 ready")
+        ))
+        .await?;
         let mut user: Option<String> = None;
         for _ in 0..MAX_COMMANDS {
             let Some(line) = self.line().await? else {
@@ -1365,6 +1371,8 @@ mod tests {
             relay: None,
             relay_identity: None,
             relay_token: None,
+            relay_sources: crate::edge::relay::RelaySources::Any,
+            source_url: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1411,6 +1419,8 @@ mod tests {
             relay: None,
             relay_identity: None,
             relay_token: None,
+            relay_sources: crate::edge::relay::RelaySources::Any,
+            source_url: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

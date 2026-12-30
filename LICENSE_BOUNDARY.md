@@ -37,7 +37,8 @@ Every upstream refresh must repeat this process and pass all of the following:
 1. No build command enables `enterprise`.
 2. A licence scan finds no SEL-only Rust implementation in the build context.
 3. Unit, integration, authorization-isolation and data-leakage tests pass.
-4. AGPL source-offer and attribution requirements are prepared for deployment.
+4. AGPL source-offer and attribution requirements are prepared for deployment
+   ("Commercial deployment", below).
 
 ## Product architecture boundary
 
@@ -51,6 +52,50 @@ Keeping the control plane as a separate service creates a useful technical
 boundary, but it does not by itself settle AGPL obligations. Legal review is
 still required before deciding which StarMail components can remain private.
 
+
+## Commercial deployment
+
+This is the engineering checklist for running StarMail as a paid service.
+It does not replace the legal review above.
+
+What each part is:
+
+| Part | Licence | What the operator must do |
+| --- | --- | --- |
+| Stalwart (tenant cells), `stalwart/` | AGPL-3.0-only, modified (the SEL code removed, `enterprise` not built) | Offer its corresponding source to every user who reaches a cell over the network. Never ship or enable code under `LicenseRef-SEL`; buy a Stalwart Enterprise licence instead if an enterprise feature is ever needed. |
+| Bulwark (webmail and the StarMail administration screens), `bulwark/` | AGPL-3.0-only, modified | Offer its corresponding source the same way, and keep its copyright and licence notices. The administration screens built into it are part of that modified Bulwark and are offered with it. |
+| Control plane, edge, relay, cellcrypt, netguard, docker proxy, `control-plane/` | StarMail's own code | May stay proprietary: it links no Stalwart or Bulwark code and talks to the cells only over their HTTP, JMAP and mail protocols (licence gate, checks 4 and 5). Its image ships the notices of its dependencies (`THIRD_PARTY_NOTICES.md`). |
+| Observability stack | Upstream images, unmodified | Nothing beyond the upstream licences. |
+
+The source offer (AGPL section 13), set up for each deployment:
+
+1. Build the archives of the running versions:
+   `scripts/source-bundle.sh <dir>` (Stalwart and Bulwark with StarMail's
+   changes, their build files and licences, and `SOURCES.md` with their
+   SHA-256). Publish them, free of charge and without registration, for
+   as long as those versions run, and again after every upgrade.
+2. Set `STARMAIL_SOURCE_URL` to where they are published, on the API and
+   on every edge. The API then serves the offer at `GET /source` (public),
+   and the edges name it in their SMTP, IMAP, submission and POP3
+   greetings, which every mail client user sees.
+3. Set Bulwark's `SOURCE_CODE_URL` to the same place: the webmail shows it
+   in Settings > About.
+4. Link `/source` from the service's terms and its web pages.
+
+Where the code lives: the AGPL does not require publishing the control
+plane, but whatever is pushed to a public repository is public. If the
+control plane is to stay private, keep this monorepo private and publish
+only the archives of step 1 (or a separate public repository holding
+`stalwart/` and `bulwark/`).
+
+Dependencies: `scripts/license-gate.sh` fails when a control-plane
+dependency is under a copyleft or unknown licence, or when its notices are
+stale (regenerate them with `scripts/dependency-licences.py --notices
+control-plane/THIRD_PARTY_NOTICES.md`). Bulwark's own npm dependencies are
+part of an AGPL program and need only be compatible with it.
+
+Names: "Stalwart" and "Bulwark" are their authors' names; StarMail is sold
+under its own name and does not present itself as either product.
 
 ## Third-party services
 

@@ -40,6 +40,17 @@ paths:
       security: []
       responses:
         '200': { description: Process is alive }
+  /source:
+    get:
+      description: >-
+        Public offer of the corresponding source of the AGPL components users
+        reach over the network (the Stalwart cells, Bulwark), as AGPL section
+        13 requires: where it is published (`STARMAIL_SOURCE_URL`), the
+        components and the cell images in use. HTML, or JSON with
+        `Accept: application/json`.
+      security: []
+      responses:
+        '200': { description: The source offer }
   /health/ready:
     get:
       security: []

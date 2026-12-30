@@ -12,6 +12,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 2000 --create-home starmail \
     && install -d -o starmail -g starmail -m 0700 /var/lib/starmail/backups /var/lib/starmail-edge /var/lib/starmail-host
+COPY THIRD_PARTY_NOTICES.md /usr/share/doc/starmail/THIRD_PARTY_NOTICES.md
 COPY --from=builder /build/target/release/starmail-control-plane /usr/local/bin/starmail-control-plane
 COPY --from=builder /build/target/release/starmail-edge /usr/local/bin/starmail-edge
 COPY --from=builder /build/target/release/starmail-docker-proxy /usr/local/bin/starmail-docker-proxy

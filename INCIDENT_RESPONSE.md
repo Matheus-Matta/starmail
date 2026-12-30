@@ -429,6 +429,26 @@ role allows (R10).
 3. If a host may already be compromised, retire with `force` and treat
    the tenants' webhook secrets and SCIM tokens as exposed.
 
+### StarMailEdgeRelayProxyRefused
+
+A host's relay closed connections from another host's edge (the `host`
+label) because of their PROXY header: a malformed header, a destination
+other than the cell the relay connected to, or a client address that no
+client of that edge can have (`reason`: `malformed`, `destination`,
+`internal`, `private`). The asking edge presented its registered relay
+certificate, so the connections are that host's.
+
+1. Read the relay's log (`mail edge: relayed PROXY header refused`) for
+   the reason and the claimed source.
+2. `private` on a fleet whose edges see private client addresses (behind
+   a load balancer or NAT without PROXY, or in development): set
+   `STARMAIL_EDGE_RELAY_SOURCES=any` on every host's edge and restart it.
+3. Otherwise treat the host as compromised: its edge claimed loopback,
+   link-local or the cell's own address, or a destination it was not
+   given. Clear its relay fingerprint (`PATCH
+   /v1/platform/cell-hosts/{host}`, `relayFingerprint: null`) to cut it
+   off, cordon and drain it, and follow "Cell host lost, stolen or reimaged".
+
 ### StarMailScopedHostHoldsMasterKey
 
 The host's worker connects with the host's own database role, but was

@@ -5,7 +5,9 @@
 #   1. a Stalwart Rust file licensed only under LicenseRef-SEL;
 #   2. proprietary code that the upstream ossify.py tool would still remove;
 #   3. the `enterprise` Cargo feature enabled by default or by a build file;
-#   4. a StarMail-owned component depending on Stalwart's enterprise code.
+#   4. a StarMail-owned component depending on Stalwart's enterprise code;
+#   5. a control-plane dependency under a copyleft or unknown licence, or
+#      third-party notices that no longer match its dependencies.
 #
 # Usage: scripts/license-gate.sh [workspace-root]
 # Exit status: 0 when every check passes, 1 otherwise.
@@ -108,6 +110,25 @@ if [ -f "$ROOT/control-plane/Cargo.toml" ]; then
     else
         pass "control-plane does not link Stalwart crates"
     fi
+fi
+
+# 5. The control plane's own dependencies: permissive licences only, so it
+#    stays licensable on StarMail's terms; and the notices shipped in its
+#    image list exactly them.
+if [ -f "$ROOT/control-plane/Cargo.toml" ] && [ -n "$PYTHON" ]; then
+    notices=$(mktemp)
+    if report=$("$PYTHON" "$ROOT/scripts/dependency-licences.py" --notices "$notices" "$ROOT" 2>&1); then
+        pass "$report"
+    else
+        fail "control-plane dependency licences:"
+        echo "$report" | sed 's/^/       /'
+    fi
+    if [ -s "$notices" ] && diff -q --strip-trailing-cr "$notices" "$ROOT/control-plane/THIRD_PARTY_NOTICES.md" >/dev/null 2>&1; then
+        pass "control-plane/THIRD_PARTY_NOTICES.md is current"
+    else
+        fail "control-plane/THIRD_PARTY_NOTICES.md is stale: run scripts/dependency-licences.py --notices control-plane/THIRD_PARTY_NOTICES.md"
+    fi
+    rm -f "$notices"
 fi
 
 if [ "$failures" -gt 0 ]; then

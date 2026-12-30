@@ -71,6 +71,35 @@ tests:
         alertname: StarMailScopedHostHoldsMasterKey
         exp_alerts: []
 
+  # A relay refusing another host's PROXY headers.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_edge_relay_proxy_refused_total{job="starmail-edge", instance="mail-edge:9187", host="host-a", reason="internal"}'
+        values: "0x10 3x40"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: StarMailEdgeRelayProxyRefused
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: StarMailEdgeRelayProxyRefused
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              audience: platform
+              host: host-a
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailedgerelayproxyrefused
+              summary: 'A relay refused PROXY headers from the edge of cell host host-a'
+              description: >-
+                That host's edge, presenting its registered relay certificate,
+                named a client address it cannot have, another destination, or
+                sent no valid header. Either its edge is misconfigured (it sees
+                private client addresses: set STARMAIL_EDGE_RELAY_SOURCES=any on
+                the relays) or the host is forging client addresses.
+      - eval_time: 40m
+        alertname: StarMailEdgeRelayProxyRefused
+        exp_alerts: []
+
   # A tenant data-key rotation that does not finish.
   - interval: 1m
     input_series:

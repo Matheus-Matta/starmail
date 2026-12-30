@@ -73,6 +73,7 @@ pub struct EdgeMetrics {
     pub relayed: CounterVec,
     /// Connections other hosts' edges opened on this edge's relay.
     pub relay_accepted: CounterVec,
+    pub relay_proxy_refused: CounterVec,
     /// Relay connections accepted, by the host whose certificate opened them.
     pub relay_peers: CounterVec,
     routes: Mutex<Option<(Instant, usize)>>,
@@ -113,6 +114,11 @@ impl EdgeMetrics {
                 "Relay connections from other hosts' edges, by outcome.",
                 &["outcome"],
             ),
+            relay_proxy_refused: CounterVec::new(
+                "starmail_edge_relay_proxy_refused_total",
+                "Relay connections from another host's edge closed for their PROXY header, by that host and reason.",
+                &["host", "reason"],
+            ),
             relay_peers: CounterVec::new(
                 "starmail_edge_relay_peer_connections_total",
                 "Relay connections from other hosts' edges that presented a registered certificate, by that host.",
@@ -152,6 +158,7 @@ impl EdgeMetrics {
         self.route_refreshes.render(&mut out);
         self.relayed.render(&mut out);
         self.relay_accepted.render(&mut out);
+        self.relay_proxy_refused.render(&mut out);
         self.relay_peers.render(&mut out);
         let routes = *self.routes.lock().unwrap_or_else(|e| e.into_inner());
         Family::gauge(

@@ -7174,6 +7174,7 @@ async fn every_operation_is_isolated_between_tenants() {
     let classified = [
         ("GET", "/health/live"),
         ("GET", "/health/ready"),
+        ("GET", "/source"),
         ("GET", "/metrics"),
         ("GET", "/internal/v1/mail-routes"),
         ("GET", "/v1/alerts"),
@@ -7251,6 +7252,7 @@ async fn every_operation_is_isolated_between_tenants() {
     for uri in [
         "/health/live",
         "/health/ready",
+        "/source",
         "/v1/tenants",
         "/v1/audit-export/keys",
         "/v1/jobs",
@@ -8352,6 +8354,58 @@ async fn every_tenant_secret_purpose_is_storable() {
         .await
         .unwrap_or_else(|error| panic!("{purpose}: {error}"));
     }
+}
+
+/// `/source`: the AGPL source offer, public, naming where the source is.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn the_source_offer_is_public() {
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let auth = Authenticator::Dev {
+        admin_token: Arc::from(ADMIN),
+        actor_tokens: Arc::from(Vec::new()),
+    };
+    let get = |source: Option<&str>, accept: &'static str| {
+        let app = api::router(
+            AppState::with_auth(h.pool.clone(), auth.clone(), h.secrets.clone())
+                .with_cell_images(vec!["starmail/stalwart-oss:1.3.2".to_owned()])
+                .with_source_url(source.map(str::to_owned)),
+        );
+        async move {
+            let request = Request::builder()
+                .uri("/source")
+                .header("accept", accept)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    let url = "https://source.example/starmail?v=1&x=<y>";
+    let (status, page) = get(Some(url), "text/html").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Affero General Public License"), "{page}");
+    assert!(
+        page.contains("https://source.example/starmail?v=1&amp;x=&lt;y&gt;"),
+        "{page}"
+    );
+    assert!(page.contains("Stalwart Mail Server") && page.contains("Bulwark Webmail"));
+    assert!(page.contains("starmail/stalwart-oss:1.3.2"));
+    let (status, body) = get(Some("https://source.example/s"), "application/json").await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["data"]["sourceUrl"], "https://source.example/s");
+    assert_eq!(body["data"]["components"][0]["licence"], "AGPL-3.0-only");
+    assert_eq!(
+        body["data"]["cellImages"],
+        json!(["starmail/stalwart-oss:1.3.2"])
+    );
+    let (status, page) = get(None, "text/html").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("STARMAIL_SOURCE_URL"), "{page}");
 }
 
 /// HA: two API replicas on one database spend the same budgets; with the

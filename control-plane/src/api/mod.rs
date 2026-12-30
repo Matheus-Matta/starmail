@@ -23,6 +23,7 @@ mod platform_keys;
 mod scim;
 mod scim_tokens;
 mod secret_notices;
+mod source;
 mod sso;
 mod tenants;
 mod webhooks;
@@ -85,6 +86,8 @@ pub struct AppState {
     /// Cell data volumes are encrypted (`STARMAIL_CELL_ENCRYPTION=luks`):
     /// report the cells that are not yet.
     pub cell_encryption: bool,
+    /// `STARMAIL_SOURCE_URL`: the AGPL source offer shown on `/source`.
+    pub source_url: Option<Arc<str>>,
 }
 
 impl AppState {
@@ -121,6 +124,7 @@ impl AppState {
             rate_limiter: None,
             cell_images: Arc::from(Vec::new()),
             cell_encryption: false,
+            source_url: None,
         }
     }
 
@@ -144,6 +148,7 @@ impl AppState {
             rate_limiter: None,
             cell_images: Arc::from(Vec::new()),
             cell_encryption: false,
+            source_url: None,
         }
     }
 
@@ -160,6 +165,11 @@ impl AppState {
     }
 
     /// Limits request rates (`None`: unlimited, as in tests).
+    pub fn with_source_url(mut self, url: Option<String>) -> Self {
+        self.source_url = url.map(Arc::from);
+        self
+    }
+
     pub fn with_rate_limits(mut self, config: Option<crate::rate_limit::RateLimitConfig>) -> Self {
         // Call after the machine tokens are set: they are never limited by
         // another client's failed authentications.
@@ -269,6 +279,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health/live", get(health::live))
         .route("/health/ready", get(health::ready))
         .route("/openapi.yaml", get(openapi))
+        .route("/source", get(source::offer))
         .route("/metrics", get(metrics::scrape))
         .route("/internal/v1/mail-routes", get(mail_routes::list))
         .nest("/v1/tenants", tenants::routes())
