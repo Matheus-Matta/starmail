@@ -64,7 +64,10 @@ x-worker-environment: &worker-environment
   STARMAIL_DOCKER_IMAGE: ${STARMAIL_CELL_IMAGE:-starmail/stalwart-oss:1.3.2}
   STARMAIL_CELL_UPGRADE_IMAGES: ${STARMAIL_CELL_UPGRADE_IMAGES:-}
   STARMAIL_CELL_ENCRYPTION: ${STARMAIL_CELL_ENCRYPTION:-off}
-  STARMAIL_CELLCRYPT_URL: http://cellcrypt:7300
+  # TLS: cellcrypt writes its certificate to a volume the worker reads;
+  # no other certificate is accepted.
+  STARMAIL_CELLCRYPT_URL: https://cellcrypt:7300
+  STARMAIL_CELLCRYPT_CERT: /cellcrypt-tls/cellcrypt.crt
   STARMAIL_CELLCRYPT_TOKEN: ${STARMAIL_CELLCRYPT_TOKEN:-dev-cellcrypt-token-change-me-000000000000000}
   STARMAIL_CELL_VOLUME_BYTES: ${STARMAIL_CELL_VOLUME_BYTES:-21474836480}
   STARMAIL_DOMAIN_VERIFICATION: ${STARMAIL_DOMAIN_VERIFICATION:-dns}
@@ -118,6 +121,7 @@ services:
       - ${STARMAIL_BACKUP_HOST_DIR:-starmail-cell-host-backups}:/var/lib/starmail/backups
       - starmail-cell-host-netguard:/run/starmail-netguard:ro
       - starmail-cell-host-key:/var/lib/starmail-host
+      - starmail-cell-host-cellcrypt-tls:/cellcrypt-tls:ro
     networks: [default, docker-control]
     depends_on:
       docker-proxy:
@@ -157,6 +161,8 @@ services:
     privileged: true
     environment:
       STARMAIL_CELLCRYPT_BIND: 0.0.0.0:7300
+      # Its TLS certificate, for the worker; the key stays in /store.
+      STARMAIL_CELLCRYPT_TLS_CERT: /tls/cellcrypt.crt
       STARMAIL_CELLCRYPT_TOKEN: ${STARMAIL_CELLCRYPT_TOKEN:-dev-cellcrypt-token-change-me-000000000000000}
       STARMAIL_DOCKER_RESOURCE_PREFIX: starmail
       RUST_LOG: starmail_control_plane=info
@@ -168,9 +174,10 @@ services:
         bind:
           propagation: rshared
       - /var/lib/starmail-cellcrypt:/store
+      - starmail-cell-host-cellcrypt-tls:/tls
     networks: [docker-control]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7300/health"]
+      test: ["CMD", "curl", "-fsSk", "https://127.0.0.1:7300/health"]
       interval: 10s
       timeout: 3s
       retries: 10
@@ -259,3 +266,4 @@ volumes:
   starmail-cell-host-edge:
   starmail-cell-host-netguard:
   starmail-cell-host-key:
+  starmail-cell-host-cellcrypt-tls:

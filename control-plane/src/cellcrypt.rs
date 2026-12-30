@@ -3,15 +3,20 @@
 //! Each cell's data volume is backed by a LUKS2 image of its own, keyed by
 //! a random 256-bit key per tenant and host that the control plane keeps
 //! sealed under the tenant's data key (`cell_volume_keys`; earlier
-//! releases: `tenant_secrets`, purpose `cell_volume_key`). The keys never
-//! touch the host's disk.
+//! releases: `tenant_secrets`, purpose `cell_volume_key`). Volume keys never
+//! touch the host's disk; cellcrypt's own TLS key does (in its store).
 //!
 //! `starmail-cellcrypt` is a small daemon on the host (privileged: it drives
 //! dm-crypt, loop devices and mounts in the host's mount namespace). It
 //! keeps one image per volume (`<store>/<volume>.img`, sparse) and mounts
 //! the opened, ext4-formatted image over the Docker volume's directory, so
-//! the cell writes only through the encryption layer. The worker asks it,
-//! over the internal docker-control network with a bearer token, to:
+//! the cell writes only through the encryption layer. It serves HTTPS with
+//! a certificate of its own, made on first start: the private key stays in
+//! its store, the certificate is written where the worker reads it
+//! (`STARMAIL_CELLCRYPT_TLS_CERT`, a volume shared read-only), and the
+//! worker accepts no other certificate (its SHA-256 is the pin), so volume
+//! keys never cross the network in clear. The worker asks it, over the
+//! internal docker-control network with a bearer token, to:
 //!
 //! * open a volume (`PUT /v1/volumes/{name}`): create and format the image
 //!   on first use, open it with the tenant's key, grow it when asked for
@@ -578,6 +583,11 @@ pub struct ServerConfig {
     pub prefix: String,
     pub volumes_dir: PathBuf,
     pub store_dir: PathBuf,
+    /// `STARMAIL_CELLCRYPT_TLS_CERT` (default `/tls/cellcrypt.crt`): where
+    /// the certificate is written for the worker; `off` serves plain HTTP.
+    pub tls_cert: Option<PathBuf>,
+    /// `STARMAIL_CELLCRYPT_TLS_KEY` (default `<store>/cellcrypt.key`).
+    pub tls_key: PathBuf,
 }
 
 impl ServerConfig {
@@ -588,7 +598,20 @@ impl ServerConfig {
         if token.len() < 32 {
             return Err("STARMAIL_CELLCRYPT_TOKEN must be at least 32 characters".into());
         }
+        let store_dir: PathBuf = var("STARMAIL_CELLCRYPT_STORE_DIR")
+            .unwrap_or_else(|| "/store".to_owned())
+            .into();
+        let tls_cert = match var("STARMAIL_CELLCRYPT_TLS_CERT").as_deref() {
+            Some("off") => None,
+            Some(path) => Some(path.into()),
+            None => Some("/tls/cellcrypt.crt".into()),
+        };
+        let tls_key = var("STARMAIL_CELLCRYPT_TLS_KEY")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| store_dir.join("cellcrypt.key"));
         Ok(Self {
+            tls_cert,
+            tls_key,
             bind: var("STARMAIL_CELLCRYPT_BIND")
                 .unwrap_or_else(|| "0.0.0.0:7300".to_owned())
                 .parse()
@@ -598,9 +621,7 @@ impl ServerConfig {
             volumes_dir: var("STARMAIL_CELLCRYPT_VOLUMES_DIR")
                 .unwrap_or_else(|| "/volumes".to_owned())
                 .into(),
-            store_dir: var("STARMAIL_CELLCRYPT_STORE_DIR")
-                .unwrap_or_else(|| "/store".to_owned())
-                .into(),
+            store_dir,
         })
     }
 }
@@ -632,8 +653,125 @@ pub async fn serve(config: ServerConfig) -> std::io::Result<()> {
     std::fs::create_dir_all(&config.store_dir)?;
     set_mode(&config.store_dir, 0o700)?;
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
-    info!(bind = %config.bind, "cellcrypt listening");
-    axum::serve(listener, router(volumes, &config.token)).await
+    let app = router(volumes, &config.token);
+    let Some(cert) = &config.tls_cert else {
+        warn!(bind = %config.bind, "cellcrypt listening without TLS: volume keys cross the network in clear");
+        return axum::serve(listener, app).await;
+    };
+    let (tls, fingerprint) = server_tls(cert, &config.tls_key)?;
+    info!(bind = %config.bind, %fingerprint, "cellcrypt listening (TLS)");
+    axum::serve(TlsListener::new(listener, tls), app).await
+}
+
+/// The server's certificate and key: loaded, or made (self-signed) when
+/// either is missing. The key is written only to its own path (0600); the
+/// certificate is replaced atomically, so the worker never reads half of
+/// it.
+pub fn server_tls(cert: &Path, key: &Path) -> std::io::Result<(Arc<rustls::ServerConfig>, String)> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let invalid = |error: &dyn std::fmt::Display| std::io::Error::other(error.to_string());
+    if !(cert.exists() && key.exists()) {
+        let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| invalid(&e))?;
+        let mut params =
+            rcgen::CertificateParams::new(vec!["cellcrypt".to_owned()]).map_err(|e| invalid(&e))?;
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "cellcrypt");
+        let certificate = params.self_signed(&pair).map_err(|e| invalid(&e))?;
+        if let Some(dir) = key.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let _ = std::fs::remove_file(key);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(key)?
+            .write_all(pair.serialize_pem().as_bytes())?;
+        if let Some(dir) = cert.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let partial = cert.with_extension("crt.partial");
+        std::fs::write(&partial, certificate.pem())?;
+        std::fs::rename(&partial, cert)?;
+        info!(cert = %cert.display(), "cellcrypt: TLS certificate made");
+    }
+    let chain = CertificateDer::pem_file_iter(cert)
+        .and_then(|iter| iter.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| invalid(&e))?;
+    let first = chain
+        .first()
+        .ok_or_else(|| std::io::Error::other("no certificate in the cellcrypt certificate file"))?;
+    let fingerprint = crate::cell_tls::fingerprint(first);
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| invalid(&e))?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| invalid(&e))?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .map_err(|e| invalid(&e))?;
+    Ok((Arc::new(config), fingerprint))
+}
+
+/// TLS connections for `axum::serve`: handshakes run in their own tasks
+/// (ten seconds at most), so a slow client holds up no other.
+pub struct TlsListener {
+    incoming: tokio::sync::mpsc::Receiver<(
+        tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+        std::net::SocketAddr,
+    )>,
+    local: std::net::SocketAddr,
+}
+
+impl TlsListener {
+    pub fn new(listener: tokio::net::TcpListener, tls: Arc<rustls::ServerConfig>) -> Self {
+        let local = listener
+            .local_addr()
+            .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
+        let (sender, incoming) = tokio::sync::mpsc::channel(64);
+        let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer)) = listener.accept().await else {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                };
+                let (acceptor, sender) = (acceptor.clone(), sender.clone());
+                tokio::spawn(async move {
+                    let handshake = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        acceptor.accept(stream),
+                    );
+                    if let Ok(Ok(stream)) = handshake.await {
+                        let _ = sender.send((stream, peer)).await;
+                    }
+                });
+            }
+        });
+        Self { incoming, local }
+    }
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.incoming.recv().await {
+            Some(connection) => connection,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.local)
+    }
 }
 
 fn authorized(state: &ServerState, headers: &HeaderMap) -> bool {
@@ -746,8 +884,11 @@ async fn destroy(
 /// The worker's side: `STARMAIL_CELL_ENCRYPTION=luks`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CellCryptConfig {
-    /// `STARMAIL_CELLCRYPT_URL`, e.g. `http://cellcrypt:7300`.
+    /// `STARMAIL_CELLCRYPT_URL`, e.g. `https://cellcrypt:7300`.
     pub url: String,
+    /// `STARMAIL_CELLCRYPT_CERT`: cellcrypt's certificate (PEM), the only
+    /// one accepted over https.
+    pub cert: Option<PathBuf>,
     /// `STARMAIL_CELLCRYPT_TOKEN`.
     pub token: String,
     /// `STARMAIL_CELL_VOLUME_BYTES`: each image's size (sparse; grown, never
@@ -765,6 +906,8 @@ impl CellCryptConfig {
 pub enum ClientError {
     #[error("cellcrypt request failed: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("cellcrypt TLS: {0}")]
+    Tls(String),
     #[error("cellcrypt refused ({status}): {code}: {message}")]
     Refused {
         status: u16,
@@ -773,20 +916,71 @@ pub enum ClientError {
     },
 }
 
+/// A client and the modification time of the certificate it pins.
+type PinnedClient = (Option<std::time::SystemTime>, reqwest::Client);
+
 #[derive(Clone)]
 pub struct CellCryptClient {
     config: CellCryptConfig,
-    http: reqwest::Client,
+    http: Arc<std::sync::Mutex<Option<PinnedClient>>>,
 }
 
 impl CellCryptClient {
     pub fn new(config: CellCryptConfig) -> Result<Self, ClientError> {
+        if !config.url.starts_with("https://") {
+            warn!(url = %config.url, "cellcrypt without TLS: volume keys cross the network in clear");
+        }
         Ok(Self {
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(1800))
-                .build()?,
             config,
+            http: Arc::default(),
         })
+    }
+
+    /// The HTTP client: over https, pinned to the certificate in
+    /// `config.cert`, reloaded when that file changes (cellcrypt made a new
+    /// one).
+    fn http(&self) -> Result<reqwest::Client, ClientError> {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        let builder = || reqwest::Client::builder().timeout(std::time::Duration::from_secs(1800));
+        let mut cached = self
+            .http
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.config.url.starts_with("https://") {
+            if let Some((_, client)) = &*cached {
+                return Ok(client.clone());
+            }
+            let client = builder().build()?;
+            *cached = Some((None, client.clone()));
+            return Ok(client);
+        }
+        let cert = self.config.cert.as_ref().ok_or_else(|| {
+            ClientError::Tls("no certificate to pin (STARMAIL_CELLCRYPT_CERT)".to_owned())
+        })?;
+        let modified = std::fs::metadata(cert)
+            .and_then(|meta| meta.modified())
+            .ok();
+        if let Some((when, client)) = &*cached
+            && when.is_some()
+            && *when == modified
+        {
+            return Ok(client.clone());
+        }
+        let pem = std::fs::read(cert)
+            .map_err(|error| ClientError::Tls(format!("{}: {error}", cert.display())))?;
+        let der = CertificateDer::pem_slice_iter(&pem)
+            .next()
+            .and_then(Result::ok)
+            .ok_or_else(|| ClientError::Tls(format!("{}: no certificate", cert.display())))?;
+        let pin = crate::cell_tls::fingerprint(&der);
+        let tls = crate::edge::client::CellTls::new()
+            .pinned(&pin)
+            .ok_or_else(|| ClientError::Tls("invalid pin".to_owned()))?;
+        let client = builder()
+            .tls_backend_preconfigured(rustls::ClientConfig::clone(&tls))
+            .build()?;
+        *cached = Some((modified, client.clone()));
+        Ok(client)
     }
 
     pub fn volume_bytes(&self) -> u64 {
@@ -822,7 +1016,7 @@ impl CellCryptClient {
 
     pub async fn state(&self, volume: &str) -> Result<VolumeState, ClientError> {
         Ok(self
-            .send(self.http.get(self.url(&format!("/v1/volumes/{volume}"))))
+            .send(self.http()?.get(self.url(&format!("/v1/volumes/{volume}"))))
             .await?
             .unwrap_or_default())
     }
@@ -833,7 +1027,7 @@ impl CellCryptClient {
             volumes: BTreeMap<String, VolumeState>,
         }
         Ok(self
-            .send::<Listing>(self.http.get(self.url("/v1/volumes")))
+            .send::<Listing>(self.http()?.get(self.url("/v1/volumes")))
             .await?
             .map(|listing| listing.volumes)
             .unwrap_or_default())
@@ -856,7 +1050,7 @@ impl CellCryptClient {
         };
         Ok(self
             .send(
-                self.http
+                self.http()?
                     .put(self.url(&format!("/v1/volumes/{volume}")))
                     .json(&request),
             )
@@ -866,7 +1060,8 @@ impl CellCryptClient {
 
     pub async fn destroy(&self, volume: &str) -> Result<(), ClientError> {
         self.send::<serde_json::Value>(
-            self.http.delete(self.url(&format!("/v1/volumes/{volume}"))),
+            self.http()?
+                .delete(self.url(&format!("/v1/volumes/{volume}"))),
         )
         .await?;
         Ok(())
@@ -1161,6 +1356,67 @@ mod tests {
         assert!(mounted_in(info, Path::new("/mnt/a b")));
         assert!(mounted_in(info, Path::new("/v/_data")));
         assert!(!mounted_in(info, Path::new("/v")));
+    }
+
+    #[tokio::test]
+    async fn the_worker_reaches_cellcrypt_only_over_its_pinned_certificate() {
+        let (_, volumes, root) = setup();
+        let token = "t".repeat(32);
+        let cert = root.join("tls").join("cellcrypt.crt");
+        let key = root.join("private").join("cellcrypt.key");
+        let (tls, fingerprint) = server_tls(&cert, &key).unwrap();
+        // Made once, then loaded with the same pin.
+        assert_eq!(server_tls(&cert, &key).unwrap().1, fingerprint);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = router(Arc::new(volumes), &token);
+        tokio::spawn(async move {
+            let _ = axum::serve(TlsListener::new(listener, tls), app).await;
+        });
+        let client = |url: String, cert: Option<PathBuf>| {
+            CellCryptClient::new(CellCryptConfig {
+                url,
+                cert,
+                token: token.clone(),
+                volume_bytes: MIN_SIZE_BYTES,
+            })
+            .unwrap()
+        };
+        let https = format!("https://127.0.0.1:{port}");
+        assert!(
+            client(https.clone(), Some(cert.clone()))
+                .list()
+                .await
+                .is_ok()
+        );
+        // Another certificate, none at all, or plain HTTP: no answer.
+        let other = root.join("other").join("cellcrypt.crt");
+        server_tls(&other, &root.join("other").join("cellcrypt.key")).unwrap();
+        assert!(matches!(
+            client(https.clone(), Some(other)).list().await,
+            Err(ClientError::Http(_))
+        ));
+        assert!(matches!(
+            client(https.clone(), Some(root.join("missing.crt")))
+                .list()
+                .await,
+            Err(ClientError::Tls(_))
+        ));
+        assert!(
+            client(format!("http://127.0.0.1:{port}"), None)
+                .list()
+                .await
+                .is_err()
+        );
+        // A new certificate (the key lost): the client follows the file.
+        std::fs::remove_file(&key).unwrap();
+        let pinned = client(https.clone(), Some(cert.clone()));
+        assert!(pinned.list().await.is_ok());
+        let (_, renewed) = server_tls(&cert, &key).unwrap();
+        assert_ne!(renewed, fingerprint);
+        // The running server still has the old certificate: refused now.
+        assert!(pinned.list().await.is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

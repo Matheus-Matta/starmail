@@ -26,7 +26,10 @@ x-control-plane-environment: &control-plane-environment
   # "Encrypted cell volumes"): `luks` with the cellcrypt service below
   # (`--profile encryption`), `off` to keep volumes plain.
   STARMAIL_CELL_ENCRYPTION: ${STARMAIL_CELL_ENCRYPTION:-off}
-  STARMAIL_CELLCRYPT_URL: http://cellcrypt:7300
+  # TLS: cellcrypt writes its certificate to a volume the worker reads;
+  # no other certificate is accepted.
+  STARMAIL_CELLCRYPT_URL: https://cellcrypt:7300
+  STARMAIL_CELLCRYPT_CERT: /cellcrypt-tls/cellcrypt.crt
   STARMAIL_CELLCRYPT_TOKEN: ${STARMAIL_CELLCRYPT_TOKEN:-dev-cellcrypt-token-change-me-000000000000000}
   STARMAIL_CELL_VOLUME_BYTES: ${STARMAIL_CELL_VOLUME_BYTES:-21474836480}
   # dns (default) or accept-all (development only, never with OIDC).
@@ -204,6 +207,7 @@ services:
     volumes:
       - starmail-control-plane-backups:/var/lib/starmail/backups
       - starmail-netguard-status:/run/starmail-netguard:ro
+      - starmail-cellcrypt-tls:/cellcrypt-tls:ro
     networks: [default, docker-control]
     depends_on:
       postgres:
@@ -265,6 +269,8 @@ services:
     privileged: true
     environment:
       STARMAIL_CELLCRYPT_BIND: 0.0.0.0:7300
+      # Its TLS certificate, for the worker; the key stays in /store.
+      STARMAIL_CELLCRYPT_TLS_CERT: /tls/cellcrypt.crt
       STARMAIL_CELLCRYPT_TOKEN: ${STARMAIL_CELLCRYPT_TOKEN:-dev-cellcrypt-token-change-me-000000000000000}
       STARMAIL_DOCKER_RESOURCE_PREFIX: starmail
       RUST_LOG: starmail_control_plane=info
@@ -276,9 +282,10 @@ services:
         bind:
           propagation: rshared
       - /var/lib/starmail-cellcrypt:/store
+      - starmail-cellcrypt-tls:/tls
     networks: [docker-control]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7300/health"]
+      test: ["CMD", "curl", "-fsSk", "https://127.0.0.1:7300/health"]
       interval: 10s
       timeout: 3s
       retries: 10
@@ -470,6 +477,7 @@ networks:
 
 volumes:
   starmail-control-plane-db:
+  starmail-cellcrypt-tls:
   starmail-control-plane-backups:
   starmail-edge-state:
   starmail-netguard-status:

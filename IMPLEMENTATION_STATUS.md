@@ -3113,3 +3113,48 @@ Not covered:
   the source archives (the owner's decision).
 - Bulwark's npm dependencies are not checked (an AGPL program; only
   compatibility matters).
+
+## 2026-12-30 — The worker reaches cellcrypt over pinned TLS (R6)
+
+Delivered:
+
+- `src/cellcrypt.rs`:
+  - cellcrypt serves HTTPS (`TlsListener`: handshakes in their own tasks,
+    ten seconds at most). Its certificate is made on first start
+    (`server_tls`): the key stays in its store (0600,
+    `STARMAIL_CELLCRYPT_TLS_KEY`), the certificate is written atomically
+    where the worker reads it (`STARMAIL_CELLCRYPT_TLS_CERT`, default
+    `/tls/cellcrypt.crt`; `off` serves plain HTTP, with a warning).
+  - The worker's client pins that certificate's SHA-256
+    (`STARMAIL_CELLCRYPT_CERT`) and reloads it when the file changes; an
+    `http://` URL still works, with a warning.
+- Compose (both files): `https://cellcrypt:7300`, a volume for the
+  certificate (read-only in the worker), the health check over https.
+- README (encrypted volumes), THREAT_MODEL (R6).
+
+Validation:
+
+- Unit 163 (new
+  `the_worker_reaches_cellcrypt_only_over_its_pinned_certificate`: the
+  pinned client works; another certificate, a missing one or plain HTTP
+  get nothing; a renewed certificate is followed from the file), routes 1,
+  clippy clean.
+- Integration: 30 of 30.
+- Live (`e2e_crypt` plain then luks, on this Docker): 36 of 36 on the third
+  run. The first run passed 34: two checks in the script were out of date
+  (the volume key is now in `cell_volume_keys`, and the store now also
+  holds cellcrypt's TLS key, which is not a volume key). The second passed
+  35: the worker had reopened the closed volume within the check's 15 s
+  wait, so the listing showed the mounted encrypted filesystem; the check
+  now looks after 3 s and accepts a volume already reopened.
+  `e2e_crypt_tls`: 6 of 6. cellcrypt serves TLS; the worker uses https
+  and holds only the certificate; cellcrypt's key is 0600 in its store;
+  plain HTTP gets no answer; the certificate the worker pins is the one
+  cellcrypt logged.
+
+Not covered yet:
+
+- cellcrypt's TLS key is on the host's disk, in its store (an attacker
+  there could impersonate cellcrypt to the worker, not read recorded
+  traffic).
+- dm-integrity (authenticated encryption).

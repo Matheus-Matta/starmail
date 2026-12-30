@@ -485,8 +485,15 @@ impl Config {
                     if !crate::cellcrypt::CellCryptConfig::volume_bytes_valid(volume_bytes) {
                         return Err(ConfigError::Invalid("STARMAIL_CELL_VOLUME_BYTES"));
                     }
+                    let cert = url.starts_with("https://").then(|| {
+                        std::path::PathBuf::from(optional(
+                            "STARMAIL_CELLCRYPT_CERT",
+                            "/cellcrypt-tls/cellcrypt.crt",
+                        ))
+                    });
                     Some(crate::cellcrypt::CellCryptConfig {
                         url,
+                        cert,
                         token,
                         volume_bytes,
                     })

@@ -1354,8 +1354,10 @@ With `STARMAIL_CELL_ENCRYPTION=luks` each cell's mail is encrypted at rest
 with a key of its tenant's own (THREAT_MODEL.md, R6):
 
 - The worker keeps a random 256-bit key per tenant and host, sealed under
-  the tenant's data key in `cell_volume_keys`. No key is ever written to a
-  cell host's disk. A host's database role reads only its own host's
+  the tenant's data key in `cell_volume_keys`. No volume key is ever
+  written to a cell host's disk (the only key there is cellcrypt's own TLS
+  key, which authenticates it to the worker; TLS 1.3's ephemeral key
+  exchange means it opens no recorded traffic). A host's database role reads only its own host's
   keys. A cell moved to another host is restored into a volume formatted
   under a new key of that host, which the host it left never sees, and
   releasing the old cell deletes the old host's key (`volumeKeyDeleted`
@@ -1366,7 +1368,15 @@ with a key of its tenant's own (THREAT_MODEL.md, R6):
   deletes it.
 - `starmail-cellcrypt` (`src/cellcrypt.rs`; Compose service `cellcrypt`,
   `--profile encryption`) runs on the cell host, privileged, on the
-  internal docker-control network with `STARMAIL_CELLCRYPT_TOKEN`. For each
+  internal docker-control network with `STARMAIL_CELLCRYPT_TOKEN`. It
+  serves HTTPS with a certificate it makes on first start: the key stays
+  in its store (`/store/cellcrypt.key`), the certificate goes to a volume
+  the worker mounts read-only (`STARMAIL_CELLCRYPT_TLS_CERT`, worker
+  `STARMAIL_CELLCRYPT_CERT`), and the worker accepts only that
+  certificate (its SHA-256), reloading it when it changes. Volume keys
+  never cross the network in clear. An `http://` `STARMAIL_CELLCRYPT_URL`
+  (with `STARMAIL_CELLCRYPT_TLS_CERT=off` on cellcrypt) still works, with a
+  warning. For each
   data volume it keeps a sparse LUKS2 image (aes-xts-plain64, 512-bit key)
   of `STARMAIL_CELL_VOLUME_BYTES` (default 20 GiB; raising it grows images
   on their next opening) in `/var/lib/starmail-cellcrypt`, and mounts its
