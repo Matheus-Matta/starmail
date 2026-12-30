@@ -9283,3 +9283,372 @@ async fn tenants_are_told_which_secrets_to_rotate() {
     assert_eq!(told, [json!(1), json!(1)]);
     worker.abort();
 }
+
+/// R10: a host-scoped worker connects with its host's own database role.
+/// Row-level security shows it only the tenants on its host (and one moving
+/// off it); platform secrets and other tenants' integrations are out of its
+/// reach; and it still does its host's work, a move included.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn host_scoped_workers_see_only_their_hosts_tenants() {
+    use sqlx::postgres::PgConnectOptions;
+    use starmail_control_plane::backup::BackupStore;
+    use std::str::FromStr;
+
+    const ROLE: &str = "starmail_it_host_b";
+    const PASSWORD: &str = "it-host-b-password-0000";
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    keys::load_root(&h.pool, h.secrets.clone()).await.unwrap();
+    // Roles belong to the cluster: made once, the password set each run.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DO $$ BEGIN
+           IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{ROLE}') THEN
+             CREATE ROLE {ROLE} LOGIN IN ROLE starmail_cell_host;
+           END IF;
+         END $$"
+    )))
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER ROLE {ROLE} PASSWORD '{PASSWORD}'"
+    )))
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let database = sqlx::query_scalar::<_, String>("SELECT current_database()")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT CONNECT ON DATABASE {database} TO {ROLE}"
+    )))
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO cell_hosts (id) VALUES ('host-a'), ('host-b')")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let options = PgConnectOptions::from_str(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .unwrap()
+        .username(ROLE)
+        .password(PASSWORD);
+    let scoped = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
+        .unwrap();
+
+    // Not mapped to a host yet: a scoped worker refuses to start.
+    let host_b_worker = |pool: PgPool, host: &str| {
+        Worker::new(
+            pool,
+            "host-b-scoped".to_owned(),
+            Duration::from_millis(10),
+            3,
+            Provisioner::Mock,
+            h.secrets.clone().with_root(&[7; 32]),
+            DomainVerifier::AcceptAll,
+        )
+        .with_cell_host(host)
+        .with_host_scope(true)
+        .with_usage_interval(Duration::from_secs(3600))
+    };
+    let refused = host_b_worker(scoped.clone(), "host-b").run().await;
+    assert!(
+        matches!(
+            refused,
+            Err(starmail_control_plane::worker::WorkerRunError::HostScope { .. })
+        ),
+        "{refused:?}"
+    );
+    // The owner's pool is not scoped either.
+    let refused = host_b_worker(h.pool.clone(), "host-b").run().await;
+    assert!(refused.is_err());
+    sqlx::query("INSERT INTO cell_host_roles (role, host) VALUES ($1, 'host-b')")
+        .bind(ROLE)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    // Mapped to host-b, so not usable as host-a.
+    let refused = host_b_worker(scoped.clone(), "host-a").run().await;
+    assert!(refused.is_err());
+
+    let root = std::env::temp_dir().join(format!("starmail-it-scoped-{}", Uuid::now_v7().simple()));
+    let store = BackupStore::new(&root);
+    let fleet = {
+        let worker = h
+            .worker("host-a-fleet")
+            .with_cell_host("host-a")
+            .with_backup_store(Some(store.clone()))
+            .with_shared_backups(true)
+            .with_usage_interval(Duration::from_secs(3600));
+        tokio::spawn(async move {
+            let _ = worker.run().await;
+        })
+    };
+    let scoped_worker = {
+        let worker = host_b_worker(scoped.clone(), "host-b")
+            .with_backup_store(Some(store.clone()))
+            .with_shared_backups(true);
+        tokio::spawn(async move {
+            let _ = worker.run().await;
+        })
+    };
+    h.wait_for(
+        "both hosts to check in",
+        "SELECT count(*) = 2 FROM cell_hosts WHERE last_seen_at IS NOT NULL AND $1 = $1",
+        "x",
+    )
+    .await;
+
+    let place = |key: &'static str, slug: &'static str, host: &'static str| {
+        let h = &h;
+        async move {
+            let (status, body) = h
+                .admin(
+                    "POST",
+                    "/v1/tenants",
+                    Some(key),
+                    Some(json!({"slug": slug, "displayName": slug, "cellHost": host})),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["data"]["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let on_a = place("scoped-a", "scoped-a", "host-a").await;
+    let on_b = place("scoped-b", "scoped-b", "host-b").await;
+    h.wait_tenant(&on_a, "active").await;
+    h.wait_tenant(&on_b, "active").await;
+    let domain_b = h.create_domain(&on_b, "scoped-b.example").await;
+    h.wait_for(
+        "host-b's domain to be active",
+        "SELECT EXISTS (SELECT 1 FROM domains WHERE id = $1::uuid AND status = 'active')",
+        &domain_b,
+    )
+    .await;
+    let (status, body) = h.create_mailbox(&on_b, &domain_b, "alice").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    h.wait_mailbox(body["data"]["id"].as_str().unwrap(), "active")
+        .await;
+    assert_eq!(
+        audit_actor(&h, &on_b, "tenant.provisioned")
+            .await
+            .as_deref(),
+        Some("system:host-b-scoped"),
+        "the scoped worker provisioned its tenant"
+    );
+    // A webhook endpoint and a SCIM token of the host-b tenant: its worker
+    // still cannot read them.
+    let (status, _) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{on_b}/scim-tokens"),
+            Some("scoped-scim"),
+            Some(json!({"description": "IdP", "expiresInDays": 30})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // What the host role sees.
+    let count = |sql: &'static str| {
+        let scoped = scoped.clone();
+        async move { sqlx::query_scalar::<_, i64>(sql).fetch_one(&scoped).await }
+    };
+    assert_eq!(count("SELECT count(*) FROM tenants").await.unwrap(), 1);
+    let visible: Uuid = sqlx::query_scalar("SELECT id FROM tenants")
+        .fetch_one(&scoped)
+        .await
+        .unwrap();
+    assert_eq!(visible.to_string(), on_b);
+    for table in ["cells", "tenant_secrets", "jobs", "domains", "mailboxes"] {
+        let other: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {table} WHERE tenant_id = $1::uuid"
+        )))
+        .bind(&on_a)
+        .fetch_one(&scoped)
+        .await
+        .unwrap();
+        assert_eq!(other, 0, "{table}: host-a's rows are hidden");
+        let own: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {table} WHERE tenant_id = $1::uuid"
+        )))
+        .bind(&on_b)
+        .fetch_one(&scoped)
+        .await
+        .unwrap();
+        assert!(own > 0, "{table}: its own rows are visible");
+    }
+    for table in [
+        "platform_secrets",
+        "audit_signing_keys",
+        "webhook_endpoints",
+        "scim_tokens",
+        "idempotency_keys",
+        "audit_events",
+        "audit_archive_segments",
+        "rate_limit_buckets",
+        "alerts",
+        "cell_host_roles",
+    ] {
+        let error = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT 1 FROM {table} LIMIT 1"
+        )))
+        .fetch_optional(&scoped)
+        .await
+        .expect_err(table);
+        assert!(
+            error.to_string().contains("permission denied"),
+            "{table}: {error}"
+        );
+    }
+    // Writes outside its host are refused or reach nothing.
+    let error = sqlx::query(
+        "INSERT INTO audit_events (id, tenant_id, actor_id, action, resource_type, resource_id, metadata)
+         VALUES (gen_random_uuid(), $1::uuid, 'forged', 'tenant.forged', 'tenant', 'x', '{}')",
+    )
+    .bind(&on_a)
+    .execute(&scoped)
+    .await
+    .expect_err("an event for another host's tenant");
+    assert!(error.to_string().contains("row-level security"), "{error}");
+    let updated = sqlx::query("UPDATE tenants SET display_name = 'taken' WHERE id = $1::uuid")
+        .bind(&on_a)
+        .execute(&scoped)
+        .await
+        .unwrap()
+        .rows_affected();
+    assert_eq!(updated, 0);
+    let error = sqlx::query(
+        "INSERT INTO jobs (id, tenant_id, kind, payload) VALUES (gen_random_uuid(), $1::uuid, 'suspend_tenant', '{}')",
+    )
+    .bind(&on_a)
+    .execute(&scoped)
+    .await
+    .expect_err("a job for another host's tenant");
+    assert!(error.to_string().contains("row-level security"), "{error}");
+    let error = sqlx::query("UPDATE cell_hosts SET state = 'cordoned' WHERE id = 'host-a'")
+        .execute(&scoped)
+        .await
+        .map(|done| done.rows_affected());
+    assert_eq!(error.unwrap(), 0, "another host's row is read-only");
+    let error = sqlx::query(
+        "INSERT INTO worker_task_runs (task, last_run_at, last_worker) VALUES ('expiry', now(), 'x')",
+    )
+    .execute(&scoped)
+    .await
+    .expect_err("a fleet task");
+    assert!(error.to_string().contains("row-level security"), "{error}");
+    // Its own platform events: only about cell upgrades.
+    let error = sqlx::query(
+        "INSERT INTO audit_events (id, tenant_id, actor_id, action, resource_type, resource_id, metadata)
+         VALUES (gen_random_uuid(), NULL, 'forged', 'platform.root_rotated', 'derivation_root', 'x', '{}')",
+    )
+    .execute(&scoped)
+    .await
+    .expect_err("a forged platform event");
+    assert!(error.to_string().contains("row-level security"), "{error}");
+
+    // A move onto the scoped host: it restores and runs the cell; the
+    // fleet worker on host-a exports and releases.
+    let version = h.version(&format!("/v1/tenants/{on_a}")).await;
+    let (status, body) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("/v1/tenants/{on_a}/move"),
+            Some("scoped-move"),
+            Some(version),
+            Some(json!({"cellHost": "host-b"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    h.wait_for(
+        "the moved cell to run on host-b",
+        r#"SELECT EXISTS (SELECT 1 FROM tenants t JOIN cells c ON c.tenant_id = t.id
+           WHERE t.id = $1::uuid AND t.cell_host = 'host-b' AND t.cell_host_previous IS NULL
+             AND c.status = 'ready')"#,
+        &on_a,
+    )
+    .await;
+    assert_eq!(
+        audit_actor(&h, &on_a, "tenant.moved").await.as_deref(),
+        Some("system:host-b-scoped")
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM tenants").await.unwrap(),
+        2,
+        "both on host-b now"
+    );
+    // And back: the scoped host exports and releases a cell it no longer
+    // runs.
+    h.wait_idle(&on_a).await;
+    let version = h.version(&format!("/v1/tenants/{on_a}")).await;
+    let (status, body) = h
+        .call(
+            Some(ADMIN),
+            "POST",
+            &format!("/v1/tenants/{on_a}/move"),
+            Some("scoped-move-back"),
+            Some(version),
+            Some(json!({"cellHost": "host-a"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    h.wait_for(
+        "the cell back on host-a, released on host-b",
+        r#"SELECT EXISTS (SELECT 1 FROM tenants t JOIN cells c ON c.tenant_id = t.id
+           WHERE t.id = $1::uuid AND t.cell_host = 'host-a' AND t.cell_host_previous IS NULL
+             AND c.status = 'ready')
+           AND (SELECT count(*) FROM audit_events WHERE tenant_id = $1::uuid
+                AND action = 'tenant.cell_released' AND actor_id = 'system:host-b-scoped') = 1"#,
+        &on_a,
+    )
+    .await;
+    // Visible to host-b for ten minutes after its last work on it, then not.
+    assert_eq!(count("SELECT count(*) FROM tenants").await.unwrap(), 2);
+    sqlx::query(
+        "UPDATE jobs SET updated_at = now() - interval '11 minutes'
+         WHERE tenant_id = $1::uuid AND cell_host = 'host-b'",
+    )
+    .bind(&on_a)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        count("SELECT count(*) FROM tenants").await.unwrap(),
+        1,
+        "host-a's again"
+    );
+    // The scoped host never ran a fleet task.
+    let fleet_by_b: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_task_runs WHERE last_worker = 'host-b-scoped' AND task NOT LIKE 'host:%'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(fleet_by_b, 0);
+
+    // The host listing names its role; the metrics show it scoped, and the
+    // root was rotated (the harness's root is not the master key).
+    let (_, body) = h
+        .admin("GET", "/v1/platform/cell-hosts/host-b", None, None)
+        .await;
+    assert_eq!(body["data"]["databaseRoles"], json!([ROLE]), "{body}");
+    let (_, _, metrics) = h.call_raw(METRICS_TOKEN, "/metrics").await;
+    let metrics = String::from_utf8(metrics).unwrap();
+    assert!(
+        metrics.contains("starmail_cell_host_database_scoped{host=\"host-b\"} 1"),
+        "{metrics}"
+    );
+    assert!(metrics.contains("starmail_cell_host_database_scoped{host=\"host-a\"} 0"));
+    assert!(metrics.contains("starmail_derivation_root_is_master_key"));
+
+    fleet.abort();
+    scoped_worker.abort();
+    scoped.close().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

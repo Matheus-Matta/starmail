@@ -94,6 +94,20 @@ groups:
             restarted or never ran the guard lets cells reach the host and
             private networks.
 
+      - alert: StarMailScopedHostsUnrotatedRoot
+        expr: >-
+          max(starmail_derivation_root_is_master_key) == 1
+          and on () max(starmail_cell_host_database_scoped) == 1
+        for: 5m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailscopedhostsunrotatedroot
+          summary: Cell hosts have their own database roles, but the derivation root was never rotated
+          description: >-
+            The derivation root is still the master key that every host's
+            worker holds, so a host can derive any tenant's webhook secrets
+            and SCIM tokens despite its database role. Rotate the root.
+
       - alert: StarMailTenantDnsUnrestricted
         expr: >-
           max by (host) (starmail_cell_host_guard_dns_restricted) == 0

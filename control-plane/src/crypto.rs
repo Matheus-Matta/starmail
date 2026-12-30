@@ -186,6 +186,17 @@ impl SecretBox {
         self.roots().current.id.clone()
     }
 
+    /// Whether the current derivation root is a master key (current or
+    /// previous): a deployment whose root was never rotated. Whoever holds
+    /// that master key, such as a host-scoped worker, can then derive every
+    /// tenant's webhook secrets and SCIM tokens.
+    pub fn root_is_master_key(&self) -> bool {
+        let current = self.roots().current.id.clone();
+        std::iter::once(&*self.current)
+            .chain(self.previous.iter())
+            .any(|key| root_id(&key.material) == current)
+    }
+
     /// The id of the previous root, while a root rotation is in progress.
     pub fn previous_root_id(&self) -> Option<String> {
         self.roots().previous.as_ref().map(|root| root.id.clone())

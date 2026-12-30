@@ -60,7 +60,9 @@ const HOST_COLUMNS: &str = r#"
     COALESCE(h.guard_applied_at > now() - make_interval(secs => $1), false) AS guarded,
     h.guard_resolvers, h.cell_resolvers,
     COALESCE(cardinality(h.guard_resolvers) > 0 AND cardinality(h.cell_resolvers) > 0
-             AND h.cell_resolvers <@ h.guard_resolvers, false) AS dns_restricted
+             AND h.cell_resolvers <@ h.guard_resolvers, false) AS dns_restricted,
+    ARRAY(SELECT r.role::text FROM cell_host_roles r WHERE r.host = h.id ORDER BY r.role)
+        AS database_roles
 "#;
 
 #[derive(Debug, FromRow, Serialize)]
@@ -94,6 +96,9 @@ pub struct CellHost {
     cell_resolvers: Option<Vec<String>>,
     /// Cells send DNS only to resolvers the guard allows.
     dns_restricted: bool,
+    /// The PostgreSQL roles mapped to this host (`cell_host_roles`): a
+    /// worker connecting as one sees only this host's tenants.
+    database_roles: Vec<String>,
 }
 
 async fn list(State(state): State<AppState>, actor: Actor) -> Result<Json<Value>, ApiError> {
@@ -251,6 +256,23 @@ async fn update(
     let mut tx = state.pool.begin().await?;
     let current = find(&mut *tx, &host).await?;
     check_version(expected, current.version)?;
+    // A relay certificate is one host's credential: other hosts' relays
+    // accept it as that host only.
+    if let Some(Some(fingerprint)) = &fingerprint {
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM cell_hosts WHERE relay_fingerprint = $1 AND id <> $2",
+        )
+        .bind(fingerprint)
+        .bind(&host)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(owner) = owner {
+            return Err(ApiError::conflict(
+                "relay_fingerprint_in_use",
+                format!("this relay certificate is registered for host {owner}"),
+            ));
+        }
+    }
     sqlx::query(
         r#"
         UPDATE cell_hosts SET

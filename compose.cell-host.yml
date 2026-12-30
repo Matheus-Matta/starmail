@@ -7,14 +7,27 @@
 # hosts' edges through its relay.
 #
 #   STARMAIL_CELL_HOST=host-b \
-#   STARMAIL_DATABASE_URL=postgres://starmail:...@db.internal:5432/starmail \
+#   STARMAIL_WORKER_SCOPE=host \
+#   STARMAIL_DATABASE_URL=postgres://starmail_host_b:...@db.internal:5432/starmail \
 #   STARMAIL_MASTER_KEY=... \
 #   STARMAIL_EDGE_ROUTES_URL=https://api.internal/internal/v1/mail-routes \
-#   STARMAIL_EDGE_TOKEN=... STARMAIL_EDGE_RELAY_TOKEN=... \
+#   STARMAIL_EDGE_TOKEN=... \
 #   docker compose -f compose.cell-host.yml up -d
 #
+# The worker connects with the host's own database role, which sees only
+# this host's tenants (control-plane README, "Per-host credentials"). Make
+# it first, as a database administrator, after rotating the derivation
+# root once:
+#
+#   CREATE ROLE starmail_host_b LOGIN PASSWORD '...' IN ROLE starmail_cell_host;
+#   GRANT CONNECT ON DATABASE starmail TO starmail_host_b;
+#   INSERT INTO cell_hosts (id) VALUES ('host-b') ON CONFLICT DO NOTHING;
+#   INSERT INTO cell_host_roles (role, host) VALUES ('starmail_host_b', 'host-b');
+#
 # Then register the relay on the host, with the certificate SHA-256 the
-# edge logs at start ("mail edge: relay listening"):
+# edge logs at start ("mail edge: relay listening"). It is also the edge's
+# credential towards the other hosts' relays, which accept only the
+# certificates registered this way:
 #
 #   PATCH /v1/platform/cell-hosts/host-b
 #   {"relayAddress": "host-b.internal:7443", "relayFingerprint": "..."}
@@ -32,6 +45,10 @@ x-worker-environment: &worker-environment
   STARMAIL_AUTH_MODE: ${STARMAIL_AUTH_MODE:-dev}
   STARMAIL_DEV_ADMIN_TOKEN: ${STARMAIL_DEV_ADMIN_TOKEN:-dev-platform-admin-token-change-me-000000000000}
   STARMAIL_CELL_HOST: ${STARMAIL_CELL_HOST:?this host's id}
+  # host: the worker uses the host's own database role (recommended);
+  # fleet: the control plane's role, trusted with every tenant.
+  STARMAIL_WORKER_SCOPE: ${STARMAIL_WORKER_SCOPE:-host}
+  STARMAIL_HOST_KEY_FILE: /var/lib/starmail-host/host.key
   STARMAIL_DOCKER_IMAGE: ${STARMAIL_CELL_IMAGE:-starmail/stalwart-oss:1.3.2}
   STARMAIL_CELL_UPGRADE_IMAGES: ${STARMAIL_CELL_UPGRADE_IMAGES:-}
   STARMAIL_CELL_ENCRYPTION: ${STARMAIL_CELL_ENCRYPTION:-off}
@@ -88,6 +105,7 @@ services:
     volumes:
       - ${STARMAIL_BACKUP_HOST_DIR:-starmail-cell-host-backups}:/var/lib/starmail/backups
       - starmail-cell-host-netguard:/run/starmail-netguard:ro
+      - starmail-cell-host-key:/var/lib/starmail-host
     networks: [default, docker-control]
     depends_on:
       docker-proxy:
@@ -184,7 +202,8 @@ services:
       STARMAIL_EDGE_RELAY_BIND: 0.0.0.0:7443
       STARMAIL_EDGE_RELAY_CERT: /var/lib/starmail-edge/relay.crt
       STARMAIL_EDGE_RELAY_KEY: /var/lib/starmail-edge/relay.key
-      STARMAIL_EDGE_RELAY_TOKEN: ${STARMAIL_EDGE_RELAY_TOKEN:?shared by every edge}
+      # Optional on top of the relay certificates; the same on every edge.
+      STARMAIL_EDGE_RELAY_TOKEN: ${STARMAIL_EDGE_RELAY_TOKEN:-}
       STARMAIL_EDGE_TLS_CERT: ${STARMAIL_EDGE_TLS_CERT:-}
       STARMAIL_EDGE_TLS_KEY: ${STARMAIL_EDGE_TLS_KEY:-}
       STARMAIL_EDGE_IMAPS_BIND: ${STARMAIL_EDGE_IMAPS_BIND:-}
@@ -222,3 +241,4 @@ volumes:
   starmail-cell-host-backups:
   starmail-cell-host-edge:
   starmail-cell-host-netguard:
+  starmail-cell-host-key:

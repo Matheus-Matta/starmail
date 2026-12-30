@@ -76,9 +76,23 @@ pub struct EdgeConfig {
     /// `STARMAIL_EDGE_RELAY_BIND`: where other hosts' edges reach this
     /// host's cells.
     pub relay: Option<Arc<relay::RelayListener>>,
-    /// `STARMAIL_EDGE_RELAY_TOKEN`: shared by every host's edge; presented
-    /// to other relays and required from their edges.
+    /// `STARMAIL_EDGE_RELAY_CERT` and `_KEY`: this edge's relay
+    /// certificate, served by its relay and presented to other hosts'.
+    pub relay_identity: Option<Arc<relay::RelayIdentity>>,
+    /// `STARMAIL_EDGE_RELAY_TOKEN`: optional, shared by every host's edge;
+    /// when set, presented to other relays and required from their edges
+    /// on top of their certificate.
     pub relay_token: Option<String>,
+}
+
+impl EdgeConfig {
+    /// What this edge presents to other hosts' relays.
+    pub fn relay_auth(&self) -> relay::RelayAuth<'_> {
+        relay::RelayAuth {
+            identity: self.relay_identity.as_deref(),
+            token: self.relay_token.as_deref(),
+        }
+    }
 }
 
 /// The client listeners the edge offers; each is optional.
@@ -206,33 +220,38 @@ impl EdgeConfig {
         {
             return Err(EdgeConfigError::Invalid("STARMAIL_EDGE_RELAY_TOKEN"));
         }
-        let relay = match listener("STARMAIL_EDGE_RELAY_BIND")? {
-            None => None,
-            Some(bind) => {
-                if relay_token.is_none() {
-                    return Err(EdgeConfigError::Missing("STARMAIL_EDGE_RELAY_TOKEN"));
-                }
-                let cert = var("STARMAIL_EDGE_RELAY_CERT")
-                    .ok_or(EdgeConfigError::Missing("STARMAIL_EDGE_RELAY_CERT"))?;
-                let key = var("STARMAIL_EDGE_RELAY_KEY")
-                    .ok_or(EdgeConfigError::Missing("STARMAIL_EDGE_RELAY_KEY"))?;
+        // The relay certificate: needed to serve a relay, and to reach
+        // cells on other hosts through theirs.
+        let relay_bind = listener("STARMAIL_EDGE_RELAY_BIND")?;
+        let relay_identity = match (
+            var("STARMAIL_EDGE_RELAY_CERT"),
+            var("STARMAIL_EDGE_RELAY_KEY"),
+        ) {
+            (Some(cert), Some(key)) => {
                 let name = format!(
                     "{}.relay.starmail.internal",
                     cell_host
                         .as_deref()
                         .unwrap_or(crate::placement::DEFAULT_HOST)
                 );
-                let (tls, fingerprint) = relay::load_or_generate(&cert, &key, &name)?;
-                Some(Arc::new(relay::RelayListener {
-                    bind,
-                    tls,
-                    fingerprint,
-                }))
+                Some(Arc::new(relay::load_or_generate(&cert, &key, &name)?))
             }
+            (None, None) if relay_bind.is_none() => None,
+            (None, _) => return Err(EdgeConfigError::Missing("STARMAIL_EDGE_RELAY_CERT")),
+            (_, None) => return Err(EdgeConfigError::Missing("STARMAIL_EDGE_RELAY_KEY")),
+        };
+        let relay = match (relay_bind, &relay_identity) {
+            (Some(bind), Some(identity)) => Some(Arc::new(relay::RelayListener {
+                bind,
+                tls: identity.server_config()?,
+                fingerprint: identity.fingerprint.clone(),
+            })),
+            _ => None,
         };
         Ok(Self {
             cell_host,
             relay,
+            relay_identity,
             relay_token,
             metrics,
             bind,
@@ -293,20 +312,43 @@ pub enum Route {
     Defer,
 }
 
-/// Domain to route; `None` until the first successful fetch.
+/// Domain to route; `None` until the first successful fetch. Next to it,
+/// the relays of the other hosts, by the SHA-256 of their certificate: the
+/// edges this host's relay accepts.
 #[derive(Default)]
-pub struct Routes(RwLock<Option<Arc<HashMap<String, Route>>>>);
+pub struct Routes {
+    table: RwLock<Option<Arc<HashMap<String, Route>>>>,
+    peers: RwLock<Arc<HashMap<String, String>>>,
+}
 
 impl Routes {
+    /// Replaces the relay peers: certificate SHA-256 (hex) to host id.
+    pub fn replace_peers(&self, peers: HashMap<String, String>) {
+        *self
+            .peers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(peers);
+    }
+
+    /// The host whose relay certificate has this SHA-256, if it is another
+    /// registered host.
+    pub(crate) fn peer(&self, fingerprint: &str) -> Option<String> {
+        self.peers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(fingerprint)
+            .cloned()
+    }
+
     pub fn replace(&self, table: HashMap<String, Route>) {
         *self
-            .0
+            .table
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(table));
     }
 
     pub(crate) fn snapshot(&self) -> Option<Arc<HashMap<String, Route>>> {
-        self.0
+        self.table
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -316,6 +358,26 @@ impl Routes {
 #[derive(Deserialize)]
 struct RoutesResponse {
     data: Vec<RouteEntry>,
+    /// The other hosts' relays, with `?host=`.
+    #[serde(default, rename = "relayPeers")]
+    relay_peers: Vec<PeerEntry>,
+}
+
+#[derive(Deserialize)]
+struct PeerEntry {
+    host: String,
+    fingerprint: String,
+}
+
+/// The relay peers of a route table response: certificate SHA-256 to host.
+fn parse_peers(body: &[u8]) -> Result<HashMap<String, String>, serde_json::Error> {
+    let response: RoutesResponse = serde_json::from_slice(body)?;
+    Ok(response
+        .relay_peers
+        .into_iter()
+        .filter(|peer| crate::cell_tls::valid_fingerprint(&peer.fingerprint))
+        .map(|peer| (peer.fingerprint.to_ascii_lowercase(), peer.host))
+        .collect())
 }
 
 #[derive(Deserialize)]
@@ -393,12 +455,16 @@ pub async fn refresh_routes(config: Arc<EdgeConfig>, routes: Arc<Routes>) {
                 .await?
                 .error_for_status()?;
             let body = response.bytes().await?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(parse_routes(&body)?)
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                parse_routes(&body)?,
+                parse_peers(&body)?,
+            ))
         }
         .await;
         match result {
-            Ok(table) => {
+            Ok((table, peers)) => {
                 METRICS.route_refreshes.inc(&["ok"]);
+                routes.replace_peers(peers);
                 METRICS.routes_loaded(table.len());
                 if last_count != Some(table.len()) {
                     info!(domains = table.len(), "mail edge: routes loaded");
@@ -739,7 +805,7 @@ impl<'a> Session<'a> {
                 let upstream = match connect(
                     &target,
                     via.as_deref(),
-                    self.config.relay_token.as_deref(),
+                    self.config.relay_auth(),
                     self.peer,
                     &helo,
                 )
@@ -937,11 +1003,11 @@ impl<'a> Session<'a> {
 async fn connect(
     target: &str,
     via: Option<&relay::Relay>,
-    relay_token: Option<&str>,
+    relay_auth: relay::RelayAuth<'_>,
     peer: SocketAddr,
     helo: &str,
 ) -> io::Result<Upstream> {
-    let (stream, destination) = relay::open(target, via, relay_token).await?;
+    let (stream, destination) = relay::open(target, via, relay_auth).await?;
     let mut upstream = Upstream {
         target: target.to_owned(),
         stream: BufReader::new(stream),
@@ -1345,6 +1411,7 @@ mod tests {
             cell_tls: None,
             cell_host: None,
             relay: None,
+            relay_identity: None,
             relay_token: None,
         });
         let edge = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1468,6 +1535,7 @@ mod tests {
             cell_tls: None,
             cell_host: None,
             relay: None,
+            relay_identity: None,
             relay_token: None,
         });
         let edge = TcpListener::bind("127.0.0.1:0").await.unwrap();

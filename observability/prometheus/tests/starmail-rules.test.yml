@@ -7,6 +7,35 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
+  - interval: 1m
+    input_series:
+      - series: 'starmail_derivation_root_is_master_key{job="starmail-control-plane", instance="control-plane-api:8088"}'
+        values: "1x10 0x10"
+      - series: 'starmail_cell_host_database_scoped{job="starmail-control-plane", instance="control-plane-api:8088", host="host-a"}'
+        values: "0x20"
+      - series: 'starmail_cell_host_database_scoped{job="starmail-control-plane", instance="control-plane-api:8088", host="host-b"}'
+        values: "0 0 1x18"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: StarMailScopedHostsUnrotatedRoot
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: StarMailScopedHostsUnrotatedRoot
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              audience: platform
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailscopedhostsunrotatedroot
+              summary: Cell hosts have their own database roles, but the derivation root was never rotated
+              description: >-
+                The derivation root is still the master key that every host's
+                worker holds, so a host can derive any tenant's webhook secrets
+                and SCIM tokens despite its database role. Rotate the root.
+      - eval_time: 18m
+        alertname: StarMailScopedHostsUnrotatedRoot
+        exp_alerts: []
+
   # Platform availability.
   - interval: 1m
     input_series:

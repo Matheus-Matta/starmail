@@ -105,6 +105,28 @@ impl CellTls {
             .with_no_client_auth();
         Some(Arc::new(config))
     }
+
+    /// Like [`CellTls::pinned`], presenting `chain` and `key` as this side's
+    /// certificate: an edge's relay identity, towards another host's relay.
+    pub fn pinned_with_identity(
+        &self,
+        pin: &str,
+        chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> Option<Arc<rustls::ClientConfig>> {
+        let pin: [u8; 32] = hex::decode(pin).ok()?.try_into().ok()?;
+        let config = rustls::ClientConfig::builder_with_provider(self.provider.clone())
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(CellCertificate {
+                provider: self.provider.clone(),
+                pin,
+            }))
+            .with_client_auth_cert(chain, key)
+            .ok()?;
+        Some(Arc::new(config))
+    }
 }
 
 #[derive(Debug)]
@@ -402,8 +424,8 @@ impl Session<'_> {
                 return Ok((Outcome::Unavailable, "unpinned"));
             }
         };
-        let relay_token = self.config.relay_token.as_deref();
-        let mut cell = match open_cell(&host, port, self.peer, tls, via.as_deref(), relay_token)
+        let relay_auth = self.config.relay_auth();
+        let mut cell = match open_cell(&host, port, self.peer, tls, via.as_deref(), relay_auth)
             .await
         {
             Ok(cell) => cell,
@@ -886,10 +908,10 @@ async fn open_cell(
     peer: SocketAddr,
     tls: Option<Arc<rustls::ClientConfig>>,
     via: Option<&super::relay::Relay>,
-    relay_token: Option<&str>,
+    relay_auth: super::relay::RelayAuth<'_>,
 ) -> io::Result<BufReader<Box<dyn Io>>> {
     let (mut stream, destination) =
-        super::relay::open(&format!("{host}:{port}"), via, relay_token).await?;
+        super::relay::open(&format!("{host}:{port}"), via, relay_auth).await?;
     stream
         .write_all(&proxy_v2_header(peer, destination))
         .await?;
@@ -1341,6 +1363,7 @@ mod tests {
             cell_tls: Some(CellTls::new()),
             cell_host: None,
             relay: None,
+            relay_identity: None,
             relay_token: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1386,6 +1409,7 @@ mod tests {
             cell_tls: None,
             cell_host: None,
             relay: None,
+            relay_identity: None,
             relay_token: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

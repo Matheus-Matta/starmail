@@ -265,9 +265,14 @@ tenant networks, and reaches other hosts' cells through their edge relay.
   (`cell_hosts.relay_fingerprint`, set by a platform administrator). A
   route naming a relay without a valid pin is deferred, never used
   unpinned. *Tests:* `edge::relay` unit test (wrong pin refused).
-- **S — a false edge.** The relay requires the relay token
-  (`STARMAIL_EDGE_RELAY_TOKEN`, compared in constant time) before it
-  connects anywhere. *Tests:* `edge::relay` (wrong or missing token).
+- **S — a false edge.** TLS to a relay is mutual: the asking edge presents
+  its own relay certificate, and the relay accepts only a certificate
+  registered as another host's relay (`relayPeers` in its route table), so
+  it knows which host asks. A certificate names one host
+  (`relay_fingerprint_in_use`); clearing it or removing the host revokes
+  it within a route refresh. The shared token, when set, is required on
+  top. *Tests:* `edge::relay` (no certificate, an unregistered one, the
+  relay's own, a revoked one, a wrong token); live `e2e_r10`.
 - **E — the relay as a pivot.** A relay connects only to its own host's
   cells (routes it holds without a relay), and only to their SMTP and
   client ports, never the management port or anything else on the
@@ -283,6 +288,16 @@ tenant networks, and reaches other hosts' cells through their edge relay.
   old resources only once the new cell runs. *Tests:* integration
   `cells_are_placed_on_hosts_and_move_between_them`; live `e2e_hosts`
   (two Docker daemons).
+- **E — a compromised host and the database.** A host's worker can
+  connect with a role of its own (`cell_host_roles`). Row-level security
+  shows it only its host's tenants and their rows, and the jobs naming its
+  host; it cannot read platform secrets, audit keys, webhook endpoints,
+  SCIM tokens or other tenants' secrets, nor write for other tenants. Such
+  a worker checks its role at start, does no fleet work and never loads
+  the derivation root. It still holds the master key, so the root must
+  have been rotated at least once (StarMailScopedHostsUnrotatedRoot).
+  *Tests:* integration `host_scoped_workers_see_only_their_hosts_tenants`;
+  live `e2e_r10`.
 
 ## Residual risks
 
@@ -299,7 +314,7 @@ Ranked by impact. Each is tracked until closed.
 | R7 | *Closed 2026-12-28.* The edge pins each cell's certificate (SHA-256, recorded when the worker installs the cell's own key) and withholds logins from any other server. The SMTP hop carries no credentials and stays plain on the private network. | — |
 | R8 | *Mitigated 2026-12-28; on commit and checked 2026-12-29.* The worker ships the audit log in signed, chained segments to a bucket with S3 Object Lock (Compliance mode), checking each lock. Events go out when their transaction commits (NOTIFY, then a short batch window), the interval remaining as a fallback. On a schedule, each segment is read back at its recorded version and checked against the database, and a mismatch pages. Remaining: events can still be rewritten in the seconds before they ship, or for one interval if notifications are off or lost. A superuser who controls the worker, too, can stop both shipping and checks, which shows as `StarMailAuditArchiveLagging`, `StarMailAuditArchiveUnverified` or `StarMailWorkerDown`. | Logical replication to a separate archiver would close the remaining seconds. |
 | R9 | No external penetration test or independent licence review yet. | Phase 6 exit criterion. |
-| R10 | *Opened 2026-12-29 (cells across hosts).* Every cell host is fully trusted: its worker holds the database credentials and the master key like any worker, and its edge holds the relay token shared by every edge. A compromised host therefore reaches every tenant through the database. With the token, it can also open relay connections to other hosts' cells with any client address in the PROXY header; those reach only SMTP and the client ports, as an internet client would, but SPF and rate limits then see that forged address. | Per-host relay credentials (mutual TLS, a key per host); scope a host's database access to its own tenants. |
+| R10 | *Mitigated 2026-12-30.* Each host's edge has its own relay credential (mutual TLS, a registered certificate, revocable per host), and a host's worker can use a database role that row-level security limits to its own tenants, with no access to platform secrets or other tenants' integrations, and without the derivation root. Remaining: a host still holds the master key, so it can open any sealed value it can read (only its tenants') and, while the previous root is the master key during a first rotation, derive what was issued under it; a registered host can still relay with any client address in the PROXY header (now attributable to that host); hosts left on the owner role (`STARMAIL_WORKER_SCOPE=fleet`) stay fully trusted. | Per-host master keys (each host's tenant secrets sealed to its own key); PROXY addresses checked against the edge that received the connection. |
 
 ## How to keep this current
 

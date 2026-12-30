@@ -300,6 +300,26 @@ async fn database_metrics(state: &AppState, out: &mut String) -> Result<(), sqlx
     for (host, _, restricted) in &guards {
         family.sample(&[("host", host)], if *restricted { 1.0 } else { 0.0 });
     }
+    let scoped: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT h.id, EXISTS (SELECT 1 FROM cell_host_roles r WHERE r.host = h.id)
+         FROM cell_hosts h ORDER BY h.id",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_cell_host_database_scoped",
+        "1 when the host has its own database role (cell_host_roles), limited to its tenants.",
+    );
+    for (host, scoped) in &scoped {
+        family.sample(&[("host", host)], if *scoped { 1.0 } else { 0.0 });
+    }
+    Family::gauge(
+        &mut body,
+        "starmail_derivation_root_is_master_key",
+        "1 while the derivation root was never rotated and is a master key: whoever holds the master key derives every tenant's secrets.",
+    )
+    .sample(&[], if state.secrets.root_is_master_key() { 1.0 } else { 0.0 });
     let (moving, oldest_move): (i64, f64) = sqlx::query_as(
         r#"
         SELECT (SELECT count(*) FROM tenants WHERE cell_host_previous IS NOT NULL),

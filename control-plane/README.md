@@ -275,10 +275,12 @@ control plane's Postgres and API.
     on a volume. The edge logs the certificate's SHA-256 at start:
     register it with the relay's address on the host (`PATCH`, above).
   - An edge opens TLS to another host's relay, accepts only the
-    registered certificate, and presents the relay token
-    (`STARMAIL_EDGE_RELAY_TOKEN`, the same on every edge). The relay
-    connects only to its own host's cells, on their SMTP and client
-    ports. What crosses it is what the edge would send the cell directly:
+    registered certificate, and presents its own relay certificate
+    (mutual TLS). The relay accepts only a certificate registered as
+    another host's relay (`relayPeers` in its route table) and knows which
+    host is asking. `STARMAIL_EDGE_RELAY_TOKEN` is optional on top, the
+    same on every edge. The relay connects only to its own host's cells,
+    on their SMTP and client ports. What crosses it is what the edge would send the cell directly:
     the PROXY header with the client's address, then SMTP, or TLS pinned
     to the cell's certificate for mail clients. The relay is on the
     cell's tenant network, which the cell trusts PROXY headers from.
@@ -294,9 +296,55 @@ control plane's Postgres and API.
 
   Edges count relayed connections
   (`starmail_edge_relayed_total{host,outcome}`,
-  `starmail_edge_relay_connections_total{outcome}`). The alerts are
+  `starmail_edge_relay_connections_total{outcome}`,
+  `starmail_edge_relay_peer_connections_total{host}`). The alerts are
   StarMailCellHostDown, StarMailCellMoveStuck and
   StarMailCellHostNearlyFull, with runbooks.
+
+#### Per-host credentials
+
+Each cell host can hold credentials that reach only its own tenants:
+
+- **Relay.** Each edge's relay certificate is its credential towards the
+  other hosts' relays. Registering it (`relayFingerprint`) admits it; a
+  certificate names one host only (`409 relay_fingerprint_in_use`).
+  Clearing it (`{"relayFingerprint": null}`) or removing the host revokes
+  it within one route refresh (15 s).
+- **Database.** A host's worker can connect with a PostgreSQL role of its
+  own, a member of `starmail_cell_host` mapped to the host in
+  `cell_host_roles` (`compose.cell-host.yml` shows the SQL). Row-level
+  security shows that role only:
+  - the tenants on its host, a tenant moving off it, and a tenant whose
+    job names the host (releasing a cell it no longer runs) until ten
+    minutes after that job, with their cells, domains, mailboxes, secrets,
+    backups, migrations and jobs;
+  - jobs that name its host, its own host row and periodic tasks;
+  - audit events written, never read (platform events only about cell
+    upgrades).
+
+  It has no access to platform secrets, audit keys, webhook endpoints,
+  SCIM tokens, idempotency keys, rate limits, alerts or the audit
+  archive. The tables' owner, which the API and fleet workers use, is not
+  subject to row-level security. Migration `0025` creates the group role
+  when the migrating role may create roles; otherwise it says so and host
+  roles stay unavailable.
+- **Host-scoped worker** (`STARMAIL_WORKER_SCOPE=host`, worker mode only):
+  - checks at start that its role maps to `STARMAIL_CELL_HOST`, and
+    refuses to run otherwise;
+  - runs no migrations, no fleet-wide sweeps or schedulers, no webhook
+    deliveries and no audit archive: run at least one fleet worker;
+  - never loads the derivation root. Its cells' metrics credentials come
+    from a key of its own (`STARMAIL_HOST_KEY_FILE`, made when missing).
+    Cells it takes over are reconfigured at their next usage run, until
+    then their metrics are unreadable.
+- It still holds the master key, to open its tenants' secrets. While the
+  derivation root has never been rotated, the root *is* that master key,
+  and any host could derive every tenant's webhook secrets and SCIM
+  tokens. Rotate the root once before giving hosts roles: the API exports
+  `starmail_derivation_root_is_master_key` and
+  `starmail_cell_host_database_scoped{host}`, alerts on both
+  (StarMailScopedHostsUnrotatedRoot), and `GET /v1/platform/cell-hosts`
+  lists each host's `databaseRoles`.
 
 ### Secrets
 

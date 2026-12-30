@@ -6,7 +6,9 @@
 //! With cells on several hosts, each host's edge asks for its own table
 //! (`?host=<id>`): a cell on another host is reached through that host's
 //! edge relay, whose address and certificate SHA-256 the route names
-//! (`via`). A cell on a host with no relay registered is deferred.
+//! (`via`). A cell on a host with no relay registered is deferred. The
+//! table also lists the other hosts' relays (`relayPeers`): the asking
+//! edge's relay accepts connections only from those certificates.
 
 use axum::{
     Json,
@@ -155,5 +157,24 @@ pub async fn list(
             }
         })
         .collect();
-    Json(serde_json::json!({"data": routes})).into_response()
+    let mut body = serde_json::json!({"data": routes});
+    if let Some(asking) = &query.host {
+        let peers: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
+            "SELECT id, relay_fingerprint FROM cell_hosts
+             WHERE relay_fingerprint IS NOT NULL AND id <> $1 ORDER BY id",
+        )
+        .bind(asking)
+        .fetch_all(&state.pool)
+        .await;
+        match peers {
+            Ok(peers) => {
+                body["relayPeers"] = peers
+                    .into_iter()
+                    .map(|(host, fingerprint)| serde_json::json!({"host": host, "fingerprint": fingerprint}))
+                    .collect();
+            }
+            Err(error) => return crate::error::ApiError::from(error).into_response(),
+        }
+    }
+    Json(body).into_response()
 }

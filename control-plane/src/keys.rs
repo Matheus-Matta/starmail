@@ -138,6 +138,8 @@ pub enum KeyError {
     RootUnreadable(#[source] CryptoError),
     #[error(transparent)]
     Crypto(#[from] CryptoError),
+    #[error("the host key file {0} cannot be read or made, or is not 64 hex characters")]
+    HostKey(String),
 }
 
 /// Loads the derivation roots (creating the first on first start) into the
@@ -490,6 +492,36 @@ pub async fn root_ids(
         stored.previous.as_ref().map(crate::crypto::root_id),
         stored.rotated_at,
     ))
+}
+
+/// A host-scoped worker's own key (`STARMAIL_HOST_KEY_FILE`): 32 random
+/// bytes in hex, made (mode 0600) when the file is missing. It stands in
+/// for the derivation root on that host, which only derives its cells'
+/// metrics credentials there.
+pub fn load_host_key(path: &std::path::Path) -> Result<[u8; 32], KeyError> {
+    use std::io::Write;
+    let invalid = || KeyError::HostKey(path.display().to_string());
+    if !path.exists() {
+        let mut key = [0_u8; 32];
+        getrandom::fill(&mut key).map_err(|_| CryptoError::Random)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(path)
+            .and_then(|mut file| file.write_all(hex::encode(key).as_bytes()))
+            .map_err(|_| invalid())?;
+        tracing::info!(path = %path.display(), "host key generated");
+    }
+    let text = std::fs::read_to_string(path).map_err(|_| invalid())?;
+    hex::decode(text.trim())
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .ok_or_else(invalid)
 }
 
 /// At most this many ids of each kind are named per tenant in a notice.

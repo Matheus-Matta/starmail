@@ -2645,3 +2645,109 @@ Not covered yet:
 
 Remaining: per-host credentials (R10), external penetration test and
 licence review.
+
+## 2026-12-30 — Per-host credentials (R10)
+
+Delivered:
+
+- Edge relay with mutual TLS (`src/edge/relay.rs`):
+  - each edge's relay certificate is also its client certificate towards
+    other hosts' relays; the relay requires one, and accepts only a
+    certificate registered as another host's relay;
+  - the route table lists those (`relayPeers`, with `?host=`); the relay
+    knows which host asks (logs, `starmail_edge_relay_peer_connections_total{host}`);
+  - a certificate names one host (`409 relay_fingerprint_in_use`, and a
+    unique index); clearing it or removing the host revokes it within a
+    route refresh;
+  - `STARMAIL_EDGE_RELAY_TOKEN` is now optional, required on top when set;
+    an edge with a relay certificate but no relay listener can still reach
+    other hosts.
+- Per-host database roles (migration `0025`):
+  - `cell_host_roles` maps a PostgreSQL role to a host; the group role
+    `starmail_cell_host` (made when the migrating role may create roles);
+  - row-level security on 17 tables: a host role sees its host's tenants,
+    a tenant moving off it, and a tenant whose job names it until ten
+    minutes after that job; their rows; jobs naming the host; its own host
+    row and periodic tasks; it writes audit events without reading them;
+  - no grant on platform secrets, audit keys, webhook endpoints, SCIM
+    tokens, idempotency keys, rate limits, alerts or the audit archive;
+  - the webhook trigger runs with the owner's rights, so events a host
+    writes still reach webhooks;
+  - the owner (API and fleet workers) is not subject to row-level
+    security: nothing changes for it.
+- Host-scoped worker (`STARMAIL_WORKER_SCOPE=host`, the default in
+  `compose.cell-host.yml`):
+  - checks at start that its role maps to its host, or refuses to run;
+  - no migrations, fleet tasks, webhook deliveries or audit archive;
+  - never loads the derivation root: its cells' metrics credentials come
+    from its own key (`STARMAIL_HOST_KEY_FILE`, made when missing, on a
+    volume; the image creates `/var/lib/starmail-host`).
+- Unrotated root: `SecretBox::root_is_master_key`, a start-up warning,
+  metrics `starmail_derivation_root_is_master_key` and
+  `starmail_cell_host_database_scoped{host}`, alert
+  StarMailScopedHostsUnrotatedRoot with a runbook and promtool test.
+- `GET /v1/platform/cell-hosts` shows `databaseRoles`.
+- README "Per-host credentials", THREAT_MODEL (B9, R10 mitigated),
+  OpenAPI, `.env.example`, `compose.cell-host.yml` (the SQL to make a
+  host role).
+
+Validation:
+
+- Unit: 157 (the relay test now covers mutual TLS: a registered edge, no
+  certificate, an unregistered one, the relay's own, a revoked one, a
+  wrong pin, a wrong token); routes test; clippy and fmt clean.
+- Integration: 28 of 28, with the new
+  `host_scoped_workers_see_only_their_hosts_tenants`:
+  - a scoped worker refuses an unmapped role, the owner's role, and a
+    role mapped to another host;
+  - it provisions its tenant;
+  - its role sees only its tenant's rows and is denied 10 tables;
+  - writes for another host's tenant are refused (audit events, jobs,
+    tenants, host rows, fleet tasks, forged platform events);
+  - a move onto the scoped host and back, released there;
+  - the ten-minute window;
+  - no fleet task run by it, `databaseRoles`, the metrics.
+- The first version of the test passed, but the move back (added next)
+  failed: the old host's release wrote its audit event after marking its
+  job done, when the tenant was no longer visible to it, and retried
+  forever. The tenants a host sees now include those whose job for it
+  ended in the last ten minutes. The same change closed a hole: a host
+  could queue a job for any tenant if the job named its own host; new
+  jobs must now belong to its tenants.
+- promtool, `check-runbooks.py` (40 alerts), `check-pins.py`, licence gate
+  and both compose files: passed.
+- Live on two Docker daemons (`e2e_r10`): 30 of 30.
+  - host-b (Docker-in-Docker) ran `compose.cell-host.yml` with a
+    host-scoped worker connected as `starmail_host_b`, and no relay token
+    anywhere.
+  - The worker checked its role; its tenant was provisioned by it; it ran
+    no fleet task.
+  - As `starmail_host_b` over TCP: only its tenant, its own sealed
+    secrets, none of host-a's; platform secrets, SCIM tokens, webhook
+    endpoints and audit events denied; host-a's tenant unchanged by an
+    update; a job for it refused.
+  - Mail from host-a's edge to host-b's cell went through the relay with
+    mutual TLS; host-b counted host-a's certificate.
+  - No client certificate: refused in the handshake. An unregistered
+    certificate: `ERR unknown edge`.
+  - host-a's certificate could not be registered for host-b (409).
+    Clearing host-a's fingerprint made host-b's relay refuse it (mail
+    deferred); registering it again restored delivery.
+  - The first start failed: the new host-key volume was owned by root
+    and the worker runs unprivileged. The image now creates that
+    directory for its user. A typo in the setup script also had to be
+    fixed.
+
+Not covered yet:
+
+- A host still holds the master key: it opens any sealed value it can
+  read (its tenants' only), and during the first root rotation it can
+  still derive what was issued under the previous root, the master key.
+- A registered host can relay with any client address in the PROXY
+  header; that is now attributable to it.
+- Hosts on the owner role (`STARMAIL_WORKER_SCOPE=fleet`) stay fully
+  trusted; the main deployment's own worker is one.
+- Cells a scoped host takes over keep the old metrics credential until
+  their next usage run.
+
+Remaining: external penetration test and licence review.

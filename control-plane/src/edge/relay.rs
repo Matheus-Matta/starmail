@@ -3,11 +3,15 @@
 //! Each host's edge joins the tenant networks of that host's cells only.
 //! A connection for a cell elsewhere goes to the edge of the cell's host,
 //! over TLS on that edge's relay listener (`STARMAIL_EDGE_RELAY_BIND`),
-//! whose certificate the route pins (`via`). The first line names the
-//! shared relay token and the cell's address:
+//! whose certificate the route pins (`via`). TLS is mutual: the asking
+//! edge presents its own relay certificate, and the relay accepts only the
+//! certificate registered as another host's relay (the route table's
+//! `relayPeers`). Each host thus has its own credential, revoked by
+//! clearing its relay fingerprint or removing the host. The first line
+//! names the cell's address, after an optional shared token (`-` for none):
 //!
 //! ```text
-//! RELAY <token> <cell host>:<port>
+//! RELAY <token or -> <cell host>:<port>
 //! OK <cell address>:<port>        (or ERR <reason>, then the relay hangs up)
 //! ```
 //!
@@ -51,6 +55,31 @@ pub struct Relay {
     pub fingerprint: String,
 }
 
+/// This edge's relay certificate and key: served by its relay listener and
+/// presented to other hosts' relays.
+pub struct RelayIdentity {
+    chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+    /// The certificate's SHA-256: what the host registers.
+    pub fingerprint: String,
+}
+
+impl std::fmt::Debug for RelayIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayIdentity")
+            .field("fingerprint", &self.fingerprint)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What an edge presents to another host's relay.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RelayAuth<'a> {
+    pub identity: Option<&'a RelayIdentity>,
+    /// `STARMAIL_EDGE_RELAY_TOKEN`, optional on top of the certificate.
+    pub token: Option<&'a str>,
+}
+
 /// The relay listener of this edge.
 pub struct RelayListener {
     pub bind: SocketAddr,
@@ -70,13 +99,13 @@ impl std::fmt::Debug for RelayListener {
 
 /// The relay certificate and key at these paths, made (self-signed, for
 /// `name`) when neither exists yet. Keep them on a volume: other hosts pin
-/// the certificate.
+/// the certificate and accept it from this edge.
 pub fn load_or_generate(
     cert: &str,
     key: &str,
     name: &str,
-) -> Result<(Arc<rustls::ServerConfig>, String), EdgeConfigError> {
-    use rustls::pki_types::{CertificateDer, pem::PemObject};
+) -> Result<RelayIdentity, EdgeConfigError> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     let tls_error = |error: &dyn std::fmt::Display| EdgeConfigError::Tls(error.to_string());
     match (Path::new(cert).exists(), Path::new(key).exists()) {
         (true, true) => {}
@@ -92,12 +121,92 @@ pub fn load_or_generate(
             ));
         }
     }
-    let der = CertificateDer::pem_file_iter(cert)
-        .and_then(|mut iter| iter.next().transpose())
-        .map_err(|error| tls_error(&error))?
+    let chain = CertificateDer::pem_file_iter(cert)
+        .and_then(|iter| iter.collect::<Result<Vec<_>, _>>())
+        .map_err(|error| tls_error(&error))?;
+    let first = chain
+        .first()
         .ok_or_else(|| EdgeConfigError::Tls("no certificate in the relay file".into()))?;
-    let fingerprint = crate::cell_tls::fingerprint(&der);
-    Ok((super::load_tls(cert, key)?, fingerprint))
+    let fingerprint = crate::cell_tls::fingerprint(first);
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|error| tls_error(&error))?;
+    Ok(RelayIdentity {
+        chain,
+        key,
+        fingerprint,
+    })
+}
+
+impl RelayIdentity {
+    /// The relay listener's TLS: this certificate, and a client certificate
+    /// required from every asking edge. Which certificates are accepted is
+    /// decided after the handshake, against the current relay peers.
+    pub fn server_config(&self) -> Result<Arc<rustls::ServerConfig>, EdgeConfigError> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|error| EdgeConfigError::Tls(error.to_string()))?
+            .with_client_cert_verifier(Arc::new(AnyClientCertificate { provider }))
+            .with_single_cert(self.chain.clone(), self.key.clone_key())
+            .map_err(|error| EdgeConfigError::Tls(error.to_string()))?;
+        Ok(Arc::new(config))
+    }
+}
+
+/// Requires a client certificate and checks the handshake's signatures with
+/// it; the certificate itself is checked against the relay peers once the
+/// handshake is done (there is no chain: the SHA-256 is the identity).
+#[derive(Debug)]
+struct AnyClientCertificate {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::server::danger::ClientCertVerifier for AnyClientCertificate {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        Ok(rustls::server::danger::ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 fn generate(name: &str) -> Result<(String, String), rcgen::Error> {
@@ -132,7 +241,7 @@ fn write_private(path: &str, contents: &str) -> io::Result<()> {
 pub(crate) async fn open(
     target: &str,
     relay: Option<&Relay>,
-    token: Option<&str>,
+    auth: RelayAuth<'_>,
 ) -> io::Result<(Box<dyn Io>, SocketAddr)> {
     let Some(relay) = relay else {
         let stream = timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(target))
@@ -142,9 +251,16 @@ pub(crate) async fn open(
         let destination = stream.peer_addr()?;
         return Ok((Box::new(stream), destination));
     };
-    let token = token.ok_or_else(|| io::Error::other("no relay token is configured"))?;
+    let identity = auth.identity.ok_or_else(|| {
+        io::Error::other("this edge has no relay certificate (STARMAIL_EDGE_RELAY_CERT)")
+    })?;
+    let token = auth.token.unwrap_or("-");
     let tls = CellTls::new()
-        .pinned(&relay.fingerprint)
+        .pinned_with_identity(
+            &relay.fingerprint,
+            identity.chain.clone(),
+            identity.key.clone_key(),
+        )
         .ok_or_else(|| io::Error::other("invalid relay pin"))?;
     let stream = timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(&relay.address))
         .await
@@ -236,7 +352,23 @@ async fn relay_one(
     let Ok(Ok(stream)) = timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await else {
         return Ok("handshake_failed");
     };
+    // Which host is asking: its certificate must be a registered relay.
+    let presented = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .map(|cert| crate::cell_tls::fingerprint(cert));
     let mut stream = BufReader::new(stream);
+    let Some(asking) = presented
+        .as_deref()
+        .filter(|fingerprint| *fingerprint != relay.fingerprint)
+        .and_then(|fingerprint| routes.peer(fingerprint))
+    else {
+        warn!(%peer, fingerprint = ?presented, "mail edge: relay request from an unregistered edge");
+        refuse(&mut stream, "unknown edge").await;
+        return Ok("unknown_peer");
+    };
     let line = match timeout(RELAY_LINE_TIMEOUT, read_line(&mut stream, MAX_RELAY_LINE)).await {
         Ok(Ok(Line::Text(line))) => line,
         _ => return Ok("bad_request"),
@@ -247,17 +379,18 @@ async fn relay_one(
         refuse(&mut stream, "syntax").await;
         return Ok("bad_request");
     };
-    let expected = config.relay_token.as_deref().unwrap_or_default();
-    if expected.is_empty()
-        || token.len() != expected.len()
-        || !bool::from(token.as_bytes().ct_eq(expected.as_bytes()))
+    // The shared token, when one is configured, on top of the certificate.
+    if let Some(expected) = config.relay_token.as_deref()
+        && (token.len() != expected.len()
+            || !bool::from(token.as_bytes().ct_eq(expected.as_bytes())))
     {
-        warn!(%peer, "mail edge: relay request with a wrong token");
+        warn!(%peer, host = %asking, "mail edge: relay request with a wrong token");
         refuse(&mut stream, "unauthorized").await;
         return Ok("unauthorized");
     }
+    METRICS.relay_peers.inc(&[&asking]);
     if !allowed(target, config, routes) {
-        info!(%peer, target, "mail edge: relay request for a cell not on this host");
+        info!(%peer, host = %asking, target, "mail edge: relay request for a cell not on this host");
         refuse(&mut stream, "unknown cell").await;
         return Ok("unknown_cell");
     }
@@ -349,6 +482,7 @@ mod tests {
             metrics: None,
             cell_host: None,
             relay: None,
+            relay_identity: None,
             relay_token: Some("relay-token".into()),
         }
     }
@@ -407,18 +541,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relays_to_a_local_cell_with_the_token_and_pin() {
+    async fn relays_only_for_registered_edges_with_the_pin() {
         use tokio::io::AsyncBufReadExt;
         let dir = std::env::temp_dir().join(format!("starmail-relay-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let cert = dir.join("relay.crt").to_string_lossy().into_owned();
-        let key = dir.join("relay.key").to_string_lossy().into_owned();
-        let (tls, fingerprint) = load_or_generate(&cert, &key, "host-b.relay").unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        // Host b serves the relay; hosts a and c are edges asking it.
+        let b = load_or_generate(&path("b.crt"), &path("b.key"), "host-b.relay").unwrap();
         // The same files load again with the same pin.
         assert_eq!(
-            load_or_generate(&cert, &key, "host-b.relay").unwrap().1,
-            fingerprint
+            load_or_generate(&path("b.crt"), &path("b.key"), "host-b.relay")
+                .unwrap()
+                .fingerprint,
+            b.fingerprint
         );
+        let a = load_or_generate(&path("a.crt"), &path("a.key"), "host-a.relay").unwrap();
+        let c = load_or_generate(&path("c.crt"), &path("c.key"), "host-c.relay").unwrap();
+        assert_ne!(a.fingerprint, c.fingerprint);
 
         let cell_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cell = cell_listener.local_addr().unwrap();
@@ -430,24 +569,38 @@ mod tests {
             Route::Deliver(format!("127.0.0.1:{}", cell.port()), None, None),
         );
         routes.replace(table);
+        // Host a is registered; host c is not.
+        routes.replace_peers(HashMap::from([(
+            a.fingerprint.clone(),
+            "host-a".to_owned(),
+        )]));
         let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_address = relay_listener.local_addr().unwrap();
         let listener = Arc::new(RelayListener {
             bind: relay_address,
-            tls,
-            fingerprint: fingerprint.clone(),
+            tls: b.server_config().unwrap(),
+            fingerprint: b.fingerprint.clone(),
         });
-        tokio::spawn(serve(relay_listener, listener, Arc::new(config()), routes));
+        let mut relay_config = config();
+        relay_config.relay_token = None;
+        tokio::spawn(serve(
+            relay_listener,
+            listener.clone(),
+            Arc::new(relay_config),
+            routes.clone(),
+        ));
 
         let relay = Relay {
             host: "host-b".into(),
             address: relay_address.to_string(),
-            fingerprint: fingerprint.clone(),
+            fingerprint: b.fingerprint.clone(),
+        };
+        let as_a = RelayAuth {
+            identity: Some(&a),
+            token: None,
         };
         let target = format!("127.0.0.1:{}", cell.port());
-        let (stream, destination) = open(&target, Some(&relay), Some("relay-token"))
-            .await
-            .unwrap();
+        let (stream, destination) = open(&target, Some(&relay), as_a).await.unwrap();
         assert_eq!(destination, cell);
         let mut stream = BufReader::new(stream);
         stream.get_mut().write_all(b"EHLO a\r\n").await.unwrap();
@@ -456,25 +609,60 @@ mod tests {
         stream.read_line(&mut reply).await.unwrap();
         assert_eq!(reply, "seen EHLO a\r\n");
 
-        // A wrong token, a cell the relay does not serve, a wrong pin.
         let error = |result: io::Result<(Box<dyn Io>, SocketAddr)>| match result {
             Ok(_) => panic!("the relay accepted"),
             Err(error) => error.to_string(),
         };
-        let refused = open(&target, Some(&relay), Some("wrong-token")).await;
-        assert!(error(refused).contains("unauthorized"));
-        let refused = open("127.0.0.1:1", Some(&relay), Some("relay-token")).await;
-        assert!(error(refused).contains("unknown cell"));
+        // An edge whose certificate is not a registered relay.
+        let as_c = RelayAuth {
+            identity: Some(&c),
+            token: None,
+        };
+        assert!(error(open(&target, Some(&relay), as_c).await).contains("unknown edge"));
+        // The relay's own certificate, presented back to it.
+        let as_b = RelayAuth {
+            identity: Some(&b),
+            token: None,
+        };
+        assert!(error(open(&target, Some(&relay), as_b).await).contains("unknown edge"));
+        // No certificate at all: refused before connecting.
+        assert!(
+            error(open(&target, Some(&relay), RelayAuth::default()).await)
+                .contains("no relay certificate")
+        );
+        // A cell the relay does not serve, a wrong pin.
+        assert!(error(open("127.0.0.1:1", Some(&relay), as_a).await).contains("unknown cell"));
         let impostor = Relay {
             fingerprint: "ab".repeat(32),
             ..relay.clone()
         };
-        assert!(
-            open(&target, Some(&impostor), Some("relay-token"))
-                .await
-                .is_err()
-        );
-        assert!(open(&target, Some(&relay), None).await.is_err());
+        assert!(open(&target, Some(&impostor), as_a).await.is_err());
+        // Revoked: host a's relay is no longer registered.
+        routes.replace_peers(HashMap::new());
+        assert!(error(open(&target, Some(&relay), as_a).await).contains("unknown edge"));
+
+        // With a shared token configured, it is required on top.
+        routes.replace_peers(HashMap::from([(
+            a.fingerprint.clone(),
+            "host-a".to_owned(),
+        )]));
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tokened = Relay {
+            address: relay_listener.local_addr().unwrap().to_string(),
+            ..relay.clone()
+        };
+        tokio::spawn(serve(
+            relay_listener,
+            listener,
+            Arc::new(config()),
+            routes.clone(),
+        ));
+        assert!(error(open(&target, Some(&tokened), as_a).await).contains("unauthorized"));
+        let with_token = RelayAuth {
+            identity: Some(&a),
+            token: Some("relay-token"),
+        };
+        assert!(open(&target, Some(&tokened), with_token).await.is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

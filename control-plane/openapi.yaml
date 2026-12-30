@@ -74,7 +74,9 @@ paths:
         tenant network, or `defer` (tenant suspended, cell not ready or
         moving) so senders retry. With `host`, the asking edge's cell host, a
         cell on another host is named with that host's relay (`via`); a cell
-        on a host without a registered relay is deferred. Needs
+        on a host without a registered relay is deferred, and `relayPeers`
+        lists the other hosts' relay certificates, the only ones the asking
+        edge's relay accepts from other edges (mutual TLS). Needs
         `STARMAIL_EDGE_TOKEN`; without one configured the endpoint does not
         exist.
       security:
@@ -98,6 +100,14 @@ paths:
                         domain: { type: string }
                         action: { type: string, enum: [deliver, defer] }
                         upstream: { type: string, description: 'host:port, with action deliver' }
+                  relayPeers:
+                    type: array
+                    description: With `host` only.
+                    items:
+                      type: object
+                      properties:
+                        host: { type: string }
+                        fingerprint: { type: string, pattern: '^[0-9a-f]{64}$' }
                         tlsFingerprint:
                           type: string
                           pattern: '^[0-9a-f]{64}$'
@@ -1332,6 +1342,7 @@ paths:
         '400': { description: An invalid value }
         '403': { description: Not a platform administrator }
         '404': { description: No such host }
+        '409': { description: 'The relay certificate is registered for another host (`relay_fingerprint_in_use`)' }
         '412': { $ref: '#/components/responses/VersionMismatch' }
         '428': { $ref: '#/components/responses/PreconditionRequired' }
     delete:
@@ -2074,6 +2085,10 @@ components:
         guardResolvers: { type: [array, 'null'], items: { type: string }, description: 'The resolvers the guard lets DNS reach; empty, DNS is unrestricted.' }
         cellResolvers: { type: [array, 'null'], items: { type: string }, description: The resolvers the host's worker gives cells (STARMAIL_TENANT_DNS); null without Docker. }
         dnsRestricted: { type: boolean, description: Cells send DNS only to resolvers the guard allows. }
+        databaseRoles:
+          type: array
+          items: { type: string }
+          description: PostgreSQL roles mapped to the host (cell_host_roles); a worker connecting as one sees only this host's tenants.
         version: { type: integer }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }

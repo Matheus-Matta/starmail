@@ -61,6 +61,11 @@ pub struct Config {
     /// `STARMAIL_CELL_HOST`: the host this worker runs cells on (default
     /// `default`). Each host's workers claim only its tenants' jobs.
     pub cell_host: String,
+    /// `STARMAIL_WORKER_SCOPE=host`: this worker connects with its host's
+    /// own database role (`cell_host_roles`) and does only that host's
+    /// work: no fleet tasks, no webhooks, no audit archive, no migrations,
+    /// and never the derivation root. `None` for a fleet worker.
+    pub host_scope: Option<HostScope>,
     /// `STARMAIL_NETGUARD_STATUS`: the status file `starmail-netguard`
     /// writes on this host; the worker reports it with the host's check-in.
     pub netguard_status: Option<std::path::PathBuf>,
@@ -315,6 +320,15 @@ pub enum AuthConfig {
     },
 }
 
+/// A host-scoped worker's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostScope {
+    /// `STARMAIL_HOST_KEY_FILE`: the host's own key, which its cells'
+    /// metrics credentials come from; made when missing. Keep it on a
+    /// volume of the host.
+    pub key_file: std::path::PathBuf,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeMode {
     Api,
@@ -559,6 +573,21 @@ impl Config {
             host if crate::placement::valid_id(host) => host.to_owned(),
             _ => return Err(ConfigError::Invalid("STARMAIL_CELL_HOST")),
         };
+        let host_scope = match optional("STARMAIL_WORKER_SCOPE", "fleet").trim() {
+            "fleet" => None,
+            "host" => {
+                if runtime_mode != RuntimeMode::Worker {
+                    return Err(ConfigError::Invalid("STARMAIL_WORKER_SCOPE"));
+                }
+                match optional("STARMAIL_HOST_KEY_FILE", "").trim() {
+                    "" => return Err(ConfigError::Missing("STARMAIL_HOST_KEY_FILE")),
+                    path => Some(HostScope {
+                        key_file: std::path::PathBuf::from(path),
+                    }),
+                }
+            }
+            _ => return Err(ConfigError::Invalid("STARMAIL_WORKER_SCOPE")),
+        };
         let netguard_status = match optional("STARMAIL_NETGUARD_STATUS", "").trim() {
             "" => None,
             path => Some(std::path::PathBuf::from(path)),
@@ -629,6 +658,7 @@ impl Config {
             backup_online,
             backup_dir_shared,
             cell_host,
+            host_scope,
             netguard_status,
             metrics_token,
             metrics_bind,

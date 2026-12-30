@@ -411,6 +411,23 @@ the rules are gone, cells can reach the host and private networks (R5).
    `{"state": "cordoned"}`) and stop the cells there, or drain the host to
    another one (`POST /v1/platform/cell-hosts/{host}/drain`).
 
+### StarMailScopedHostsUnrotatedRoot
+
+At least one cell host has its own database role (`cell_host_roles`), but
+the derivation root was never rotated: it is still a master key. Every
+host's worker holds the master key to open its tenants' secrets, so such a
+host can derive any tenant's webhook secrets and SCIM tokens, and use those
+tokens on the API, whatever its database role allows (R10).
+
+1. Rotate the root: `POST /v1/platform/keys/root/rotate`. Every process
+   picks it up within 30 seconds; the metric drops to 0 at once.
+2. Tenants are told what to rotate (`secrets.rotation_required`, the
+   console banner). Retire the previous root once they have
+   (`POST /v1/platform/keys/root/retire`); until then it is still the
+   master key and still derives what was issued under it.
+3. If a host may already be compromised, retire with `force` and treat
+   the tenants' webhook secrets and SCIM tokens as exposed.
+
 ### StarMailTenantDnsUnrestricted
 
 The host's guard is running, but cells may send DNS to any address. Either

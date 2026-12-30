@@ -134,6 +134,9 @@ pub struct Worker {
     /// The tenant network guard's status file on this host
     /// (`STARMAIL_NETGUARD_STATUS`), reported with each check-in.
     netguard_status: Option<std::path::PathBuf>,
+    /// Connected with the host's own database role
+    /// (`STARMAIL_WORKER_SCOPE=host`): only the host's work.
+    host_scoped: bool,
 }
 
 #[derive(Debug, FromRow)]
@@ -242,7 +245,17 @@ impl Worker {
             cell_host: crate::placement::DEFAULT_HOST.to_owned(),
             backups_shared: false,
             netguard_status: None,
+            host_scoped: false,
         }
+    }
+
+    /// Run as a host-scoped worker: its pool connects as the host's own
+    /// database role, which must map to this worker's host. It then does
+    /// only that host's jobs and periodic tasks: no fleet-wide sweeps or
+    /// schedulers, no webhook deliveries.
+    pub fn with_host_scope(mut self, scoped: bool) -> Self {
+        self.host_scoped = scoped;
+        self
     }
 
     /// The host this worker runs cells on (`STARMAIL_CELL_HOST`).
@@ -327,11 +340,26 @@ impl Worker {
     /// Run the job loop and, next to it, the webhook dispatcher. Webhooks
     /// are delivered even when the provisioner is disabled.
     pub async fn run(self) -> Result<(), WorkerRunError> {
-        let dispatcher = Dispatcher::new(
-            self.pool.clone(),
-            self.secrets.clone(),
-            self.webhooks_allow_private,
-        )?;
+        if self.host_scoped {
+            self.check_host_scope().await?;
+        }
+        // A host-scoped worker cannot read webhook endpoints: the fleet's
+        // workers deliver.
+        let dispatcher = if self.host_scoped {
+            None
+        } else {
+            Some(Dispatcher::new(
+                self.pool.clone(),
+                self.secrets.clone(),
+                self.webhooks_allow_private,
+            )?)
+        };
+        let deliver = async move {
+            match dispatcher {
+                Some(dispatcher) => dispatcher.run().await,
+                None => std::future::pending().await,
+            }
+        };
         let metrics_server = match &self.metrics_listener {
             Some((bind, token)) => Some((
                 *bind,
@@ -355,7 +383,7 @@ impl Worker {
         };
         tokio::select! {
             result = self.run_jobs() => result,
-            () = dispatcher.run() => Ok(()),
+            () = deliver => Ok(()),
             result = serve_metrics => result.map_err(WorkerRunError::MetricsListener),
         }
     }
@@ -388,7 +416,9 @@ impl Worker {
                 {
                     warn!(%error, "cell host check-in failed");
                 }
-                if let Err(error) = self.maintain().await {
+                if !self.host_scoped
+                    && let Err(error) = self.maintain().await
+                {
                     warn!(%error, "periodic maintenance failed");
                 }
                 if let Err(error) = self.maintain_host().await {
@@ -409,6 +439,24 @@ impl Worker {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
+        }
+    }
+
+    /// A host-scoped worker's database role must be mapped to its host;
+    /// otherwise it would run with the wrong (or no) restrictions.
+    async fn check_host_scope(&self) -> Result<(), WorkerRunError> {
+        let scoped: Option<String> = sqlx::query_scalar("SELECT starmail_scoped_host()")
+            .fetch_one(&self.pool)
+            .await?;
+        match scoped {
+            Some(host) if host == self.cell_host => {
+                info!(cell_host = %host, "host-scoped worker: database role checked");
+                Ok(())
+            }
+            other => Err(WorkerRunError::HostScope {
+                expected: self.cell_host.clone(),
+                found: other,
+            }),
         }
     }
 
@@ -3333,6 +3381,13 @@ pub enum WorkerRunError {
     WebhookClient(#[from] reqwest::Error),
     #[error("metrics listener failed: {0}")]
     MetricsListener(std::io::Error),
+    #[error(
+        "STARMAIL_WORKER_SCOPE=host, but the database role is mapped to {found:?}, not to host {expected}: connect with the host's own role (cell_host_roles)"
+    )]
+    HostScope {
+        expected: String,
+        found: Option<String>,
+    },
 }
 
 /// Drops rate-limit buckets that are full again (indistinguishable from

@@ -53,11 +53,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .connect(&config.database_url)
         .await?;
 
-    sqlx::migrate!("./migrations").run(&pool).await?;
     let secrets = SecretBox::from_keys(&config.master_key, &config.master_key_previous)?;
+    if let Some(scope) = &config.host_scope {
+        // A host-scoped worker: its role can neither migrate nor read the
+        // derivation root. Its own key derives its cells' metrics
+        // credentials, the only derived secret it uses.
+        let host_key = keys::load_host_key(&scope.key_file)?;
+        let worker =
+            build_worker(&config, pool, secrets.with_root(&host_key))?.with_host_scope(true);
+        tokio::select! {
+            result = worker.run() => result?,
+            _ = shutdown_signal() => {},
+        }
+        return Ok(());
+    }
+    sqlx::migrate!("./migrations").run(&pool).await?;
     let secrets = keys::load_root(&pool, secrets).await?;
     // A root rotated by another process reaches this one.
     tokio::spawn(keys::follow_roots(pool.clone(), secrets.clone()));
+    if secrets.root_is_master_key() {
+        tracing::warn!(
+            "the derivation root is still the master key: rotate it before giving any cell host \
+             its own database role (POST /v1/platform/keys/root/rotate)"
+        );
+    }
 
     match config.runtime_mode {
         RuntimeMode::Api => {
