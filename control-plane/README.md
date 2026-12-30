@@ -360,6 +360,23 @@ Each cell host can hold credentials that reach only its own tenants:
     data keys (on upgrade, and as soon as a key is issued). A master-key
     rotation then re-seals only the data keys, the hosts' keys and the
     platform's own secrets.
+  - Data keys rotate (migration `0027`). When a sealed host loses a tenant
+    (its grant dropped after a move), when a host's sealing key is revoked
+    (for each tenant it was granted), or on
+    `POST /v1/tenants/{id}/data-key/rotate`, the fleet makes a new key
+    generation within seconds (values name theirs: `t2.<generation>.`),
+    grants it only to the hosts that may see the tenant now, and moves the
+    tenant's values to it. The previous key is kept, and granted with it,
+    until no value is under it and an hour has passed (processes that
+    loaded it before the rotation finish with it); every process reloads
+    a tenant's keys when their generation changes. A host that lost the
+    tenant never gets the new key, so nothing sealed afterwards opens
+    there. `GET /v1/tenants/{id}/data-key` shows the state (never the key);
+    `starmail_tenant_data_key_rotations{state}` and
+    `starmail_tenant_data_key_rotation_oldest_seconds` (alert
+    StarMailTenantKeyRotationStuck). Rotating the key does not change the
+    secrets it seals: a host that held them still knows them; rotate the
+    cell credentials where that matters.
 - Without a sealing key the worker needs the master key, which opens every
   tenant's values; it warns at start, reports it at check-in
   (`holdsMasterKey`), and the API exports

@@ -108,6 +108,18 @@ groups:
             worker holds, so a host can derive any tenant's webhook secrets
             and SCIM tokens despite its database role. Rotate the root.
 
+      - alert: StarMailTenantKeyRotationStuck
+        expr: max(starmail_tenant_data_key_rotation_oldest_seconds) > 10800
+        for: 15m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailtenantkeyrotationstuck
+          summary: A tenant data-key rotation has not finished in three hours
+          description: >-
+            A rotation is still requested, or its previous key is still kept
+            because values are under it. Until it finishes, a host that lost
+            the tenant may still hold a key that opens some of its values.
+
       - alert: StarMailScopedHostHoldsMasterKey
         expr: >-
           max by (host) (starmail_cell_host_holds_master_key) == 1

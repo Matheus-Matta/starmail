@@ -441,7 +441,7 @@ async fn two_tenants_are_provisioned_and_fully_isolated() {
     .unwrap();
     assert_eq!(unwiped, 0);
     let secrets = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM tenant_secrets WHERE purpose = 'cell_admin' AND sealed LIKE 't1.%'",
+        "SELECT count(*) FROM tenant_secrets WHERE purpose = 'cell_admin' AND sealed LIKE 't2.1.%'",
     )
     .fetch_one(&h.pool)
     .await
@@ -3485,7 +3485,7 @@ async fn backups_restores_and_legal_holds() {
         !String::from_utf8_lossy(&file).contains("mock cell data"),
         "the archive is encrypted"
     );
-    assert!(sealed.starts_with("t1."), "under the tenant's data key");
+    assert!(sealed.starts_with("t2.1."), "under the tenant's data key");
     assert_eq!(backup["location"], "local");
     assert_eq!(backup["online"], false, "a stopped-cell copy");
     assert!(
@@ -7049,8 +7049,11 @@ async fn every_operation_is_isolated_between_tenants() {
         let label = format!("{method} {}", operation.path);
 
         // Sanity: reads of the actor's own resources succeed, so the
-        // matrix reaches real handlers with real ids.
-        if method == "GET" {
+        // matrix reaches real handlers with real ids. Some reads under a
+        // tenant are the platform's alone (they answer 403 to anyone else,
+        // checked below with every other probe).
+        const PLATFORM_ONLY_READS: [&str; 1] = ["/v1/tenants/{tenantId}/data-key"];
+        if method == "GET" && !PLATFORM_ONLY_READS.contains(&operation.path.as_str()) {
             let uri = fill(&operation.path, |name| acme.ids[name].clone());
             let (status, body) = probe(&h, token, method, &uri, &shape).await;
             probes += 1;
@@ -9904,7 +9907,7 @@ async fn sealed_hosts_hold_no_master_key() {
     h.wait_mailbox(body["data"]["id"].as_str().unwrap(), "active")
         .await;
     let under_master: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM tenant_secrets WHERE tenant_id = $1 AND left(sealed, 3) <> 't1.'",
+        "SELECT count(*) FROM tenant_secrets WHERE tenant_id = $1 AND left(sealed, 3) <> 't2.'",
     )
     .bind(on_b_id)
     .fetch_one(&h.pool)
@@ -9913,7 +9916,7 @@ async fn sealed_hosts_hold_no_master_key() {
     assert_eq!(under_master, 0);
     h.wait_for(
         "the earlier value moved to the data key",
-        "SELECT left(payload->>'sealedPassword', 3) = 't1.' FROM jobs WHERE id = $1::uuid",
+        "SELECT left(payload->>'sealedPassword', 3) = 't2.' FROM jobs WHERE id = $1::uuid",
         &legacy_job.to_string(),
     )
     .await;
@@ -9959,7 +9962,7 @@ async fn sealed_hosts_hold_no_master_key() {
     .fetch_one(&h.pool)
     .await
     .unwrap();
-    assert!(a_admin.starts_with("t1."));
+    assert!(a_admin.starts_with("t2."));
     assert!(host_box.open(on_a_id, "cell_admin", &a_admin).is_err());
     assert!(host_box.open(on_b_id, "cell_admin", &a_admin).is_err());
 
@@ -10068,6 +10071,114 @@ async fn sealed_hosts_hold_no_master_key() {
     )
     .await;
 
+    // Losing the tenant rotated its data key: host-b, which held the old
+    // one, is never given the new one, and cannot open what is sealed now.
+    h.wait_for(
+        "the tenant's data key to rotate",
+        "SELECT EXISTS (SELECT 1 FROM tenant_keys WHERE tenant_id = $1::uuid
+                        AND generation = 2 AND previous_generation = 1
+                        AND rotation_reason = 'left_host')",
+        &on_a,
+    )
+    .await;
+    h.wait_for(
+        "its values to move to the new key",
+        "SELECT NOT EXISTS (SELECT 1 FROM starmail_tenant_sealed_values($1::uuid) AS v (sealed)
+                            WHERE NOT starts_with(v.sealed, 't2.2.'))",
+        &on_a,
+    )
+    .await;
+    let a_admin_now: String = sqlx::query_scalar(
+        "SELECT sealed FROM tenant_secrets WHERE tenant_id = $1::uuid AND purpose = 'cell_admin'",
+    )
+    .bind(&on_a)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(a_admin_now.starts_with("t2.2."));
+    assert_eq!(
+        host_box.tenant_key_generations(on_a_id),
+        Some((1, None)),
+        "host-b's old key"
+    );
+    assert!(matches!(
+        host_box.open(on_a_id, "cell_admin", &a_admin_now),
+        Err(starmail_control_plane::crypto::CryptoError::TenantKeyMissing)
+    ));
+    let held_by_b: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tenant_key_grants WHERE tenant_id = $1::uuid")
+            .bind(&on_a)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(held_by_b, 0, "host-a is a fleet host: no grants at all");
+    assert_eq!(
+        audit_actor(&h, &on_a, "tenant.data_key_rotated")
+            .await
+            .as_deref(),
+        Some("system:host-a-fleet")
+    );
+    // The previous key goes once its grace period is over.
+    sqlx::query(
+        "UPDATE tenant_keys SET rotated_at = now() - interval '2 hours' WHERE tenant_id = $1::uuid",
+    )
+    .bind(&on_a)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    h.wait_for(
+        "the previous key to be dropped",
+        "SELECT EXISTS (SELECT 1 FROM tenant_keys WHERE tenant_id = $1::uuid
+                        AND generation = 2 AND previous_sealed IS NULL)",
+        &on_a,
+    )
+    .await;
+
+    // A rotation on request for a tenant still on host-b: host-b gets both
+    // keys while values move, and keeps working.
+    let (status, body) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{on_b}/data-key/rotate"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    h.wait_for(
+        "host-b's grant of both generations",
+        "SELECT EXISTS (SELECT 1 FROM tenant_key_grants WHERE tenant_id = $1::uuid
+                        AND host = 'host-b' AND tenant_generation = 2
+                        AND previous_generation = 1 AND previous_wrapped IS NOT NULL)",
+        &on_b,
+    )
+    .await;
+    let (status, body) = h.create_mailbox(&on_b, &domain_b, "carol").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    h.wait_mailbox(body["data"]["id"].as_str().unwrap(), "active")
+        .await;
+    assert_eq!(host_box.tenant_key_generations(on_b_id), Some((2, Some(1))));
+    let (status, body) = h
+        .admin("GET", &format!("/v1/tenants/{on_b}/data-key"), None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["generation"], 2);
+    assert_eq!(body["data"]["previousGeneration"], 1);
+    assert_eq!(body["data"]["rotationReason"], "requested");
+    assert_eq!(body["data"]["grantedHosts"], json!(["host-b"]));
+    assert!(!body.to_string().contains("t2."), "no key material");
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "GET",
+            &format!("/v1/tenants/{on_b}/data-key"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     // The listing, the key status and the metrics.
     let (_, body) = h
         .admin("GET", "/v1/platform/cell-hosts/host-b", None, None)
@@ -10090,6 +10201,7 @@ async fn sealed_hosts_hold_no_master_key() {
         "starmail_cell_host_holds_master_key{host=\"host-b\"} 0",
         "starmail_cell_host_holds_master_key{host=\"host-a\"} 1",
         "starmail_cell_host_tenant_key_grants{host=\"host-b\"} 1",
+        "starmail_tenant_data_key_rotations{state=\"finishing\"} 1",
     ] {
         assert!(metrics.contains(line), "{line}\n{metrics}");
     }
@@ -10146,6 +10258,19 @@ async fn sealed_hosts_hold_no_master_key() {
         .await
         .unwrap();
     assert_eq!(visible, 0);
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT rotation_reason FROM tenant_keys WHERE tenant_id = $1 AND rotation_requested_at IS NOT NULL",
+    )
+    .bind(on_b_id)
+    .fetch_optional(&h.pool)
+    .await
+    .unwrap()
+    .flatten();
+    assert_eq!(
+        reason.as_deref(),
+        Some("host_key_revoked"),
+        "a revoked host's tenants get new keys (after the rotation in progress)"
+    );
     let fresh = SecretBox::from_hex(&host_key)
         .unwrap()
         .with_host_grants("host-b");

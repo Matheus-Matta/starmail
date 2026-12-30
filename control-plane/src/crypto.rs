@@ -46,8 +46,24 @@ use uuid::Uuid;
 
 const LEGACY_PREFIX: &str = "v1.";
 const PREFIX: &str = "v2.";
-/// A value sealed under its tenant's data key.
-pub const TENANT_PREFIX: &str = "t1.";
+/// A value sealed under its tenant's data key: `t2.<generation>.<hex>`.
+/// Values from before data keys rotated (`t1.<hex>`) are generation 1.
+const TENANT_PREFIX: &str = "t2.";
+const TENANT_LEGACY_PREFIX: &str = "t1.";
+
+/// The prefix of a tenant's values under data-key `generation`.
+pub fn tenant_prefix(generation: i32) -> String {
+    format!("{TENANT_PREFIX}{generation}.")
+}
+
+/// The data-key generation a tenant value names, and its hex payload.
+fn tenant_value(sealed: &str) -> Option<(i32, &str)> {
+    if let Some(encoded) = sealed.strip_prefix(TENANT_LEGACY_PREFIX) {
+        return Some((1, encoded));
+    }
+    let (generation, encoded) = sealed.strip_prefix(TENANT_PREFIX)?.split_once('.')?;
+    Some((generation.parse().ok()?, encoded))
+}
 const NONCE_LEN: usize = 24;
 
 /// A tenant's data key, sealed under the master key (`tenant_keys`).
@@ -66,6 +82,41 @@ fn tenant_keyed(tenant_id: Uuid, purpose: &str) -> bool {
 struct TenantKey {
     material: [u8; 32],
     cipher: XChaCha20Poly1305,
+}
+
+/// A tenant's loaded data keys: the current one and, while a rotation is
+/// finishing, the previous one.
+struct TenantKeys {
+    current: (i32, TenantKey),
+    previous: Option<(i32, TenantKey)>,
+}
+
+impl TenantKeys {
+    fn get(&self, generation: i32) -> Option<&TenantKey> {
+        std::iter::once(&self.current)
+            .chain(self.previous.as_ref())
+            .find(|(number, _)| *number == generation)
+            .map(|(_, key)| key)
+    }
+}
+
+/// A tenant's data keys by generation, to load into a box or wrap for a
+/// host.
+#[derive(Clone, Copy)]
+pub struct TenantKeyMaterial {
+    pub current: (i32, [u8; 32]),
+    pub previous: Option<(i32, [u8; 32])>,
+}
+
+impl fmt::Debug for TenantKeyMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "TenantKeyMaterial(generation {}, previous {:?}, <redacted>)",
+            self.current.0,
+            self.previous.map(|(generation, _)| generation)
+        )
+    }
 }
 
 impl TenantKey {
@@ -162,7 +213,7 @@ pub struct SecretBox {
     previous: Arc<Vec<MasterKey>>,
     roots: Arc<RwLock<Arc<Roots>>>,
     /// Tenant data keys loaded so far.
-    tenant_keys: Arc<RwLock<HashMap<Uuid, Arc<TenantKey>>>>,
+    tenant_keys: Arc<RwLock<HashMap<Uuid, Arc<TenantKeys>>>>,
     /// A host's box: its key is the host's sealing key, not the master key,
     /// and tenant data keys come from this host's grants.
     host: Option<Arc<str>>,
@@ -232,20 +283,55 @@ impl SecretBox {
             .contains_key(&tenant_id)
     }
 
-    /// Loads `tenant_id`'s data key into this box and every clone of it.
-    pub fn insert_tenant_key(&self, tenant_id: Uuid, material: [u8; 32]) {
+    /// Loads `tenant_id`'s data keys into this box and every clone of it,
+    /// replacing what was loaded.
+    pub fn insert_tenant_keys(&self, tenant_id: Uuid, material: TenantKeyMaterial) {
+        let keys = TenantKeys {
+            current: (material.current.0, TenantKey::new(material.current.1)),
+            previous: material
+                .previous
+                .map(|(generation, key)| (generation, TenantKey::new(key))),
+        };
         self.tenant_keys
             .write()
             .expect("tenant keys lock")
-            .insert(tenant_id, Arc::new(TenantKey::new(material)));
+            .insert(tenant_id, Arc::new(keys));
     }
 
-    /// The loaded data key of `tenant_id`, to wrap it for a host.
-    pub fn tenant_key_material(&self, tenant_id: Uuid) -> Option<[u8; 32]> {
-        self.tenant_key(tenant_id).map(|key| key.material)
+    /// Loads a single data key, generation 1.
+    pub fn insert_tenant_key(&self, tenant_id: Uuid, material: [u8; 32]) {
+        self.insert_tenant_keys(
+            tenant_id,
+            TenantKeyMaterial {
+                current: (1, material),
+                previous: None,
+            },
+        );
     }
 
-    fn tenant_key(&self, tenant_id: Uuid) -> Option<Arc<TenantKey>> {
+    /// The loaded data keys of `tenant_id`, to wrap them for a host.
+    pub fn tenant_key_material(&self, tenant_id: Uuid) -> Option<TenantKeyMaterial> {
+        self.tenant_key(tenant_id).map(|keys| TenantKeyMaterial {
+            current: (keys.current.0, keys.current.1.material),
+            previous: keys
+                .previous
+                .as_ref()
+                .map(|(generation, key)| (*generation, key.material)),
+        })
+    }
+
+    /// The generation of `tenant_id`'s current data key, if loaded, and of
+    /// its previous one.
+    pub fn tenant_key_generations(&self, tenant_id: Uuid) -> Option<(i32, Option<i32>)> {
+        self.tenant_key(tenant_id).map(|keys| {
+            (
+                keys.current.0,
+                keys.previous.as_ref().map(|(generation, _)| *generation),
+            )
+        })
+    }
+
+    fn tenant_key(&self, tenant_id: Uuid) -> Option<Arc<TenantKeys>> {
         self.tenant_keys
             .read()
             .expect("tenant keys lock")
@@ -315,7 +401,7 @@ impl SecretBox {
 
     /// Which key sealed `sealed`, from its prefix alone.
     pub fn sealed_by(&self, sealed: &str) -> SealedBy {
-        if sealed.starts_with(TENANT_PREFIX) {
+        if sealed.starts_with(TENANT_PREFIX) || sealed.starts_with(TENANT_LEGACY_PREFIX) {
             return SealedBy::TenantKey;
         }
         if sealed.starts_with(LEGACY_PREFIX) {
@@ -350,9 +436,14 @@ impl SecretBox {
     ) -> Result<String, CryptoError> {
         if tenant_keyed(tenant_id, purpose) {
             match self.tenant_key(tenant_id) {
-                Some(key) => {
+                Some(keys) => {
+                    let (generation, key) = &keys.current;
                     let sealed = encrypt(&key.cipher, tenant_id, purpose, plaintext)?;
-                    return Ok(format!("{TENANT_PREFIX}{}", hex::encode(sealed)));
+                    return Ok(format!(
+                        "{}{}",
+                        tenant_prefix(*generation),
+                        hex::encode(sealed)
+                    ));
                 }
                 None if self.host.is_some() => return Err(CryptoError::TenantKeyMissing),
                 None => {}
@@ -369,10 +460,11 @@ impl SecretBox {
         sealed: &str,
     ) -> Result<Vec<u8>, CryptoError> {
         let aad = associated_data(tenant_id, purpose);
-        if let Some(encoded) = sealed.strip_prefix(TENANT_PREFIX) {
-            let key = self
+        if let Some((generation, encoded)) = tenant_value(sealed) {
+            let keys = self
                 .tenant_key(tenant_id)
                 .ok_or(CryptoError::TenantKeyMissing)?;
+            let key = keys.get(generation).ok_or(CryptoError::TenantKeyMissing)?;
             let bytes = hex::decode(encoded).map_err(|_| CryptoError::Open)?;
             return decrypt_with(&key.cipher, &bytes, &aad);
         }
@@ -403,14 +495,15 @@ impl SecretBox {
         purpose: &str,
         sealed: &str,
     ) -> Result<Option<String>, CryptoError> {
-        // The value's place: its tenant's data key when that is loaded,
-        // otherwise the current master key.
-        let target = if tenant_keyed(tenant_id, purpose) && self.has_tenant_key(tenant_id) {
-            SealedBy::TenantKey
-        } else {
-            SealedBy::Current
-        };
-        if self.sealed_by(sealed) == target {
+        // The value's place: its tenant's current data key when that is
+        // loaded, otherwise the current master key.
+        if tenant_keyed(tenant_id, purpose)
+            && let Some((generation, _)) = self.tenant_key_generations(tenant_id)
+        {
+            if sealed.starts_with(&tenant_prefix(generation)) {
+                return Ok(None);
+            }
+        } else if self.sealed_by(sealed) == SealedBy::Current {
             return Ok(None);
         }
         let plaintext = self.open(tenant_id, purpose, sealed)?;
@@ -712,7 +805,7 @@ pub enum CryptoError {
     UnknownKey,
     #[error("STARMAIL_MASTER_KEY_PREVIOUS repeats a key")]
     DuplicateKey,
-    #[error("the tenant's data key is not loaded")]
+    #[error("the tenant's data key (of that generation) is not loaded")]
     TenantKeyMissing,
 }
 
@@ -1042,7 +1135,7 @@ mod tests {
         let data_key = [7_u8; 32];
         fleet.insert_tenant_key(tenant, data_key);
         let sealed = fleet.seal(tenant, "cell_admin", b"secret").unwrap();
-        assert!(sealed.starts_with(TENANT_PREFIX));
+        assert!(sealed.starts_with("t2.1."));
         assert_eq!(fleet.sealed_by(&sealed), SealedBy::TenantKey);
         assert_eq!(
             fleet.open(tenant, "cell_admin", &sealed).unwrap(),
@@ -1050,7 +1143,7 @@ mod tests {
         );
         assert!(fleet.open(tenant, "other_purpose", &sealed).is_err());
         let moved = fleet.reseal(tenant, "cell_admin", &early).unwrap().unwrap();
-        assert!(moved.starts_with(TENANT_PREFIX));
+        assert!(moved.starts_with("t2.1."));
         assert_eq!(fleet.reseal(tenant, "cell_admin", &moved).unwrap(), None);
         // The data key itself and platform values stay under the master key.
         assert!(
@@ -1098,5 +1191,62 @@ mod tests {
         // A value moved into another tenant's row does not open there.
         host.insert_tenant_key(other, data_key);
         assert!(host.open(other, "cell_admin", &sealed).is_err());
+    }
+    #[test]
+    fn rotated_data_keys_keep_the_previous_generation_until_dropped() {
+        let fleet = SecretBox::from_hex(KEY).unwrap();
+        let tenant = Uuid::now_v7();
+        fleet.insert_tenant_key(tenant, [1; 32]);
+        let first = fleet.seal(tenant, "cell_admin", b"one").unwrap();
+        assert!(first.starts_with("t2.1."));
+        // The format before generations: generation 1.
+        let legacy = format!("t1.{}", first.strip_prefix("t2.1.").unwrap());
+        assert_eq!(fleet.sealed_by(&legacy), SealedBy::TenantKey);
+        assert_eq!(fleet.open(tenant, "cell_admin", &legacy).unwrap(), b"one");
+
+        // Rotated: new values under generation 2, old ones still open and
+        // move over.
+        fleet.insert_tenant_keys(
+            tenant,
+            TenantKeyMaterial {
+                current: (2, [2; 32]),
+                previous: Some((1, [1; 32])),
+            },
+        );
+        assert_eq!(fleet.tenant_key_generations(tenant), Some((2, Some(1))));
+        let second = fleet.seal(tenant, "cell_admin", b"two").unwrap();
+        assert!(second.starts_with("t2.2."));
+        assert_eq!(fleet.open(tenant, "cell_admin", &first).unwrap(), b"one");
+        let moved = fleet.reseal(tenant, "cell_admin", &first).unwrap().unwrap();
+        assert!(moved.starts_with("t2.2."));
+        assert_eq!(fleet.reseal(tenant, "cell_admin", &moved).unwrap(), None);
+        assert!(
+            fleet
+                .reseal(tenant, "cell_admin", &legacy)
+                .unwrap()
+                .is_some()
+        );
+
+        // A box that only ever had the old key cannot open the new values.
+        let old_host = SecretBox::from_hex(KEY).unwrap().with_host_grants("b");
+        old_host.insert_tenant_key(tenant, [1; 32]);
+        assert!(matches!(
+            old_host.open(tenant, "cell_admin", &second),
+            Err(CryptoError::TenantKeyMissing)
+        ));
+
+        // The previous key dropped: what was under it no longer opens.
+        fleet.insert_tenant_keys(
+            tenant,
+            TenantKeyMaterial {
+                current: (2, [2; 32]),
+                previous: None,
+            },
+        );
+        assert!(fleet.open(tenant, "cell_admin", &first).is_err());
+        assert_eq!(fleet.open(tenant, "cell_admin", &moved).unwrap(), b"one");
+        // Key material is never printed.
+        let material = fleet.tenant_key_material(tenant).unwrap();
+        assert!(!format!("{material:?}").contains("2, 2"));
     }
 }

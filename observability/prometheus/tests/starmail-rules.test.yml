@@ -71,6 +71,32 @@ tests:
         alertname: StarMailScopedHostHoldsMasterKey
         exp_alerts: []
 
+  # A tenant data-key rotation that does not finish.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_tenant_data_key_rotation_oldest_seconds{job="starmail-control-plane", instance="control-plane-api:8088"}'
+        values: "3600+60x150 0x20"
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: StarMailTenantKeyRotationStuck
+        exp_alerts: []
+      - eval_time: 140m
+        alertname: StarMailTenantKeyRotationStuck
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              audience: platform
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailtenantkeyrotationstuck
+              summary: A tenant data-key rotation has not finished in three hours
+              description: >-
+                A rotation is still requested, or its previous key is still kept
+                because values are under it. Until it finishes, a host that lost
+                the tenant may still hold a key that opens some of its values.
+      - eval_time: 165m
+        alertname: StarMailTenantKeyRotationStuck
+        exp_alerts: []
+
   # Platform availability.
   - interval: 1m
     input_series:

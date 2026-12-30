@@ -50,7 +50,9 @@ use sqlx::PgPool;
 use tracing::{error, info};
 use uuid::Uuid;
 
-use crate::crypto::{CryptoError, GRANT_PURPOSE, SealedBy, SecretBox, TENANT_KEY_PURPOSE};
+use crate::crypto::{
+    CryptoError, GRANT_PURPOSE, SealedBy, SecretBox, TENANT_KEY_PURPOSE, TenantKeyMaterial,
+};
 
 const ROOT_PURPOSE: &str = "derivation_root";
 const PREVIOUS_ROOT_PURPOSE: &str = "derivation_root_previous";
@@ -64,12 +66,13 @@ struct Source {
     select: &'static str,
     /// Replaces the value of row `$1` with `$3` if it is still `$2`.
     update: &'static str,
-    /// Tenant values, which belong under their tenant's data key; the
-    /// others belong under the current master key.
+    /// Tenant values, which belong under their tenant's current data key
+    /// (`starmail_tenant_value_prefix`; `$2` is then a prefix nothing has);
+    /// the others belong under the current master key.
     tenant_keyed: bool,
 }
 
-const SOURCES: [Source; 7] = [
+const SOURCES: [Source; 8] = [
     Source {
         name: "platform_secrets",
         select: r#"
@@ -93,6 +96,19 @@ const SOURCES: [Source; 7] = [
         tenant_keyed: false,
     },
     Source {
+        name: "tenant_keys_previous",
+        select: r#"
+            SELECT tenant_id::text AS key, tenant_id, 'tenant_key' AS purpose,
+                   previous_sealed AS sealed
+            FROM tenant_keys
+            WHERE previous_sealed IS NOT NULL AND tenant_id::text > $1
+              AND left(previous_sealed, length($2)) <> $2
+            ORDER BY 1 LIMIT $3"#,
+        update: "UPDATE tenant_keys SET previous_sealed = $3
+                 WHERE tenant_id::text = $1 AND previous_sealed = $2",
+        tenant_keyed: false,
+    },
+    Source {
         name: "cell_host_sealing_keys",
         select: r#"
             SELECT host AS key, '00000000-0000-0000-0000-000000000000'::uuid AS tenant_id,
@@ -108,7 +124,8 @@ const SOURCES: [Source; 7] = [
         select: r#"
             SELECT tenant_id::text || '/' || purpose AS key, tenant_id, purpose, sealed
             FROM tenant_secrets
-            WHERE tenant_id::text || '/' || purpose > $1 AND left(sealed, length($2)) <> $2
+            WHERE tenant_id::text || '/' || purpose > $1
+              AND NOT starts_with(sealed, COALESCE(starmail_tenant_value_prefix(tenant_id), $2))
             ORDER BY 1 LIMIT $3"#,
         update: "UPDATE tenant_secrets SET sealed = $3
                  WHERE tenant_id::text || '/' || purpose = $1 AND sealed = $2",
@@ -121,7 +138,7 @@ const SOURCES: [Source; 7] = [
                    sealed_key AS sealed
             FROM backups
             WHERE sealed_key IS NOT NULL AND id::text > $1
-              AND left(sealed_key, length($2)) <> $2
+              AND NOT starts_with(sealed_key, COALESCE(starmail_tenant_value_prefix(tenant_id), $2))
             ORDER BY 1 LIMIT $3"#,
         update: "UPDATE backups SET sealed_key = $3 WHERE id::text = $1 AND sealed_key = $2",
         tenant_keyed: true,
@@ -133,7 +150,8 @@ const SOURCES: [Source; 7] = [
                    sealed_password AS sealed
             FROM mail_migrations
             WHERE sealed_password IS NOT NULL AND id::text > $1
-              AND left(sealed_password, length($2)) <> $2
+              AND NOT starts_with(sealed_password,
+                                  COALESCE(starmail_tenant_value_prefix(tenant_id), $2))
             ORDER BY 1 LIMIT $3"#,
         update: "UPDATE mail_migrations SET sealed_password = $3
                  WHERE id::text = $1 AND sealed_password = $2",
@@ -146,7 +164,8 @@ const SOURCES: [Source; 7] = [
                    payload->>'sealedPassword' AS sealed
             FROM jobs
             WHERE payload ? 'sealedPassword' AND id::text > $1
-              AND left(payload->>'sealedPassword', length($2)) <> $2
+              AND NOT starts_with(payload->>'sealedPassword',
+                                  COALESCE(starmail_tenant_value_prefix(tenant_id), $2))
             ORDER BY 1 LIMIT $3"#,
         update:
             "UPDATE jobs SET payload = jsonb_set(payload, '{sealedPassword}', to_jsonb($3::text))
@@ -156,15 +175,16 @@ const SOURCES: [Source; 7] = [
 ];
 
 /// Stored values grouped by the prefix that names their key (`v1.` for
-/// values sealed before key ids existed, `t1.` for values under their
-/// tenant's data key).
+/// values sealed before key ids existed, `t1.` and `t2.` for values under
+/// their tenant's data key).
 const COUNT_BY_KEY: &str = r#"
-    SELECT CASE WHEN left(sealed, 3) IN ('v1.', 't1.') THEN left(sealed, 3)
+    SELECT CASE WHEN left(sealed, 3) IN ('v1.', 't1.', 't2.') THEN left(sealed, 3)
                 ELSE split_part(sealed, '.', 1) || '.' || split_part(sealed, '.', 2) || '.' END,
            count(*)
     FROM (
         SELECT sealed FROM platform_secrets
         UNION ALL SELECT sealed FROM tenant_keys
+        UNION ALL SELECT previous_sealed FROM tenant_keys WHERE previous_sealed IS NOT NULL
         UNION ALL SELECT sealed FROM cell_host_sealing_keys
         UNION ALL SELECT sealed FROM tenant_secrets
         UNION ALL SELECT sealed_key FROM backups WHERE sealed_key IS NOT NULL
@@ -648,7 +668,9 @@ pub async fn reseal_all(pool: &PgPool, secrets: &SecretBox) -> Result<ResealRepo
     }
     for source in &SOURCES {
         let prefix = if source.tenant_keyed {
-            crate::crypto::TENANT_PREFIX.to_owned()
+            // Matches no value: rows of a tenant without a data key yet are
+            // all selected, and the key is made for them.
+            "\u{1}".to_owned()
         } else {
             master_prefix.clone()
         };
@@ -776,16 +798,19 @@ pub async fn status(pool: &PgPool, secrets: &SecretBox) -> Result<KeyStatus, sql
     Ok(status)
 }
 
-/// Loads `tenant_id`'s data key into `secrets` (and its clones). With the
-/// master key, the key is created on first use. A host's box opens the
-/// host's grant instead. `false`: no key to load, because the tenant does
-/// not exist (master key) or the host has no grant for it yet.
+/// Loads `tenant_id`'s data keys into `secrets` (and its clones): the
+/// current one and, during a rotation, the previous one. With the master
+/// key, the first key is created on first use; a host's box opens the
+/// host's grant instead. Each call checks the stored generations, so a
+/// rotation made by another process is picked up at the next job or
+/// request. `false`: no key to load, because the tenant does not exist
+/// (master key) or the host has no grant for it.
 pub async fn ensure_tenant_key(
     pool: &PgPool,
     secrets: &SecretBox,
     tenant_id: Uuid,
 ) -> Result<bool, KeyError> {
-    if tenant_id.is_nil() || secrets.has_tenant_key(tenant_id) {
+    if tenant_id.is_nil() {
         return Ok(true);
     }
     let open = |purpose: &str, sealed: &str| -> Result<[u8; 32], KeyError> {
@@ -795,27 +820,29 @@ pub async fn ensure_tenant_key(
             .try_into()
             .map_err(|_| KeyError::TenantKeyUnreadable(tenant_id, CryptoError::Open))
     };
-    if let Some(host) = secrets.grant_host() {
-        let wrapped: Option<String> = sqlx::query_scalar(
-            "SELECT wrapped FROM tenant_key_grants WHERE tenant_id = $1 AND host = $2",
-        )
-        .bind(tenant_id)
-        .bind(host)
-        .fetch_optional(pool)
-        .await?;
-        let Some(wrapped) = wrapped else {
+    let (purpose, select) = match secrets.grant_host() {
+        Some(_) => (
+            GRANT_PURPOSE,
+            "SELECT tenant_generation, wrapped, previous_generation, previous_wrapped
+             FROM tenant_key_grants WHERE tenant_id = $1 AND host = $2",
+        ),
+        None => (
+            TENANT_KEY_PURPOSE,
+            "SELECT generation, sealed, previous_generation, previous_sealed
+             FROM tenant_keys WHERE tenant_id = $1 AND $2::text IS NULL",
+        ),
+    };
+    let read = || {
+        sqlx::query_as::<_, (i32, String, Option<i32>, Option<String>)>(select)
+            .bind(tenant_id)
+            .bind(secrets.grant_host())
+            .fetch_optional(pool)
+    };
+    let mut stored = read().await?;
+    if stored.is_none() {
+        if secrets.grant_host().is_some() {
             return Ok(false);
-        };
-        let material = open(GRANT_PURPOSE, &wrapped)?;
-        secrets.insert_tenant_key(tenant_id, material);
-        return Ok(true);
-    }
-    let select = "SELECT sealed FROM tenant_keys WHERE tenant_id = $1";
-    let mut sealed: Option<String> = sqlx::query_scalar(select)
-        .bind(tenant_id)
-        .fetch_optional(pool)
-        .await?;
-    if sealed.is_none() {
+        }
         let mut material = [0_u8; 32];
         getrandom::fill(&mut material).map_err(|_| CryptoError::Random)?;
         let new = secrets.seal(tenant_id, TENANT_KEY_PURPOSE, &material)?;
@@ -835,17 +862,154 @@ pub async fn ensure_tenant_key(
             }
             Err(cause) => return Err(cause.into()),
         }
-        sealed = sqlx::query_scalar(select)
-            .bind(tenant_id)
-            .fetch_optional(pool)
-            .await?;
+        stored = read().await?;
     }
-    let Some(sealed) = sealed else {
+    let Some((generation, sealed, previous_generation, previous_sealed)) = stored else {
         return Ok(false);
     };
-    let material = open(TENANT_KEY_PURPOSE, &sealed)?;
-    secrets.insert_tenant_key(tenant_id, material);
+    if secrets.tenant_key_generations(tenant_id) == Some((generation, previous_generation)) {
+        return Ok(true);
+    }
+    let previous = match (previous_generation, previous_sealed) {
+        (Some(number), Some(sealed)) => Some((number, open(purpose, &sealed)?)),
+        _ => None,
+    };
+    secrets.insert_tenant_keys(
+        tenant_id,
+        TenantKeyMaterial {
+            current: (generation, open(purpose, &sealed)?),
+            previous,
+        },
+    );
     Ok(true)
+}
+
+/// Keep a previous data key this long after its rotation, however soon
+/// its values are re-sealed: a process that loaded it before the rotation
+/// may still be sealing with it.
+pub const ROTATION_GRACE: Duration = Duration::from_secs(3600);
+
+/// Why a tenant's data key is rotated.
+pub mod rotation_reason {
+    /// Its cell left a host that had been granted the key.
+    pub const LEFT_HOST: &str = "left_host";
+    /// A host it was granted to had its sealing key revoked.
+    pub const HOST_KEY_REVOKED: &str = "host_key_revoked";
+    /// A platform administrator asked for it.
+    pub const REQUESTED: &str = "requested";
+}
+
+/// Starts the rotations that are due: each tenant gets a new current data
+/// key, the old one kept as previous. A tenant whose previous rotation is
+/// still finishing waits for it. Returns the tenants rotated.
+pub async fn rotate_due(
+    pool: &PgPool,
+    secrets: &SecretBox,
+    actor: &str,
+) -> Result<Vec<Uuid>, KeyError> {
+    if !secrets.holds_master_key() {
+        return Ok(Vec::new());
+    }
+    let due: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT tenant_id FROM tenant_keys
+         WHERE rotation_requested_at IS NOT NULL AND previous_sealed IS NULL
+         ORDER BY rotation_requested_at LIMIT 50",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut rotated = Vec::new();
+    for tenant_id in due {
+        let mut tx = pool.begin().await?;
+        let row: Option<(i32, Option<String>)> = sqlx::query_as(
+            "SELECT generation, rotation_reason FROM tenant_keys
+             WHERE tenant_id = $1 AND rotation_requested_at IS NOT NULL
+               AND previous_sealed IS NULL
+             FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((generation, reason)) = row else {
+            continue;
+        };
+        let mut material = [0_u8; 32];
+        getrandom::fill(&mut material).map_err(|_| CryptoError::Random)?;
+        let new = secrets.seal(tenant_id, TENANT_KEY_PURPOSE, &material)?;
+        sqlx::query(
+            "UPDATE tenant_keys
+             SET previous_generation = generation, previous_sealed = sealed,
+                 generation = generation + 1, sealed = $2, rotated_at = now(),
+                 rotation_requested_at = NULL
+             WHERE tenant_id = $1",
+        )
+        .bind(tenant_id)
+        .bind(&new)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO audit_events
+                (id, tenant_id, actor_id, action, resource_type, resource_id, metadata)
+             VALUES ($1, $2, $3, 'tenant.data_key_rotated', 'tenant', $2::text, $4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(tenant_id)
+        .bind(actor)
+        .bind(serde_json::json!({
+            "generation": generation + 1,
+            "previousGeneration": generation,
+            "reason": reason,
+        }))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        info!(%tenant_id, generation = generation + 1, reason = ?reason, "tenant data key rotated");
+        rotated.push(tenant_id);
+    }
+    Ok(rotated)
+}
+
+/// Drops previous data keys that nothing is sealed under any more, once
+/// [`ROTATION_GRACE`] has passed. Returns how many.
+pub async fn retire_previous_keys(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        r#"
+        UPDATE tenant_keys k SET previous_generation = NULL, previous_sealed = NULL
+        WHERE previous_sealed IS NOT NULL
+          AND rotated_at < now() - make_interval(secs => $1)
+          AND NOT EXISTS (
+              SELECT 1 FROM starmail_tenant_sealed_values(k.tenant_id) AS v (sealed)
+              WHERE starts_with(v.sealed, 't1.')
+                 OR starts_with(v.sealed, 't2.' || k.previous_generation || '.'))
+        "#,
+    )
+    .bind(ROTATION_GRACE.as_secs_f64())
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
+/// Asks for `tenant_id`'s data key to be rotated. `false`: it has none yet.
+pub async fn request_rotation<'e, E>(
+    executor: E,
+    tenant_id: Uuid,
+    reason: &str,
+) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    Ok(sqlx::query(
+        "UPDATE tenant_keys
+         SET rotation_requested_at = COALESCE(rotation_requested_at, now()),
+             rotation_reason = CASE WHEN rotation_requested_at IS NULL THEN $2
+                                    ELSE rotation_reason END
+         WHERE tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .bind(reason)
+    .execute(executor)
+    .await?
+    .rows_affected()
+        > 0)
 }
 
 /// The purpose a host's sealing key is sealed for, under the master key.
@@ -909,7 +1073,21 @@ pub async fn issue_host_key(
 }
 
 /// Takes `host`'s sealing key and grants away. `false`: it had none.
+///
+/// The host is presumed compromised: every tenant it was granted gets a new
+/// data key, which it will never be granted under this key.
 pub async fn revoke_host_key(tx: &mut sqlx::PgConnection, host: &str) -> Result<bool, KeyError> {
+    sqlx::query(
+        "UPDATE tenant_keys
+         SET rotation_requested_at = COALESCE(rotation_requested_at, now()),
+             rotation_reason = CASE WHEN rotation_requested_at IS NULL THEN $2
+                                    ELSE rotation_reason END
+         WHERE tenant_id IN (SELECT tenant_id FROM tenant_key_grants WHERE host = $1)",
+    )
+    .bind(host)
+    .bind(rotation_reason::HOST_KEY_REVOKED)
+    .execute(&mut *tx)
+    .await?;
     let removed = sqlx::query("DELETE FROM cell_host_sealing_keys WHERE host = $1")
         .bind(host)
         .execute(&mut *tx)
@@ -926,12 +1104,16 @@ pub async fn revoke_host_key(tx: &mut sqlx::PgConnection, host: &str) -> Result<
 pub struct GrantReport {
     pub granted: u64,
     pub dropped: u64,
+    /// Tenants whose data key must rotate: a host lost them.
+    pub rotations_requested: u64,
 }
 
-/// Wraps each live tenant's data key for every host with a sealing key that
-/// may see the tenant (`starmail_tenants_of_host`: its cell is there, is
-/// leaving it, or has work queued for it), and drops every other grant,
-/// deleted tenants' included.
+/// Wraps each live tenant's data keys (current and, during a rotation,
+/// previous) for every host with a sealing key that may see the tenant
+/// (`starmail_tenants_of_host`: its cell is there, is leaving it, or has
+/// work queued for it), and drops every other grant, deleted tenants'
+/// included. A host that loses a live tenant also gets its data key
+/// rotated, so that whatever is sealed afterwards is out of its reach.
 /// Needs the master key: a host's box does nothing.
 pub async fn sync_grants(pool: &PgPool, secrets: &SecretBox) -> Result<GrantReport, KeyError> {
     const BATCH: i64 = 500;
@@ -939,27 +1121,47 @@ pub async fn sync_grants(pool: &PgPool, secrets: &SecretBox) -> Result<GrantRepo
     if !secrets.holds_master_key() {
         return Ok(report);
     }
+    // Replaced host keys and deleted tenants: dropped, nothing to rotate.
     report.dropped = sqlx::query(
         r#"
         DELETE FROM tenant_key_grants g
         WHERE NOT EXISTS (SELECT 1 FROM cell_host_sealing_keys k
                           WHERE k.host = g.host AND k.generation = g.generation)
-           OR g.tenant_id NOT IN (SELECT starmail_tenants_of_host(g.host))
            OR EXISTS (SELECT 1 FROM tenants t WHERE t.id = g.tenant_id AND t.status = 'deleted')
         "#,
     )
     .execute(pool)
     .await?
     .rows_affected();
+    // A host that may no longer see a tenant: dropped, and the tenant's key
+    // rotated.
+    let lost: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        DELETE FROM tenant_key_grants g
+        WHERE g.tenant_id NOT IN (SELECT starmail_tenants_of_host(g.host))
+        RETURNING g.tenant_id
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    report.dropped += lost.len() as u64;
+    for tenant_id in lost {
+        if request_rotation(pool, tenant_id, rotation_reason::LEFT_HOST).await? {
+            report.rotations_requested += 1;
+        }
+    }
     let missing = sqlx::query_as::<_, (String, i32, String, Uuid)>(
         r#"
         SELECT k.host, k.generation, k.sealed, t.tenant_id
         FROM cell_host_sealing_keys k
         CROSS JOIN LATERAL starmail_tenants_of_host(k.host) AS t (tenant_id)
         JOIN tenants ON tenants.id = t.tenant_id AND tenants.status <> 'deleted'
+        LEFT JOIN tenant_keys tk ON tk.tenant_id = t.tenant_id
         WHERE NOT EXISTS (SELECT 1 FROM tenant_key_grants g
                           WHERE g.host = k.host AND g.tenant_id = t.tenant_id
-                            AND g.generation = k.generation)
+                            AND g.generation = k.generation
+                            AND g.tenant_generation = tk.generation
+                            AND g.previous_generation IS NOT DISTINCT FROM tk.previous_generation)
         ORDER BY k.host, t.tenant_id
         LIMIT $1
         "#,
@@ -988,13 +1190,22 @@ pub async fn sync_grants(pool: &PgPool, secrets: &SecretBox) -> Result<GrantRepo
         let Some(material) = secrets.tenant_key_material(tenant_id) else {
             continue;
         };
-        let wrapped = host_box.seal(tenant_id, GRANT_PURPOSE, &material)?;
+        let wrapped = host_box.seal(tenant_id, GRANT_PURPOSE, &material.current.1)?;
+        let previous = match material.previous {
+            Some((number, key)) => Some((number, host_box.seal(tenant_id, GRANT_PURPOSE, &key)?)),
+            None => None,
+        };
         report.granted += sqlx::query(
             r#"
-            INSERT INTO tenant_key_grants (tenant_id, host, generation, wrapped)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO tenant_key_grants (tenant_id, host, generation, wrapped,
+                                           tenant_generation, previous_generation,
+                                           previous_wrapped)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             ON CONFLICT (tenant_id, host) DO UPDATE
                 SET generation = EXCLUDED.generation, wrapped = EXCLUDED.wrapped,
+                    tenant_generation = EXCLUDED.tenant_generation,
+                    previous_generation = EXCLUDED.previous_generation,
+                    previous_wrapped = EXCLUDED.previous_wrapped,
                     created_at = now()
             "#,
         )
@@ -1002,14 +1213,18 @@ pub async fn sync_grants(pool: &PgPool, secrets: &SecretBox) -> Result<GrantRepo
         .bind(&host)
         .bind(generation)
         .bind(&wrapped)
+        .bind(material.current.0)
+        .bind(previous.as_ref().map(|(number, _)| *number))
+        .bind(previous.map(|(_, wrapped)| wrapped))
         .execute(pool)
         .await?
         .rows_affected();
     }
-    if report.granted > 0 || report.dropped > 0 {
+    if report != GrantReport::default() {
         info!(
             granted = report.granted,
             dropped = report.dropped,
+            rotations_requested = report.rotations_requested,
             "tenant data key grants updated"
         );
     }

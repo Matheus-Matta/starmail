@@ -298,6 +298,47 @@ paths:
         '200': { description: 'Tenant data-plane cell, with `cellHost` (where it runs) and `movingFrom` (during a move)' }
         '403': { description: Missing tenant permission }
         '404': { description: Cell not provisioned }
+  /v1/tenants/{tenantId}/data-key:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      summary: The tenant's data key, without its material (platform administrators)
+      description: >-
+        Every sealed value of the tenant is under its data key. The key gets a
+        new generation when the tenant's cell leaves a host holding it, when
+        such a host's sealing key is revoked, or on request; the previous
+        key is kept until no value is under it and an hour has passed.
+      responses:
+        '200':
+          description: The key's state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/TenantDataKey' }
+        '403': { description: Not a platform administrator }
+        '404': { description: No such tenant }
+  /v1/tenants/{tenantId}/data-key/rotate:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    post:
+      summary: Rotate the tenant's data key (platform administrators)
+      description: >-
+        Queues a rotation, started by the fleet within seconds (after one of
+        this tenant still finishing). Hosts that may see the tenant receive
+        the new key; values move to it. Audited.
+      responses:
+        '202':
+          description: Queued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/TenantDataKey' }
+        '403': { description: Not a platform administrator }
+        '404': { description: No such tenant }
   /v1/tenants/{tenantId}/move:
     post:
       summary: Move the tenant's cell to another host (platform administrators)
@@ -2111,6 +2152,17 @@ components:
           type: string
           pattern: '^[a-z0-9][a-z0-9-]{0,62}$'
           description: Place the cell on a host of this zone.
+    TenantDataKey:
+      type: object
+      properties:
+        generation: { type: integer }
+        previousGeneration: { type: [integer, 'null'], description: Kept while values may still be under it. }
+        createdAt: { type: string, format: date-time }
+        rotatedAt: { type: [string, 'null'], format: date-time }
+        rotationRequestedAt: { type: [string, 'null'], format: date-time, description: A rotation is due and not started. }
+        rotationReason: { type: [string, 'null'], enum: [left_host, host_key_revoked, requested, null] }
+        valuesPending: { type: integer, description: Values of the tenant not under the current key yet. }
+        grantedHosts: { type: array, items: { type: string } }
     CellHost:
       type: object
       properties:

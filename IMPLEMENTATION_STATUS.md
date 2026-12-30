@@ -2866,3 +2866,70 @@ Not covered yet:
 
 Remaining: external penetration test and licence review.
 
+## 2026-12-30 — Tenant data keys rotate when a cell leaves a host (R10)
+
+Delivered:
+
+- Key generations (`src/crypto.rs`, migration `0027`): tenant values name
+  the data-key generation that sealed them (`t2.<generation>.<hex>`;
+  yesterday's `t1.<hex>` is generation 1). A box holds a tenant's current
+  key and, during a rotation, the previous one; every process reloads a
+  tenant's keys when the stored generation changes (one query per job or
+  sealing request).
+- Rotation (`src/keys.rs`, run by the fleet's maintenance every 5 s):
+  - requested when a sealed host loses a live tenant (its grant dropped
+    after a move and the ten-minute window), for every tenant granted to a
+    host whose sealing key is revoked, or by
+    `POST /v1/tenants/{id}/data-key/rotate` (platform administrators);
+  - a new generation is made (audited `tenant.data_key_rotated`, with the
+    reason), granted with the previous one to the hosts that may see the
+    tenant now, and the tenant's values move to it;
+  - the previous key is dropped once no value is under it and an hour has
+    passed; a rotation waits for the tenant's previous one to finish.
+- `GET /v1/tenants/{id}/data-key` (platform administrators): generation,
+  rotation state, values pending, granted hosts; never key material.
+- Metrics `starmail_tenant_data_key_rotations{state}` and
+  `starmail_tenant_data_key_rotation_oldest_seconds`; alert
+  StarMailTenantKeyRotationStuck with a runbook and promtool test.
+- Master-key rotation also re-seals a kept previous data key.
+- README, THREAT_MODEL (E, R10), OpenAPI.
+
+Validation:
+
+- Unit: 159 (the new
+  `rotated_data_keys_keep_the_previous_generation_until_dropped`: both
+  generations open, values move, the old format is generation 1, a box
+  with only the old key cannot open new values, the previous key dropped).
+- Integration: 29 of 29. `sealed_hosts_hold_no_master_key` now also
+  covers: the moved tenant's key rotating when host-b loses it (reason
+  `left_host`, values moved, host-b's loaded key unable to open the new
+  values, audited), the previous key dropped after the grace period, a
+  rotation on request while the tenant stays on host-b (both generations
+  granted, a mailbox made afterwards provisioned there), the API, and the
+  rotation requested for a revoked host's tenants. The isolation matrix
+  now lists platform-only reads under a tenant.
+- promtool, `check-runbooks.py` (42 alerts): passed.- `check-pins.py`, licence gate and both compose files: passed.
+- Live on two Docker daemons (`e2e_sealed`, extended): 43 of 43. Beyond
+  the earlier checks: the tenant moved onto host-b and back had its data
+  key rotated once host-b lost it (generation 2, `left_host`), every value
+  moved to the new key, the API showed no host granted and no key
+  material, and host-b's role saw no grant of it; tenant B's key rotated
+  on request while on host-b, host-b was granted both generations, and a
+  mailbox made afterwards worked (mail delivered and read over IMAPS);
+  revoking host-b's key queued a rotation for tenant B. The first run
+  stopped on two mistakes in the script (an old prefix, a release count
+  that ignored the first move's release), not in the platform.
+  Cleanup as before.
+
+Not covered yet:
+
+- The secrets a host once opened (cell credentials, mailbox passwords,
+  backup keys) stay known to it until they are rotated; rotating the data
+  key protects what is sealed afterwards.
+- A registered host can relay with any client address in the PROXY
+  header; that is attributable to it.
+- Hosts on the owner role or given the master key stay fully trusted
+  (reported and alerted).
+
+Remaining: external penetration test and licence review.
+

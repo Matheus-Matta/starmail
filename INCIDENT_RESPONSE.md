@@ -454,6 +454,29 @@ reaches any tenant's sealed values it can read, now or after a role change.
 If a host's sealing key leaks, issue a new one (the old one stops opening
 grants at once) or revoke it with `DELETE` on the same path.
 
+### StarMailTenantKeyRotationStuck
+
+A tenant's data key was due to rotate (its cell left a sealed host, a
+host's sealing key was revoked, or someone asked) more than three hours
+ago, and the rotation has not finished. A rotation finishes when every
+value of the tenant is under the new key and an hour has passed; until
+then the previous key is kept, and a host that lost the tenant still holds
+it.
+
+1. `GET /v1/tenants/{id}/data-key` for the tenants with `previousGeneration`
+   or `rotationRequestedAt` set (`SELECT tenant_id FROM tenant_keys WHERE
+   rotation_requested_at IS NOT NULL OR previous_sealed IS NOT NULL`).
+2. `rotationRequestedAt` set: no fleet worker runs the maintenance
+   (StarMailWorkerDown?), or a rotation of the same tenant is still
+   finishing.
+3. `valuesPending` above 0: the fleet worker logs name each value it could
+   not move ("sealed value cannot be opened", "the tenant's data key cannot
+   be loaded"). A value under a key nobody has must be replaced: rotate
+   the cell credentials, or cancel the job or migration holding it.
+4. A host's worker still running with the old key only matters while it
+   still has the tenant; once moves and their ten-minute window are over,
+   it has no grant and its role no longer sees the tenant's rows.
+
 ### StarMailTenantDnsUnrestricted
 
 The host's guard is running, but cells may send DNS to any address. Either

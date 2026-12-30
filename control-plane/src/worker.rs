@@ -500,15 +500,8 @@ impl Worker {
         // Hosts without the master key reach their tenants' data keys only
         // through grants: kept current on every check, so a cell placed or
         // moved there waits seconds, not an interval.
-        match crate::keys::sync_grants(&self.pool, &self.secrets).await {
-            Ok(report) if report.granted > 0 => {
-                // Values still under the master key would not open there.
-                if let Err(error) = crate::keys::reseal_all(&self.pool, &self.secrets).await {
-                    warn!(%error, "re-sealing under tenant data keys failed");
-                }
-            }
-            Ok(_) => {}
-            Err(error) => warn!(%error, "tenant data key grants could not be updated"),
+        if let Err(error) = self.maintain_tenant_keys().await {
+            warn!(%error, "tenant data key maintenance failed");
         }
         if self.due("expiry", RECOVERY_INTERVAL).await? {
             // Expired access already grants nothing; this removes it and
@@ -559,6 +552,33 @@ impl Worker {
             }
         }
         lock.commit().await
+    }
+
+    /// Tenant data keys: grants made and dropped (a host losing a tenant
+    /// asks for its key to rotate), due rotations started and their new
+    /// keys granted, values moved to their current keys, and previous keys
+    /// dropped once nothing needs them.
+    async fn maintain_tenant_keys(&self) -> Result<(), crate::keys::KeyError> {
+        let mut report = crate::keys::sync_grants(&self.pool, &self.secrets).await?;
+        let rotated = crate::keys::rotate_due(
+            &self.pool,
+            &self.secrets,
+            &format!("system:{}", self.worker_id),
+        )
+        .await?;
+        if !rotated.is_empty() {
+            let again = crate::keys::sync_grants(&self.pool, &self.secrets).await?;
+            report.granted += again.granted;
+        }
+        // Values still under the master key, or under a previous data key,
+        // would not open where only the current key is granted.
+        if report.granted > 0 || !rotated.is_empty() {
+            crate::keys::reseal_all(&self.pool, &self.secrets).await?;
+        }
+        if crate::keys::retire_previous_keys(&self.pool).await? > 0 {
+            crate::keys::sync_grants(&self.pool, &self.secrets).await?;
+        }
+        Ok(())
     }
 
     /// The periodic tasks that touch this host's cells or storage: each

@@ -347,6 +347,31 @@ async fn database_metrics(state: &AppState, out: &mut String) -> Result<(), sqlx
     for (host, _, _, grants) in &sealing {
         family.sample(&[("host", host)], *grants as f64);
     }
+    let (requested, finishing, oldest): (i64, i64, f64) = sqlx::query_as(
+        r#"
+        SELECT count(*) FILTER (WHERE rotation_requested_at IS NOT NULL),
+               count(*) FILTER (WHERE previous_sealed IS NOT NULL),
+               COALESCE(EXTRACT(EPOCH FROM now() - min(LEAST(
+                   rotation_requested_at,
+                   CASE WHEN previous_sealed IS NOT NULL THEN rotated_at END))), 0)::float8
+        FROM tenant_keys
+        "#,
+    )
+    .fetch_one(&state.pool)
+    .await?;
+    let mut family = Family::gauge(
+        &mut body,
+        "starmail_tenant_data_key_rotations",
+        "Tenant data-key rotations: requested (not started) and finishing (previous key still kept).",
+    );
+    family.sample(&[("state", "requested")], requested as f64);
+    family.sample(&[("state", "finishing")], finishing as f64);
+    Family::gauge(
+        &mut body,
+        "starmail_tenant_data_key_rotation_oldest_seconds",
+        "Age of the oldest data-key rotation not finished (requested, or its previous key still kept); 0 when none.",
+    )
+    .sample(&[], oldest);
     Family::gauge(
         &mut body,
         "starmail_derivation_root_is_master_key",

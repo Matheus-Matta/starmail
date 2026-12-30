@@ -6,6 +6,7 @@ mod backups;
 pub(crate) mod break_glass;
 mod cell_hosts;
 mod cell_upgrades;
+mod data_keys;
 mod domains;
 mod health;
 mod jobs;
@@ -291,6 +292,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/v1", platform_keys::routes())
         .nest("/v1", cell_upgrades::routes())
         .nest("/v1", cell_hosts::routes())
+        .nest("/v1", data_keys::routes())
         .nest("/scim/v2/tenants/{tenant_id}", scim::routes())
         .nest("/v1/audit-events", audit::routes())
         .nest("/v1/role-bindings", access::routes())
