@@ -1,9 +1,10 @@
 //! Per-tenant encryption at rest for cell data (R6).
 //!
 //! Each cell's data volume is backed by a LUKS2 image of its own, keyed by
-//! a random 256-bit key per tenant that the control plane keeps sealed under
-//! the master key (`tenant_secrets`, purpose `cell_volume_key`). The keys
-//! never touch the host's disk.
+//! a random 256-bit key per tenant and host that the control plane keeps
+//! sealed under the tenant's data key (`cell_volume_keys`; earlier
+//! releases: `tenant_secrets`, purpose `cell_volume_key`). The keys never
+//! touch the host's disk.
 //!
 //! `starmail-cellcrypt` is a small daemon on the host (privileged: it drives
 //! dm-crypt, loop devices and mounts in the host's mount namespace). It
@@ -52,7 +53,8 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 use tracing::{info, warn};
 
-/// The `tenant_secrets` purpose of the volume key.
+/// The sealing purpose of volume keys (`cell_volume_key:<host>`), and the
+/// `tenant_secrets` purpose of the tenant-wide key of earlier releases.
 pub const KEY_PURPOSE: &str = "cell_volume_key";
 /// Device-mapper names: `starmail-crypt-<volume>`.
 const MAPPER_PREFIX: &str = "starmail-crypt-";

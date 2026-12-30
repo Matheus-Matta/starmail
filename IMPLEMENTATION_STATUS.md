@@ -2983,3 +2983,54 @@ Not covered yet:
   (reported and alerted).
 
 Remaining: external penetration test and licence review.
+
+## 2026-12-30 — Cell volume keys per host (R10, R6)
+
+Delivered:
+
+- Migration `0028`: `cell_volume_keys` (tenant, host, key sealed under the
+  tenant's data key with purpose `cell_volume_key:<host>`). A host's
+  database role reads and writes only its own host's rows. The table is a
+  re-seal source of data-key and master-key rotation.
+- `src/worker.rs` `volume_key`: each host formats a tenant's encrypted
+  volume under a key of its own. The tenant-wide key of earlier releases
+  is moved to the host's row on first use, only by the host that holds an
+  image of that volume (`DockerProvisioner::has_encrypted_volume`).
+- Moves (`src/worker/moves.rs`): the new host restores into a volume under
+  a new key (any earlier row of its own dropped first); completing the move
+  deletes the tenant-wide key; releasing the old cell deletes the old
+  host's key (`volumeKeyDeleted` in `tenant.cell_released`). Deleting a
+  tenant deletes its volume keys.
+- README (encrypted volumes), THREAT_MODEL (R6, R10), cellcrypt docs.
+
+Validation:
+
+- Unit 159, routes 1, clippy clean.
+- Integration: 29 of 29. `host_scoped_workers_see_only_their_hosts_tenants`:
+  host-b's role sees only its host's volume keys and cannot write one for
+  another host; after the move back, no volume key of the hosts the tenant
+  left and no tenant-wide key remain, and the release says
+  `volumeKeyDeleted`. `sealed_hosts_hold_no_master_key`: a volume key is
+  re-sealed by the data-key rotation and opens under its purpose.
+- Live (`e2e_sealed`, host-b with LUKS volumes): 56 of 56. Tenant B's
+  volume on host-b was under a host-b key (`t2.`) that host-b's role read;
+  the tenant moved onto host-b was restored into a LUKS image under a new
+  host-b key, with no tenant-wide key left; moving it back, host-b's
+  release deleted its key and its image. Mail and IMAPS worked throughout.
+  Host-a ran without encryption: both hosts share one kernel in this
+  setup, and the device-mapper names of one tenant's two volumes would
+  clash during a move.
+- Cleanup as before.
+
+Not covered yet:
+
+- The move of a tenant-wide key of an earlier release to a host's row was
+  checked by review only (the mock provisioner has no volumes; the live
+  run had no volume from an earlier release).
+- Mailbox passwords and backup keys a host once opened stay known to it
+  until rotated.
+- A registered host can relay with any client address in the PROXY
+  header; that is attributable to it.
+- Hosts on the owner role or given the master key stay fully trusted.
+
+Remaining: external penetration test and licence review.

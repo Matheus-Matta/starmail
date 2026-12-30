@@ -9642,6 +9642,39 @@ async fn host_scoped_workers_see_only_their_hosts_tenants() {
         2,
         "both on host-b now"
     );
+    // Volume keys are per host: host-b's role sees and writes only its
+    // own. (The mock cells have none; these stand in for them, with a
+    // tenant-wide key of an earlier release.)
+    let on_a_id: Uuid = on_a.parse().unwrap();
+    for (host, sealed) in [("host-a", "volume-key-a"), ("host-b", "volume-key-b")] {
+        sqlx::query("INSERT INTO cell_volume_keys (tenant_id, host, sealed) VALUES ($1, $2, $3)")
+            .bind(on_a_id)
+            .bind(host)
+            .bind(sealed)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO tenant_secrets (tenant_id, purpose, sealed) VALUES ($1, 'cell_volume_key', 'legacy')",
+    )
+    .bind(on_a_id)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let seen: Vec<String> = sqlx::query_scalar("SELECT host FROM cell_volume_keys")
+        .fetch_all(&scoped)
+        .await
+        .unwrap();
+    assert_eq!(seen, ["host-b"], "only its own host's volume keys");
+    let error = sqlx::query(
+        "INSERT INTO cell_volume_keys (tenant_id, host, sealed) VALUES ($1::uuid, 'host-c', 'x')",
+    )
+    .bind(&on_b)
+    .execute(&scoped)
+    .await
+    .expect_err("a volume key for another host");
+    assert!(error.to_string().contains("row-level security"), "{error}");
     // And back: the scoped host exports and releases a cell it no longer
     // runs.
     h.wait_idle(&on_a).await;
@@ -9667,6 +9700,27 @@ async fn host_scoped_workers_see_only_their_hosts_tenants() {
         &on_a,
     )
     .await;
+    // Releasing the cell deleted host-b's volume key; host-a restored it
+    // under a new key of its own (its old one gone), and the tenant-wide
+    // key went with the move.
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM cell_volume_keys WHERE tenant_id = $1)
+              + (SELECT count(*) FROM tenant_secrets WHERE tenant_id = $1 AND purpose = 'cell_volume_key')",
+    )
+    .bind(on_a_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0, "no volume key of the hosts it left");
+    let released: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events WHERE tenant_id = $1 AND action = 'tenant.cell_released'
+         AND actor_id = 'system:host-b-scoped'",
+    )
+    .bind(on_a_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(released["volumeKeyDeleted"], true, "{released}");
     // Visible to host-b for ten minutes after its last work on it, then not.
     assert_eq!(count("SELECT count(*) FROM tenants").await.unwrap(), 2);
     sqlx::query(
@@ -10065,6 +10119,17 @@ async fn sealed_hosts_hold_no_master_key() {
         Some("system:host-b-sealed")
     );
     h.wait_idle(&on_a).await;
+    // A volume key of a host not in the move: data-key rotation re-seals it.
+    let volume_key = h
+        .secrets
+        .seal(on_a_id, "cell_volume_key:host-z", &[9; 32])
+        .unwrap();
+    sqlx::query("INSERT INTO cell_volume_keys (tenant_id, host, sealed) VALUES ($1, 'host-z', $2)")
+        .bind(on_a_id)
+        .bind(&volume_key)
+        .execute(&h.pool)
+        .await
+        .unwrap();
     let version = h.version(&format!("/v1/tenants/{on_a}")).await;
     let (status, body) = h
         .call(
@@ -10127,6 +10192,23 @@ async fn sealed_hosts_hold_no_master_key() {
     .await
     .unwrap();
     assert!(a_admin_now.starts_with("t2.2."));
+    let volume_key_now: String = sqlx::query_scalar(
+        "SELECT sealed FROM cell_volume_keys WHERE tenant_id = $1 AND host = 'host-z'",
+    )
+    .bind(on_a_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(volume_key_now.starts_with("t2.2."), "{volume_key_now}");
+    keys::ensure_tenant_key(&h.pool, &h.secrets, on_a_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.secrets
+            .open(on_a_id, "cell_volume_key:host-z", &volume_key_now)
+            .unwrap(),
+        vec![9; 32]
+    );
     assert_eq!(
         host_box.tenant_key_generations(on_a_id),
         Some((1, None)),

@@ -158,6 +158,13 @@ impl Worker {
         let Some(staged) = store.stage(location, &storage_key, &sha256).await? else {
             return Err(WorkerError::BackupDigestMismatch);
         };
+        // The restored volume is formatted under a new key of this host's,
+        // never one the host it leaves knew.
+        sqlx::query("DELETE FROM cell_volume_keys WHERE tenant_id = $1 AND host = $2")
+            .bind(job.tenant_id)
+            .bind(&self.cell_host)
+            .execute(&self.pool)
+            .await?;
         let restored = self
             .restore_staged(job, backup_id, false, &staged, &sealed_key, format)
             .await;
@@ -194,6 +201,13 @@ impl Worker {
             record_sso_applied(&mut tx, job.tenant_id, sso_generation).await?;
         }
         finish_move(&mut tx, job.tenant_id).await?;
+        // A tenant-wide volume key of an earlier release opened only the
+        // volume being released.
+        sqlx::query("DELETE FROM tenant_secrets WHERE tenant_id = $1 AND purpose = $2")
+            .bind(job.tenant_id)
+            .bind(crate::cellcrypt::KEY_PURPOSE)
+            .execute(&mut *tx)
+            .await?;
         enqueue_on(&mut tx, job, "release_cell", None, &from).await?;
         // The old host knew the cell's credentials and TLS key: replace them
         // here, where it cannot reach.
@@ -250,11 +264,27 @@ impl Worker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&job.tenant_id);
-        self.finish(
+        // This host's volume key goes with its volume: an image left behind
+        // can no longer be opened.
+        let mut tx = self.pool.begin().await?;
+        let volume_keys =
+            sqlx::query("DELETE FROM cell_volume_keys WHERE tenant_id = $1 AND host = $2")
+                .bind(job.tenant_id)
+                .bind(&self.cell_host)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        self.complete(
+            &mut tx,
             job,
-            Completion::with("tenant.cell_released", json!({"host": self.cell_host})),
+            Completion::with(
+                "tenant.cell_released",
+                json!({"host": self.cell_host, "volumeKeyDeleted": volume_keys > 0}),
+            ),
         )
-        .await
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// A move job failed for good: the tenant goes back to the host it was

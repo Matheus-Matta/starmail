@@ -326,6 +326,18 @@ impl DockerProvisioner {
         self.names(tenant_id).data_volume
     }
 
+    /// Whether this host holds an encrypted image of the tenant's data
+    /// volume.
+    pub async fn has_encrypted_volume(&self, tenant_id: Uuid) -> Result<bool, ProvisionerError> {
+        match &self.crypt {
+            Some(crypt) => Ok(crypt
+                .state(&self.names(tenant_id).data_volume)
+                .await?
+                .encrypted),
+            None => Ok(false),
+        }
+    }
+
     /// The encrypted data volumes and whether each is mounted; `None`
     /// without encryption.
     pub async fn volume_states(

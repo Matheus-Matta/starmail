@@ -72,7 +72,7 @@ struct Source {
     tenant_keyed: bool,
 }
 
-const SOURCES: [Source; 8] = [
+const SOURCES: [Source; 9] = [
     Source {
         name: "platform_secrets",
         select: r#"
@@ -132,6 +132,19 @@ const SOURCES: [Source; 8] = [
         tenant_keyed: true,
     },
     Source {
+        name: "cell_volume_keys",
+        select: r#"
+            SELECT tenant_id::text || '/' || host AS key, tenant_id,
+                   'cell_volume_key:' || host AS purpose, sealed
+            FROM cell_volume_keys
+            WHERE tenant_id::text || '/' || host > $1
+              AND NOT starts_with(sealed, COALESCE(starmail_tenant_value_prefix(tenant_id), $2))
+            ORDER BY 1 LIMIT $3"#,
+        update: "UPDATE cell_volume_keys SET sealed = $3
+                 WHERE tenant_id::text || '/' || host = $1 AND sealed = $2",
+        tenant_keyed: true,
+    },
+    Source {
         name: "backups",
         select: r#"
             SELECT id::text AS key, tenant_id, 'backup_key:' || id::text AS purpose,
@@ -187,6 +200,7 @@ const COUNT_BY_KEY: &str = r#"
         UNION ALL SELECT previous_sealed FROM tenant_keys WHERE previous_sealed IS NOT NULL
         UNION ALL SELECT sealed FROM cell_host_sealing_keys
         UNION ALL SELECT sealed FROM tenant_secrets
+        UNION ALL SELECT sealed FROM cell_volume_keys
         UNION ALL SELECT sealed_key FROM backups WHERE sealed_key IS NOT NULL
         UNION ALL SELECT sealed_password FROM mail_migrations WHERE sealed_password IS NOT NULL
         UNION ALL SELECT payload->>'sealedPassword' FROM jobs WHERE payload ? 'sealedPassword'

@@ -1126,9 +1126,14 @@ impl Worker {
         Ok(())
     }
 
-    /// The tenant's data volume key when volumes are encrypted, created on
-    /// first use and kept sealed under the master key. Concurrent creators
-    /// converge on whichever row is inserted first.
+    /// The tenant's data volume key on this host when volumes are
+    /// encrypted, created on first use and kept sealed (`cell_volume_keys`).
+    /// Each host formats its volume under a key of its own, so a cell moved
+    /// here is not under a key the host it left knew. A volume of an
+    /// earlier release, still under the tenant-wide key, keeps it: the key
+    /// is moved to this host's row, but only by the host holding that
+    /// volume. Concurrent creators converge on whichever row is inserted
+    /// first.
     async fn volume_key(
         &self,
         docker: &DockerProvisioner,
@@ -1137,38 +1142,67 @@ impl Worker {
         if !docker.encrypts_volumes() {
             return Ok(None);
         }
+        let purpose = volume_key_purpose(&self.cell_host);
         let load = || async {
             sqlx::query_scalar::<_, String>(
-                "SELECT sealed FROM tenant_secrets WHERE tenant_id = $1 AND purpose = $2",
+                "SELECT sealed FROM cell_volume_keys WHERE tenant_id = $1 AND host = $2",
             )
             .bind(tenant_id)
-            .bind(crate::cellcrypt::KEY_PURPOSE)
+            .bind(&self.cell_host)
             .fetch_optional(&self.pool)
             .await
         };
         let sealed = match load().await? {
             Some(sealed) => sealed,
             None => {
-                let mut key = [0_u8; 32];
-                getrandom::fill(&mut key).map_err(|_| WorkerError::DependencyNotReady)?;
-                let sealed = self
-                    .secrets
-                    .seal(tenant_id, crate::cellcrypt::KEY_PURPOSE, &key)?;
-                sqlx::query(
-                    "INSERT INTO tenant_secrets (tenant_id, purpose, sealed)
-                     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                let legacy: Option<String> = sqlx::query_scalar(
+                    "SELECT sealed FROM tenant_secrets WHERE tenant_id = $1 AND purpose = $2",
                 )
                 .bind(tenant_id)
                 .bind(crate::cellcrypt::KEY_PURPOSE)
-                .bind(&sealed)
-                .execute(&self.pool)
+                .fetch_optional(&self.pool)
                 .await?;
+                let legacy = match legacy {
+                    Some(sealed) if docker.has_encrypted_volume(tenant_id).await? => Some(sealed),
+                    _ => None,
+                };
+                let key = match &legacy {
+                    Some(sealed) => {
+                        self.secrets
+                            .open(tenant_id, crate::cellcrypt::KEY_PURPOSE, sealed)?
+                    }
+                    None => {
+                        let mut key = vec![0_u8; 32];
+                        getrandom::fill(&mut key).map_err(|_| WorkerError::DependencyNotReady)?;
+                        key
+                    }
+                };
+                let sealed = self.secrets.seal(tenant_id, &purpose, &key)?;
+                let mut tx = self.pool.begin().await?;
+                sqlx::query(
+                    "INSERT INTO cell_volume_keys (tenant_id, host, sealed)
+                     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                )
+                .bind(tenant_id)
+                .bind(&self.cell_host)
+                .bind(&sealed)
+                .execute(&mut *tx)
+                .await?;
+                if let Some(legacy) = &legacy {
+                    sqlx::query(
+                        "DELETE FROM tenant_secrets WHERE tenant_id = $1 AND purpose = $2 AND sealed = $3",
+                    )
+                    .bind(tenant_id)
+                    .bind(crate::cellcrypt::KEY_PURPOSE)
+                    .bind(legacy)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
                 load().await?.ok_or(WorkerError::DependencyNotReady)?
             }
         };
-        let key = self
-            .secrets
-            .open(tenant_id, crate::cellcrypt::KEY_PURPOSE, &sealed)?;
+        let key = self.secrets.open(tenant_id, &purpose, &sealed)?;
         let key: crate::provisioner::VolumeKey = key
             .as_slice()
             .try_into()
@@ -1670,7 +1704,12 @@ impl Worker {
             .bind(job.tenant_id)
             .execute(&mut *tx)
             .await?
-            .rows_affected();
+            .rows_affected()
+            + sqlx::query("DELETE FROM cell_volume_keys WHERE tenant_id = $1")
+                .bind(job.tenant_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
         let domains = sqlx::query("DELETE FROM domains WHERE tenant_id = $1")
             .bind(job.tenant_id)
             .execute(&mut *tx)
@@ -3324,6 +3363,11 @@ async fn store_dkim_records(
 }
 
 /// Records the certificate the edge pins in the cell's metadata.
+/// The sealing purpose of a host's volume key for a tenant.
+pub(crate) fn volume_key_purpose(host: &str) -> String {
+    format!("{}:{host}", crate::cellcrypt::KEY_PURPOSE)
+}
+
 fn set_fingerprint(runtime: &mut CellRuntime, identity: &CellIdentity) -> Result<(), WorkerError> {
     let fingerprint = identity.fingerprint()?;
     if let Some(metadata) = runtime.metadata.as_object_mut() {
