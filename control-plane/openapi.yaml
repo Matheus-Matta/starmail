@@ -280,7 +280,7 @@ paths:
         '428': { $ref: '#/components/responses/PreconditionRequired' }
   /v1/tenants/{tenantId}/rotate-credentials:
     post:
-      description: Rotates the cell administrator credential used by the control plane. The cell container is recreated with the new secret; volumes are preserved.
+      description: Rotates the cell administrator credential used by the control plane and the cell's token encryption key (signing out every session). The cell container is recreated with the new secret; volumes are preserved. The same rotation runs on its own after a move, on the new host, and there also replaces the cell's TLS identity.
       parameters:
         - $ref: '#/components/parameters/TenantId'
         - $ref: '#/components/parameters/IdempotencyKey'

@@ -195,6 +195,14 @@ impl Worker {
         }
         finish_move(&mut tx, job.tenant_id).await?;
         enqueue_on(&mut tx, job, "release_cell", None, &from).await?;
+        // The old host knew the cell's credentials and TLS key: replace them
+        // here, where it cannot reach.
+        let rotation = enqueue_on(&mut tx, job, "rotate_cell_credentials", None, &to).await?;
+        sqlx::query("UPDATE jobs SET payload = $2 WHERE id = $1")
+            .bind(rotation)
+            .bind(json!({"reason": "moved", "from": from, "rotateTls": true}))
+            .execute(&mut *tx)
+            .await?;
         self.complete(
             &mut tx,
             job,

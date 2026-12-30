@@ -252,6 +252,13 @@ control plane's Postgres and API.
   2. On the new host, `move_tenant_in` restores that backup into a new
      cell and starts it.
   3. On the old host, `release_cell` removes the old cell's resources.
+  4. On the new host, `rotate_cell_credentials` replaces what the old
+     host knew: the cell administrator credential, the token encryption
+     key (signing out every session) and the TLS identity, with the
+     edge's pin (audited `tenant.credentials_rotated`, reason `moved`).
+     The edge pins the new certificate at its next route refresh, so
+     logins may be refused for those seconds. A tenant suspended during
+     the move is not rotated; run `rotate-credentials` once it resumes.
 
   Work queued during the move runs on the new host once the cell is
   there. If either of the first two steps fails for good, the tenant goes

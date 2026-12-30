@@ -1458,8 +1458,22 @@ impl Worker {
                 )
                 .await;
         }
+        // After a move the TLS identity is replaced too (`rotateTls`): the
+        // host the cell left knew its private key.
+        let rotate_tls = job
+            .payload
+            .get("rotateTls")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let reason = job
+            .payload
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         // The new secret is generated once and parked (sealed) in the job
         // payload, so a retry after a crash reuses it instead of diverging.
+        // (Parked values live seconds; a data-key rotation keeps the
+        // previous key an hour, longer than any such job.)
         let sealed = match job.payload.get("sealedSecret").and_then(Value::as_str) {
             Some(sealed) => sealed.to_owned(),
             None => {
@@ -1470,7 +1484,7 @@ impl Worker {
                 )?;
                 let updated = sqlx::query(
                     r#"
-                    UPDATE jobs SET payload = jsonb_build_object('sealedSecret', $3::text)
+                    UPDATE jobs SET payload = payload || jsonb_build_object('sealedSecret', $3::text)
                     WHERE id = $1 AND locked_by = $2 AND status = 'running'
                     "#,
                 )
@@ -1489,12 +1503,48 @@ impl Worker {
         let secret = self
             .secrets
             .open_string(job.tenant_id, CELL_ADMIN_PURPOSE, &sealed)?;
-        // Replace the token encryption key while the current credential still
-        // works; recreating the container below loads it, voiding every token
-        // issued before. A cell that cannot be reached is still rotated (its
-        // tokens then lapse within their short lifetime), and the audit event
-        // says so.
-        let token_key_rotated = match self.cell_admin(job.tenant_id).await {
+        let new_identity = if rotate_tls {
+            let sealed = match job.payload.get("sealedIdentity").and_then(Value::as_str) {
+                Some(sealed) => sealed.to_owned(),
+                None => {
+                    let sealed = self.secrets.seal(
+                        job.tenant_id,
+                        cell_tls::PURPOSE,
+                        CellIdentity::generate(job.tenant_id)?.to_json().as_bytes(),
+                    )?;
+                    let updated = sqlx::query(
+                        r#"
+                        UPDATE jobs SET payload = payload || jsonb_build_object('sealedIdentity', $3::text)
+                        WHERE id = $1 AND locked_by = $2 AND status = 'running'
+                        "#,
+                    )
+                    .bind(job.id)
+                    .bind(&self.worker_id)
+                    .bind(&sealed)
+                    .execute(&self.pool)
+                    .await?
+                    .rows_affected();
+                    if updated == 0 {
+                        return Err(WorkerError::LeaseLost);
+                    }
+                    sealed
+                }
+            };
+            let json = self
+                .secrets
+                .open_string(job.tenant_id, cell_tls::PURPOSE, &sealed)?;
+            Some((CellIdentity::from_json(&json)?, sealed))
+        } else {
+            None
+        };
+        // Replace the token encryption key, and the certificate when asked,
+        // while the current credential still works; recreating the container
+        // below loads the key, voiding every token issued before. A cell that
+        // cannot be reached is still given a new credential (its tokens then
+        // lapse within their short lifetime) but keeps its certificate, and
+        // the audit event says so.
+        let admin = self.cell_admin(job.tenant_id).await;
+        let token_key_rotated = match &admin {
             Ok(CellAdmin::Stalwart(admin)) => match admin.configure_oauth(true).await {
                 Ok(_) => true,
                 Err(error) => {
@@ -1508,6 +1558,17 @@ impl Worker {
                 false
             }
         };
+        let tls_rotated = match (&new_identity, &admin) {
+            (Some((identity, _)), Ok(admin)) => match admin.apply_tls_certificate(identity).await {
+                Ok(_) => true,
+                Err(error) => {
+                    warn!(tenant_id = %job.tenant_id, %error, "certificate rotation failed");
+                    false
+                }
+            },
+            _ => false,
+        };
+        let new_identity = new_identity.filter(|_| tls_rotated);
         let slug = self.tenant_slug(job.tenant_id).await?;
         let runtime = match &self.provisioner {
             Provisioner::Docker(docker) => {
@@ -1517,8 +1578,12 @@ impl Worker {
                     .ensure_tenant(job.tenant_id, &slug, &secret, &image, volume_key.as_ref())
                     .await?;
                 // The recreated container keeps its registry, and with it
-                // the certificate: the pin stays with the cell.
-                let identity = self.cell_identity(job.tenant_id).await?;
+                // the certificate: the pin stays with the cell (the new one
+                // when it was just replaced).
+                let identity = match &new_identity {
+                    Some((identity, _)) => identity.clone(),
+                    None => self.cell_identity(job.tenant_id).await?,
+                };
                 set_fingerprint(&mut runtime, &identity)?;
                 Some(runtime)
             }
@@ -1540,6 +1605,31 @@ impl Worker {
         .bind(&sealed)
         .execute(&mut *tx)
         .await?;
+        if let Some((identity, sealed_identity)) = &new_identity {
+            sqlx::query(
+                r#"
+                INSERT INTO tenant_secrets (tenant_id, purpose, sealed)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (tenant_id, purpose) DO UPDATE
+                SET sealed = EXCLUDED.sealed, generation = tenant_secrets.generation + 1,
+                    rotated_at = now()
+                "#,
+            )
+            .bind(job.tenant_id)
+            .bind(cell_tls::PURPOSE)
+            .bind(sealed_identity)
+            .execute(&mut *tx)
+            .await?;
+            // The edge pins the new certificate from its next route refresh.
+            sqlx::query(
+                "UPDATE cells SET metadata = jsonb_set(metadata, '{tlsFingerprint}', to_jsonb($2::text))
+                 WHERE tenant_id = $1",
+            )
+            .bind(job.tenant_id)
+            .bind(identity.fingerprint()?)
+            .execute(&mut *tx)
+            .await?;
+        }
         if let Some(runtime) = runtime {
             upsert_cell(&mut tx, job.tenant_id, "docker", "ready", &runtime).await?;
         }
@@ -1548,7 +1638,11 @@ impl Worker {
             job,
             Completion::with(
                 "tenant.credentials_rotated",
-                json!({"tokenKeyRotated": token_key_rotated}),
+                json!({
+                    "tokenKeyRotated": token_key_rotated,
+                    "tlsRotated": rotate_tls.then_some(tls_rotated),
+                    "reason": reason,
+                }),
             ),
         )
         .await?;

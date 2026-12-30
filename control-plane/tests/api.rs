@@ -8875,6 +8875,37 @@ async fn cells_are_placed_on_hosts_and_move_between_them() {
             .as_deref(),
         Some("system:host-a-worker")
     );
+    // The new host replaced what the old one knew: the admin credential,
+    // the token key and the TLS identity.
+    h.wait_for(
+        "the moved cell's credentials to be rotated",
+        "SELECT EXISTS (SELECT 1 FROM audit_events WHERE tenant_id = $1::uuid AND action = 'tenant.credentials_rotated')",
+        &one,
+    )
+    .await;
+    assert_eq!(
+        audit_actor(&h, &one, "tenant.credentials_rotated")
+            .await
+            .as_deref(),
+        Some("system:host-b-worker")
+    );
+    let (metadata,): (Value,) = sqlx::query_as(
+        "SELECT metadata FROM audit_events WHERE tenant_id = $1::uuid AND action = 'tenant.credentials_rotated'",
+    )
+    .bind(&one)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(metadata["reason"], "moved", "{metadata}");
+    assert_eq!(metadata["tlsRotated"], true, "{metadata}");
+    let rotated: Vec<(String,)> = sqlx::query_as(
+        "SELECT purpose FROM tenant_secrets WHERE tenant_id = $1::uuid AND rotated_at IS NOT NULL ORDER BY purpose",
+    )
+    .bind(&one)
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(rotated.len(), 2, "{rotated:?}");
     assert_eq!(
         audit_actor(&h, &one, "mailbox.provisioned")
             .await

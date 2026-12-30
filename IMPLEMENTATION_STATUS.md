@@ -2933,3 +2933,53 @@ Not covered yet:
 
 Remaining: external penetration test and licence review.
 
+
+## 2026-12-30 — A moved cell's credentials rotate on its new host (R10)
+
+Delivered:
+
+- When a move completes, the new host queues `rotate_cell_credentials`
+  (reason `moved`, `src/worker/moves.rs`). That job now also replaces the
+  cell's TLS identity when asked (`src/worker.rs`):
+  - a new identity is generated, sealed and kept in the job payload
+    (a retry reuses it), next to the new administrator secret;
+  - it is applied to the cell with the old credential, together with the
+    new token encryption key (every session signed out), then the
+    container is recreated with the new secret;
+  - the identity is stored (`cell_tls` generation + 1) and the cell's
+    `tlsFingerprint` updated, so the edge pins it at its next route
+    refresh;
+  - audited `tenant.credentials_rotated` with `reason` and `tlsRotated`.
+    A cell that cannot be reached keeps its certificate (`tlsRotated:
+    false`).
+- Payload updates of this job now keep the other keys.
+- README (moves, step 4), THREAT_MODEL (I of B6, R10), OpenAPI.
+
+Validation:
+
+- Unit 159, routes 1, clippy clean.
+- Integration: 29 of 29. The two-host move test now waits for the
+  rotation on the new host: done by host-b's worker, reason `moved`,
+  `tlsRotated` true, both `cell_admin` and `cell_tls` secrets rotated.
+- `check-runbooks.py`, `check-pins.py`, licence gate: passed.
+- Live on two Docker daemons (`e2e_sealed`, extended): 50 of 50. A
+  tenant moved onto host-b (sealed, no master key) had its credential,
+  token key and TLS identity replaced there; the edge's pin followed the
+  new certificate, and mail was delivered and read over IMAPS through the
+  edge. Moved back to host-a, it was rotated again (a third certificate)
+  and mail still worked. Cleanup as before.
+
+Not covered yet:
+
+- Mailbox passwords, the cell's volume key and backup keys a host once
+  opened stay known to it until rotated.
+- A tenant suspended during a move is not rotated; run
+  `rotate-credentials` once it resumes.
+- Logins through the edge may be refused for the seconds until its route
+  refresh picks up a new pin.
+- A registered host can relay with any client address in the PROXY
+  header; that is attributable to it.
+- Hosts on the owner role or given the master key stay fully trusted
+  (reported and alerted).
+
+Remaining: external penetration test and licence review.
