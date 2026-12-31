@@ -600,8 +600,12 @@ impl Worker {
             .await
         {
             Ok(Some(retired)) => info!(
-                retired_root_id = %retired["data"]["retiredRootId"],
-                tenants_notified = %retired["data"]["tenantsNotified"],
+                retired_root_id = retired["data"]["retiredRootId"]
+                    .as_str()
+                    .unwrap_or_default(),
+                tenants_notified = retired["data"]["tenantsNotified"]
+                    .as_u64()
+                    .unwrap_or_default(),
                 "rotation deadline passed: previous derivation root retired"
             ),
             Ok(None) => {}

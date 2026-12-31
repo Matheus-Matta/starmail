@@ -3220,6 +3220,23 @@ Validation:
 - A first live run found one bug: the API refused to start because it
   parsed the relay settings, and the password file is mounted only on the
   worker. Only non-API runtimes now read `STARMAIL_NOTIFY_*`.
-- Still to run: the live E2E against a fake STARTTLS relay
-  (rotate → mail → reminder → forced retirement). The Docker engine was
-  not available when this round closed.
+- Live `e2e_r3`, 32/32, against a fake STARTTLS relay with a private CA
+  and AUTH:
+  - contacts validated, normalised, audited as counts;
+  - a too-early deadline refused;
+  - the rotation mail sent to both contacts, 7-bit, with a UTF-8 display
+    name, `Auto-Submitted`; the webhook event carries `retireBy`;
+  - the day-before reminder sent exactly once;
+  - the worker retired the root with force on the deadline; the old SCIM
+    token was refused within the API's 30 s root reload; the "stopped
+    working" mail sent; outbox and metrics as expected; no relay password
+    in the logs.
+  - The first full run assumed two things wrongly:
+    - that the old SCIM token fails at once (the API takes up to 30 s);
+    - that `secrets.invalidated` reaches an endpoint whose secret was
+      under the retired root. The retiring worker drops that root at once,
+      so the delivery cannot be signed and fails with "retired with its
+      derivation root"; for that tenant, the e-mail is the notice that
+      arrives.
+  - The checks now expect both. The worker's log of the retirement no
+    longer quotes the root id twice.
