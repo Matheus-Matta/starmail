@@ -625,6 +625,25 @@ Many webhook deliveries are pending. Usually one tenant's endpoint is down:
 its deliveries retry for a day, then fail. Look at the deliveries per
 endpoint. The tenant fixes or disables its endpoint.
 
+### StarMailNotificationEmailsStuck
+
+Security notices to tenant security contacts (a root rotation, its
+reminders, secrets that stopped working) are waiting in the outbox
+(`notification_emails`). Either no relay is set
+(`STARMAIL_NOTIFY_SMTP_URL`, `STARMAIL_NOTIFY_FROM` on the fleet's
+workers) or every attempt fails: the worker log says why (`notice not
+sent`, with the relay's reply). Fix the relay; waiting notices go out on the
+next attempt. The same news also reached the tenants' webhooks and console.
+
+### StarMailNotificationEmailsFailed
+
+The relay refused notices (a `5xx` reply: a bad sender, a recipient it does
+not accept, refused credentials) or they ran out of retries (about a day).
+`SELECT kind, recipients, last_error FROM notification_emails WHERE status =
+'failed' ORDER BY updated_at DESC` shows them. Fix the cause, then set them
+back to `pending` with `attempts = 0` to resend, or ask the tenant to fix
+its contacts.
+
 ### StarMailApiErrorRate
 
 More than 5% of API requests answer `5xx`. Check the API log for the error

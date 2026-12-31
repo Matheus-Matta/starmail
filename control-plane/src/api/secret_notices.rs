@@ -113,7 +113,11 @@ async fn notices(
         };
     Ok(Json(json!({"data": {
         "actionRequired": action_required,
-        "rotation": rotated_at.map(|at| json!({"rotatedAt": at})),
+        "rotation": match (rotated_at, previous.is_some()) {
+            (Some(at), true) => json!({"rotatedAt": at, "retireBy": keys::root_retire_by(&state.pool).await?}),
+            (Some(at), false) => json!({"rotatedAt": at}),
+            (None, _) => Value::Null,
+        },
         "counts": counts,
         "webhookEndpoints": webhook_endpoints,
         "scimTokens": scim_tokens,

@@ -3158,3 +3158,68 @@ Not covered yet:
   there could impersonate cellcrypt to the worker, not read recorded
   traffic).
 - dm-integrity (authenticated encryption).
+
+## R3: rotation deadline and security notices by e-mail (2026-12-30)
+
+- Migration 0029:
+  - `platform_secrets.retire_by`, held on the previous root's row;
+  - `tenant_security_contacts`;
+  - `notification_emails`, an outbox with one row per `dedupe_key`.
+  Host-scoped roles get no grant on the new tables.
+- `POST /v1/platform/keys/root/rotate` takes an optional `retireBy`:
+  - from 120 s to 365 days ahead, 30 days by default;
+  - reported by the rotation, by `GET /v1/platform/keys` (`root.retireBy`),
+    by the tenant's secret notice (`rotation.retireBy`) and in the
+    `secrets.rotation_required` events.
+- When `retireBy` passes, the fleet's worker (master-key holders only)
+  retires the previous root with force, through the same code as the
+  endpoint. The audit event is `platform.root_retired` with
+  `"deadline": true` and actor `system:<worker>`.
+- `GET`/`PUT /v1/tenants/{id}/security-contacts`:
+  - `view_audit` to read, `manage_access` to write;
+  - at most 10 addresses, lower-cased and deduplicated;
+  - the audit event records counts only.
+- Notices are queued in the deciding transaction, to the contacts as they
+  are then:
+  - at rotation;
+  - a week and a day before the deadline (skipped when the rotation left
+    less time than that);
+  - after a forced retirement.
+- `src/notify.rs` is a small SMTP submission client, with no new
+  dependency:
+  - `smtp://` requires STARTTLS, `smtps://` is implicit TLS, and
+    `smtp+plain://` is for development only;
+  - AUTH PLAIN only over TLS; the certificate is verified against the
+    platform roots or `STARMAIL_NOTIFY_SMTP_CA`;
+  - messages have ASCII headers and a base64 body.
+- Delivery:
+  - every fleet worker claims due notices (`FOR UPDATE SKIP LOCKED`, with
+    a lease);
+  - retries back off for about a day; `5xx` is not retried;
+  - metrics: `starmail_notification_emails_total` on the worker, plus the
+    pending, oldest-age and failed gauges on the API.
+- New alerts with promtool tests and runbooks:
+  - `StarMailNotificationEmailsStuck`;
+  - `StarMailNotificationEmailsFailed`.
+- Console (Bulwark):
+  - a "Security contacts" section in the Access tab;
+  - the deadline shown in the secret-notice banner;
+  - the route added to the proxy allow-list.
+- The repository is public, as a community project:
+  - the Compose files default `STARMAIL_SOURCE_URL` to it;
+  - LICENSE_BOUNDARY explains tags and modified deployments.
+
+Validation:
+
+- `cargo test --lib --test routes`: 171 + 1 passed. Clippy and fmt are clean.
+- Integration suite (`tests/api.rs`, real Postgres): 31/31 passed,
+  including `a_rotation_deadline_retires_the_root_and_emails_contacts`.
+- promtool (rules and SLO tests), runbook check (45 alerts), pin check,
+  licence gate and `compose config` on both files all pass.
+- Bulwark: `tsc`, `vitest` (47/47) and `eslint` pass.
+- A first live run found one bug: the API refused to start because it
+  parsed the relay settings, and the password file is mounted only on the
+  worker. Only non-API runtimes now read `STARMAIL_NOTIFY_*`.
+- Still to run: the live E2E against a fake STARTTLS relay
+  (rotate → mail → reminder → forced retirement). The Docker engine was
+  not available when this round closed.

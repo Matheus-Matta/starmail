@@ -6817,6 +6817,7 @@ fn body_for(method: &str, shape: &str) -> Option<Value> {
             "maxStorageBytes": 10_i64 * 1073741824, "defaultMailboxQuotaBytes": 1073741824_i64
         }),
         ("PUT", "/v1/tenants/{}/branding") => json!({"primaryColor": "#112233"}),
+        ("PUT", "/v1/tenants/{}/security-contacts") => json!({"emails": ["sec@iso.example"]}),
         ("PUT", "/v1/tenants/{}/mail-policy") => json!({"maxRecipients": 20}),
         ("PUT", "/v1/tenants/{}/backup-policy") => json!({"retentionDays": 7}),
         ("POST", "/v1/tenants/{}/backups/{}/restore") => json!({}),
@@ -9394,6 +9395,255 @@ async fn tenants_are_told_which_secrets_to_rotate() {
     .unwrap();
     assert_eq!(told, [json!(1), json!(1)]);
     worker.abort();
+}
+
+/// R3: a rotation has a deadline after which the worker retires the
+/// previous root with force, and tenants' security contacts are e-mailed
+/// (queued in the outbox) at rotation, a day before, and after.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn a_rotation_deadline_retires_the_root_and_emails_contacts() {
+    use starmail_control_plane::api::{queue_root_reminders, retire_overdue_root};
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+    let worker = h.spawn_worker("deadline-worker");
+    let acme = h
+        .create_tenant("tenant-deadline-acme", "deadline-acme")
+        .await;
+    let quiet = h
+        .create_tenant("tenant-deadline-quiet", "deadline-quiet")
+        .await;
+    h.wait_tenant(&acme, "active").await;
+    h.wait_tenant(&quiet, "active").await;
+    h.wait_idle(&acme).await;
+    h.wait_idle(&quiet).await;
+    // The deadline is enforced below by hand, not by this worker's sweep.
+    worker.abort();
+    let _ = worker.await;
+    keys::load_root(&h.pool, h.secrets.clone()).await.unwrap();
+    h.bind("oidc|acme-admin", &acme, "tenant_admin").await;
+    h.bind("oidc|acme-operator", &acme, "tenant_operator").await;
+
+    // Contacts: administrators set them; operators may not.
+    let contacts = format!("/v1/tenants/{acme}/security-contacts");
+    let (status, _) = h
+        .call(
+            Some(ACME_OPERATOR),
+            "PUT",
+            &contacts,
+            None,
+            None,
+            Some(json!({"emails": ["x@acme.example"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &contacts,
+            None,
+            None,
+            Some(json!({"emails": ["Sec@Acme.example", "ops@acme.example"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["emails"],
+        json!(["ops@acme.example", "sec@acme.example"])
+    );
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &contacts,
+            None,
+            None,
+            Some(json!({"emails": ["not an address"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Both tenants hold a SCIM token; only acme has contacts.
+    for (tenant, key) in [(&acme, "deadline-scim-a"), (&quiet, "deadline-scim-q")] {
+        let (status, body) = h
+            .admin(
+                "POST",
+                &format!("/v1/tenants/{tenant}/scim-tokens"),
+                Some(key),
+                Some(json!({"description": "IdP", "expiresInDays": 30})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    // The deadline's bounds.
+    let soon = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339();
+    let (status, body) = h
+        .admin(
+            "POST",
+            "/v1/platform/keys/root/rotate",
+            Some("deadline-too-soon"),
+            Some(json!({"retireBy": soon})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_retire_by");
+
+    // Without a body: 30 days.
+    let (status, rotated) = h
+        .admin(
+            "POST",
+            "/v1/platform/keys/root/rotate",
+            Some("deadline-rotate"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    assert_eq!(rotated["data"]["tenantsNotified"], 2, "{rotated}");
+    assert_eq!(rotated["data"]["tenantsEmailed"], 1, "{rotated}");
+    let retire_by: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(rotated["data"]["retireBy"].clone()).unwrap();
+    let days = (retire_by - chrono::Utc::now()).num_hours();
+    assert!((29 * 24..=30 * 24).contains(&days), "{days}");
+    let r0 = rotated["data"]["previousRootId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (_, body) = secret_notices(&h, ACME_ADMIN, &acme).await;
+    assert!(body["data"]["rotation"]["retireBy"].is_string(), "{body}");
+
+    let outbox = |tenant: String| {
+        let pool = h.pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, String, Vec<String>, String, String)>(
+                "SELECT kind, dedupe_key, recipients, subject, body FROM notification_emails
+                 WHERE tenant_id = $1::uuid ORDER BY created_at",
+            )
+            .bind(tenant)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let mails = outbox(acme.clone()).await;
+    assert_eq!(mails.len(), 1, "{mails:?}");
+    assert_eq!(mails[0].0, "secrets.rotation_required");
+    assert_eq!(mails[0].1, format!("root:{r0}:{acme}:rotated"));
+    assert_eq!(mails[0].2, ["ops@acme.example", "sec@acme.example"]);
+    assert!(mails[0].3.contains("deadline-acme"), "{}", mails[0].3);
+    assert!(mails[0].4.contains("SCIM tokens: 1"), "{}", mails[0].4);
+    assert!(
+        outbox(quiet.clone()).await.is_empty(),
+        "no contacts, no e-mail"
+    );
+
+    // Nothing due yet: no reminder, no retirement.
+    assert_eq!(
+        queue_root_reminders(&h.pool, &h.secrets, None)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        retire_overdue_root(&h.pool, &h.secrets, "it", None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Half a day left of a rotation two days old: the day-before
+    // reminder, once. (A rotation that left less than a day gets none.)
+    sqlx::query(
+        "UPDATE platform_secrets SET retire_by = now() + interval '12 hours'
+         WHERE purpose = 'derivation_root_previous'",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        queue_root_reminders(&h.pool, &h.secrets, None)
+            .await
+            .unwrap(),
+        0
+    );
+    sqlx::query(
+        "UPDATE platform_secrets SET created_at = now() - interval '2 days'
+         WHERE purpose = 'derivation_root'",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        queue_root_reminders(&h.pool, &h.secrets, None)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        queue_root_reminders(&h.pool, &h.secrets, None)
+            .await
+            .unwrap(),
+        0
+    );
+    let mails = outbox(acme.clone()).await;
+    assert_eq!(mails[1].1, format!("root:{r0}:{acme}:day_left"));
+    assert!(mails[1].4.contains("Reminder"), "{}", mails[1].4);
+
+    // The deadline passes: retired with force, by the worker.
+    sqlx::query(
+        "UPDATE platform_secrets SET retire_by = now() - interval '1 second'
+         WHERE purpose = 'derivation_root_previous'",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE platform_secrets SET created_at = now() - interval '1 hour'
+         WHERE purpose = 'derivation_root'",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let retired = retire_overdue_root(&h.pool, &h.secrets, "it", None)
+        .await
+        .unwrap()
+        .expect("retired");
+    assert_eq!(retired["data"]["retiredRootId"], r0.as_str());
+    assert_eq!(retired["data"]["tenantsNotified"], 2);
+    assert_eq!(retired["data"]["tenantsEmailed"], 1);
+    assert!(
+        retire_overdue_root(&h.pool, &h.secrets, "it", None)
+            .await
+            .unwrap()
+            .is_none(),
+        "only once"
+    );
+    let (actor, metadata): (String, Value) = sqlx::query_as(
+        "SELECT actor_id, metadata FROM audit_events
+         WHERE action = 'platform.root_retired' ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(actor, "system:it");
+    assert_eq!(metadata["deadline"], true);
+    assert_eq!(metadata["force"], true);
+    let mails = outbox(acme.clone()).await;
+    assert_eq!(mails.len(), 3, "{mails:?}");
+    assert_eq!(mails[2].0, "secrets.invalidated");
+    let (_, keys_body) = h.admin("GET", "/v1/platform/keys", None, None).await;
+    assert!(keys_body["data"]["root"]["previousRootId"].is_null());
+    assert!(keys_body["data"]["root"]["retireBy"].is_null());
+
+    // The outbox is reported until delivered.
+    let (_, _, metrics) = h.call_raw(METRICS_TOKEN, "/metrics").await;
+    let metrics = String::from_utf8(metrics).unwrap();
+    assert!(
+        metrics.contains("starmail_notification_emails_pending 3"),
+        "{metrics}"
+    );
 }
 
 /// R10: a host-scoped worker connects with its host's own database role.

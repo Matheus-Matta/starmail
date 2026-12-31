@@ -326,6 +326,7 @@ fn build_worker(
     .with_shared_backups(config.backup_dir_shared)
     .with_cell_host(config.cell_host.clone())
     .with_netguard_status(config.netguard_status.clone())
+    .with_notices(config.notify_relay.clone(), config.public_api_url.clone())
     .with_metrics_listener(config.metrics_bind.zip(config.metrics_token.clone()))
     .with_migrations(
         config.migration_allow_insecure,

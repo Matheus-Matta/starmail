@@ -393,9 +393,13 @@ impl From<CryptoError> for RootRotationError {
 /// Makes a new random root current and keeps the current one as previous,
 /// in `tx`. Call [`SecretBox::set_roots`] after the commit (or wait for
 /// [`follow_roots`]). Returns the new root's id and the previous one's.
+///
+/// When `retire_by` passes, the fleet's worker retires the previous root
+/// with force ([`root_retire_by`]).
 pub async fn rotate_root(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     secrets: &SecretBox,
+    retire_by: DateTime<Utc>,
 ) -> Result<([u8; 32], [u8; 32]), RootRotationError> {
     lock_roots(tx).await?;
     let stored = read_roots(&mut **tx, secrets).await?;
@@ -404,9 +408,10 @@ pub async fn rotate_root(
     }
     let mut root = [0_u8; 32];
     getrandom::fill(&mut root).map_err(|_| CryptoError::Random)?;
-    sqlx::query("INSERT INTO platform_secrets (purpose, sealed) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO platform_secrets (purpose, sealed, retire_by) VALUES ($1, $2, $3)")
         .bind(PREVIOUS_ROOT_PURPOSE)
         .bind(secrets.seal(Uuid::nil(), PREVIOUS_ROOT_PURPOSE, &stored.current)?)
+        .bind(retire_by)
         .execute(&mut **tx)
         .await?;
     sqlx::query(
@@ -530,6 +535,23 @@ pub struct RootStatus {
     pub dependents: Option<RootDependents>,
     /// The previous root can be retired without `force`.
     pub previous_root_retirable: bool,
+    /// When the fleet's worker retires the previous root, with force.
+    pub retire_by: Option<DateTime<Utc>>,
+}
+
+/// When the previous root is due to be retired, during a rotation. Needs no
+/// key: it is read beside the sealed root, not from it.
+pub async fn root_retire_by<'e, E>(executor: E) -> Result<Option<DateTime<Utc>>, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    Ok(sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+        "SELECT retire_by FROM platform_secrets WHERE purpose = $1",
+    )
+    .bind(PREVIOUS_ROOT_PURPOSE)
+    .fetch_optional(executor)
+    .await?
+    .flatten())
 }
 
 /// The stored roots and what depends on the previous one.
@@ -552,6 +574,7 @@ pub async fn root_status(pool: &PgPool, secrets: &SecretBox) -> Result<RootStatu
         previous_root_id,
         rotated_at: stored.rotated_at,
         dependents,
+        retire_by: root_retire_by(pool).await?,
     })
 }
 

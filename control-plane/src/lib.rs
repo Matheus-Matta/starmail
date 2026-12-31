@@ -22,6 +22,7 @@ pub mod metrics;
 pub mod migration;
 pub mod model;
 pub mod netguard;
+pub mod notify;
 pub mod placement;
 pub mod provisioner;
 pub mod rate_limit;

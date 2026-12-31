@@ -347,6 +347,7 @@ pub struct WorkerMetrics {
     pub duration: HistogramVec,
     pub cell_scrapes: CounterVec,
     pub migrated_messages: CounterVec,
+    pub notices: CounterVec,
 }
 
 impl Default for WorkerMetrics {
@@ -373,6 +374,11 @@ impl Default for WorkerMetrics {
                 "Messages handled by mail migrations, by outcome (imported, skipped).",
                 &["outcome"],
             ),
+            notices: CounterVec::new(
+                "starmail_notification_emails_total",
+                "Notice e-mails submitted to the relay, by kind and outcome (sent, retry, failed).",
+                &["kind", "outcome"],
+            ),
         }
     }
 }
@@ -383,6 +389,7 @@ impl WorkerMetrics {
         self.duration.render(out);
         self.cell_scrapes.render(out);
         self.migrated_messages.render(out);
+        self.notices.render(out);
     }
 }
 

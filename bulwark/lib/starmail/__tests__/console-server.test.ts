@@ -38,6 +38,15 @@ describe('controlPlaneRoute', () => {
       file: false,
     });
     expect(controlPlaneRoute('POST', ['tenants', TENANT, 'secret-notices'], none)).toEqual({ ok: false, status: 405 });
+    for (const method of ['GET', 'PUT']) {
+      expect(controlPlaneRoute(method, ['tenants', TENANT, 'security-contacts'], none)).toEqual({
+        ok: true,
+        path: `/v1/tenants/${TENANT}/security-contacts`,
+        search: '',
+        file: false,
+      });
+    }
+    expect(controlPlaneRoute('DELETE', ['tenants', TENANT, 'security-contacts'], none)).toEqual({ ok: false, status: 405 });
   });
 
   it('refuses anything else', () => {

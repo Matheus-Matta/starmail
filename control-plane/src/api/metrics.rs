@@ -206,6 +206,39 @@ async fn database_metrics(state: &AppState, out: &mut String) -> Result<(), sqlx
     )
     .sample(&[], failed_day as f64);
 
+    // Security notices by e-mail: waiting (no relay, or a relay that
+    // keeps failing) and abandoned.
+    let (pending, pending_age, failed_day): (i64, f64, i64) = sqlx::query_as(
+        r#"
+        SELECT
+            count(*) FILTER (WHERE status = 'pending'),
+            COALESCE(EXTRACT(EPOCH FROM now()
+                - min(created_at) FILTER (WHERE status = 'pending')), 0)::float8,
+            count(*) FILTER (WHERE status = 'failed' AND updated_at > now() - interval '1 day')
+        FROM notification_emails
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+    Family::gauge(
+        &mut body,
+        "starmail_notification_emails_pending",
+        "Security notice e-mails not yet sent (including retries).",
+    )
+    .sample(&[], pending as f64);
+    Family::gauge(
+        &mut body,
+        "starmail_notification_email_oldest_pending_age_seconds",
+        "Age of the oldest security notice e-mail not yet sent.",
+    )
+    .sample(&[], pending_age);
+    Family::gauge(
+        &mut body,
+        "starmail_notification_emails_failed_last_day",
+        "Security notice e-mails abandoned (refused, or out of retries) in the last day.",
+    )
+    .sample(&[], failed_day as f64);
+
     // Cell hosts: whether their workers check in, and how full they are.
     let hosts: Vec<HostRow> = sqlx::query_as(
         r#"

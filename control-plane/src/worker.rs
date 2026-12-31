@@ -137,6 +137,11 @@ pub struct Worker {
     /// Connected with the host's own database role
     /// (`STARMAIL_WORKER_SCOPE=host`): only the host's work.
     host_scoped: bool,
+    /// The relay security notices go out through
+    /// (`STARMAIL_NOTIFY_SMTP_URL`); without one they wait in the outbox.
+    notify_relay: Option<crate::notify::SmtpConfig>,
+    /// The API's public URL, for links in notices.
+    public_api_url: Option<String>,
 }
 
 #[derive(Debug, FromRow)]
@@ -246,7 +251,20 @@ impl Worker {
             backups_shared: false,
             netguard_status: None,
             host_scoped: false,
+            notify_relay: None,
+            public_api_url: None,
         }
+    }
+
+    /// Where security notices are submitted, and the API URL they link to.
+    pub fn with_notices(
+        mut self,
+        relay: Option<crate::notify::SmtpConfig>,
+        public_api_url: Option<String>,
+    ) -> Self {
+        self.notify_relay = relay;
+        self.public_api_url = public_api_url;
+        self
     }
 
     /// Run as a host-scoped worker: its pool connects as the host's own
@@ -361,6 +379,21 @@ impl Worker {
                 None => std::future::pending().await,
             }
         };
+        // Host-scoped workers have no grant on the outbox.
+        let mailer = match (&self.notify_relay, self.host_scoped) {
+            (Some(relay), false) => Some(crate::notify::Mailer::new(
+                self.pool.clone(),
+                relay.clone(),
+                self.metrics.clone(),
+            )),
+            _ => None,
+        };
+        let mail = async move {
+            match mailer {
+                Some(mailer) => mailer.run().await,
+                None => std::future::pending().await,
+            }
+        };
         let metrics_server = match &self.metrics_listener {
             Some((bind, token)) => Some((
                 *bind,
@@ -385,6 +418,7 @@ impl Worker {
         tokio::select! {
             result = self.run_jobs() => result,
             () = deliver => Ok(()),
+            () = mail => Ok(()),
             result = serve_metrics => result.map_err(WorkerRunError::MetricsListener),
         }
     }
@@ -517,6 +551,12 @@ impl Worker {
             if let Err(error) = prune_rate_limits(&self.pool).await {
                 warn!(%error, "rate-limit bucket pruning failed");
             }
+            // A root rotation's deadline: reminders before it, the
+            // previous root retired with force once it passes. Only a
+            // worker holding the master key can open the roots.
+            if self.secrets.holds_master_key() {
+                self.enforce_root_deadline().await;
+            }
             // After a master-key rotation, move every stored value to
             // the current key (a no-op scan otherwise).
             match crate::keys::reseal_all(&self.pool, &self.secrets).await {
@@ -552,6 +592,26 @@ impl Worker {
             }
         }
         lock.commit().await
+    }
+
+    async fn enforce_root_deadline(&self) {
+        let api_url = self.public_api_url.as_deref();
+        match crate::api::retire_overdue_root(&self.pool, &self.secrets, &self.worker_id, api_url)
+            .await
+        {
+            Ok(Some(retired)) => info!(
+                retired_root_id = %retired["data"]["retiredRootId"],
+                tenants_notified = %retired["data"]["tenantsNotified"],
+                "rotation deadline passed: previous derivation root retired"
+            ),
+            Ok(None) => {}
+            Err(error) => warn!(?error, "retiring the overdue derivation root failed"),
+        }
+        match crate::api::queue_root_reminders(&self.pool, &self.secrets, api_url).await {
+            Ok(0) => {}
+            Ok(queued) => info!(queued, "root rotation reminders queued"),
+            Err(error) => warn!(?error, "queuing root rotation reminders failed"),
+        }
     }
 
     /// Tenant data keys: grants made and dropped (a host losing a tenant

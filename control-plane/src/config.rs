@@ -96,6 +96,9 @@ pub struct Config {
     /// cells to (comma separated, each pinned to a tag or digest), besides
     /// `STARMAIL_DOCKER_IMAGE`.
     pub cell_upgrade_images: Vec<String>,
+    /// `STARMAIL_NOTIFY_SMTP_URL` and beside it: the relay the fleet's
+    /// workers send security notices through. `None`: they wait.
+    pub notify_relay: Option<crate::notify::SmtpConfig>,
 }
 
 /// How mail reaches the cells: every tenant domain points its MX at one
@@ -584,6 +587,14 @@ impl Config {
             raw => Some(parse_public_api_url(raw, dev)?),
         };
 
+        // Only workers send notices, and only they are given the relay's
+        // password file and CA.
+        let notify_relay = if runtime_mode == RuntimeMode::Api {
+            None
+        } else {
+            crate::notify::SmtpConfig::from_env(dev).map_err(ConfigError::NotifyRelay)?
+        };
+
         let source_url = match optional("STARMAIL_SOURCE_URL", "").trim() {
             "" => None,
             raw => Some(parse_source_url(raw)?),
@@ -734,6 +745,7 @@ impl Config {
             mail,
             edge_token,
             cell_upgrade_images,
+            notify_relay,
         })
     }
 
@@ -1143,6 +1155,8 @@ impl AuditArchiveConfig {
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("the notice relay settings (STARMAIL_NOTIFY_*) are invalid: {0}")]
+    NotifyRelay(String),
     #[error("required environment variable {0} is missing")]
     Missing(&'static str),
     #[error("environment variable {0} is invalid")]

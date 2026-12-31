@@ -664,3 +664,40 @@ tests:
               runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailcellmemoryhigh
               summary: The cell of acme uses 953.7MiB of memory
               description: The cell is close to its memory limit and may be restarted by the kernel.
+
+  # Security notices by e-mail (R3): waiting without a relay, and abandoned.
+  - interval: 1m
+    input_series:
+      - series: 'starmail_notification_email_oldest_pending_age_seconds{job="starmail-api"}'
+        values: "3000+60x40"
+      - series: 'starmail_notification_emails_pending{job="starmail-api"}'
+        values: "3x40"
+      - series: 'starmail_notification_emails_failed_last_day{job="starmail-api"}'
+        values: "0x5 2x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: StarMailNotificationEmailsStuck
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: StarMailNotificationEmailsStuck
+        exp_alerts:
+          - exp_labels: {severity: warning, audience: platform, job: starmail-api}
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailnotificationemailsstuck
+              summary: Security notice e-mails have waited more than an hour
+              description: >-
+                3 notices to tenant security contacts are not sent: no relay is
+                configured, or it keeps failing.
+      - eval_time: 3m
+        alertname: StarMailNotificationEmailsFailed
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: StarMailNotificationEmailsFailed
+        exp_alerts:
+          - exp_labels: {severity: warning, audience: platform, job: starmail-api}
+            exp_annotations:
+              runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailnotificationemailsfailed
+              summary: Security notice e-mails were abandoned
+              description: >-
+                2 notices to tenant security contacts were refused or ran
+                out of retries in the last day.

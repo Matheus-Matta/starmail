@@ -227,7 +227,7 @@ services:
       # (edges that see private addresses: behind NAT, or in development).
       STARMAIL_EDGE_RELAY_SOURCES: ${STARMAIL_EDGE_RELAY_SOURCES:-public}
       # Named in the greetings mail clients see (AGPL source offer).
-      STARMAIL_SOURCE_URL: ${STARMAIL_SOURCE_URL:-}
+      STARMAIL_SOURCE_URL: ${STARMAIL_SOURCE_URL:-https://github.com/Matheus-Matta/starmail}
       STARMAIL_EDGE_TLS_CERT: ${STARMAIL_EDGE_TLS_CERT:-}
       STARMAIL_EDGE_TLS_KEY: ${STARMAIL_EDGE_TLS_KEY:-}
       STARMAIL_EDGE_IMAPS_BIND: ${STARMAIL_EDGE_IMAPS_BIND:-}

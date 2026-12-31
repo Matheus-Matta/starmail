@@ -23,6 +23,7 @@ mod platform_keys;
 mod scim;
 mod scim_tokens;
 mod secret_notices;
+mod security_contacts;
 mod source;
 mod sso;
 mod tenants;
@@ -31,6 +32,7 @@ mod webhooks;
 pub use alerts::{ALERT_RETENTION_DAYS, prune as prune_alerts};
 pub use legal_holds::has_active_hold;
 pub use migrations::SOURCE_PASSWORD_PURPOSE as MIGRATION_PASSWORD_PURPOSE;
+pub use platform_keys::{queue_root_reminders, retire_overdue_root};
 
 use std::sync::Arc;
 
@@ -296,6 +298,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/v1", login_discovery::routes())
         .nest("/v1", scim_tokens::routes())
         .nest("/v1", secret_notices::routes())
+        .nest("/v1", security_contacts::routes())
         .nest("/v1", sso::routes())
         .nest("/v1", backups::routes())
         .nest("/v1", legal_holds::routes())

@@ -312,6 +312,28 @@ groups:
             {{ with query "starmail_webhook_deliveries_pending" }}{{ . | first | value }}{{ end }}
             deliveries are pending; failing receivers retry for up to a day.
 
+      - alert: StarMailNotificationEmailsStuck
+        expr: starmail_notification_email_oldest_pending_age_seconds > 3600
+        for: 15m
+        labels: {severity: warning, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailnotificationemailsstuck
+          summary: Security notice e-mails have waited more than an hour
+          description: >-
+            {{ with query "starmail_notification_emails_pending" }}{{ . | first | value }}{{ end }}
+            notices to tenant security contacts are not sent: no relay is
+            configured, or it keeps failing.
+
+      - alert: StarMailNotificationEmailsFailed
+        expr: starmail_notification_emails_failed_last_day > 0
+        labels: {severity: warning, audience: platform}
+        annotations:
+          runbook_url: https://github.com/Matheus-Matta/starmail/blob/main/INCIDENT_RESPONSE.md#starmailnotificationemailsfailed
+          summary: Security notice e-mails were abandoned
+          description: >-
+            {{ $value }} notices to tenant security contacts were refused or ran
+            out of retries in the last day.
+
       - alert: StarMailApiErrorRate
         expr: |
           (

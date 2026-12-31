@@ -82,11 +82,16 @@ The source offer (AGPL section 13), set up for each deployment:
    in Settings > About.
 4. Link `/source` from the service's terms and its web pages.
 
-Where the code lives: the AGPL does not require publishing the control
-plane, but whatever is pushed to a public repository is public. If the
-control plane is to stay private, keep this monorepo private and publish
-only the archives of step 1 (or a separate public repository holding
-`stalwart/` and `bulwark/`).
+Where the code lives: StarMail is a public community project, and this
+monorepo (https://github.com/Matheus-Matta/starmail) holds the control
+plane, `stalwart/` and `bulwark/` with StarMail's changes. The Compose files
+therefore default `STARMAIL_SOURCE_URL` to it. A deployment running an
+unmodified release can point both URLs at that release's tag, for example
+`https://github.com/Matheus-Matta/starmail/tree/<tag>` (and
+`.../tree/<tag>/bulwark` for Bulwark's `SOURCE_CODE_URL`). A deployment
+that changes any of the code must publish its own changed copy and point
+the URLs there. The archives of step 1 remain the way to publish the exact
+running versions.
 
 Dependencies: `scripts/license-gate.sh` fails when a control-plane
 dependency is under a copyleft or unknown licence, or when its notices are

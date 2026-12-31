@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { download, request, type Identity } from '@/lib/starmail/client';
 import type { MessageKey } from '@/lib/starmail/messages';
-import { TENANT_ROLES, type AuditEvent, type Job, type RoleBinding, type Tenant } from '@/lib/starmail/types';
+import { TENANT_ROLES, type AuditEvent, type Job, type RoleBinding, type SecurityContacts, type Tenant } from '@/lib/starmail/types';
 import { Cell, ConfirmModal, Field, Section, SelectInput, StatusBadge, Table, TRANSITIONAL, useAction, useDateFormat, useNotice, usePolling, useText } from './shared';
 
 export function AccessTab({ identity, tenant }: { identity: Identity; tenant: Tenant }) {
@@ -108,6 +108,8 @@ export function AccessTab({ identity, tenant }: { identity: Identity; tenant: Te
         </form>
       </Section>
 
+      <SecurityContactsSection tenant={tenant} />
+
       <ConfirmModal
         open={removing !== null}
         title={t('access.remove')}
@@ -119,6 +121,68 @@ export function AccessTab({ identity, tenant }: { identity: Identity; tenant: Te
         onClose={() => setRemoving(null)}
       />
     </div>
+  );
+}
+
+/** Where security notices are e-mailed: one address per line. */
+function SecurityContactsSection({ tenant }: { tenant: Tenant }) {
+  const { t } = useText();
+  const notice = useNotice();
+  const [saved, setSaved] = useState<string[] | null>(null);
+  const [draft, setDraft] = useState('');
+  const { busy, run } = useAction();
+
+  const load = useCallback(async () => {
+    const result = await run(() => request<SecurityContacts>('GET', `/tenants/${tenant.id}/security-contacts`));
+    if (result) {
+      setSaved(result.data.emails);
+      setDraft(result.data.emails.join('\n'));
+    }
+  }, [run, tenant.id]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const save = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const emails = draft
+      .split(/[\n,;]+/)
+      .map((value) => value.trim())
+      .filter(Boolean);
+    const result = await run(() =>
+      request<SecurityContacts>('PUT', `/tenants/${tenant.id}/security-contacts`, { body: { emails } }),
+    );
+    if (result) {
+      setSaved(result.data.emails);
+      setDraft(result.data.emails.join('\n'));
+      notice('info', t('contacts.saved'));
+    }
+  };
+
+  return (
+    <Section title={t('contacts.title')}>
+      <form onSubmit={save} className="flex flex-col gap-3" data-security-contacts>
+        <Field id="security-contacts" label={t('contacts.title')} help={t('contacts.help')}>
+          <textarea
+            id="security-contacts"
+            className="min-h-20 rounded-md border border-input bg-background px-3 py-2 text-sm"
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            disabled={saved === null}
+            rows={3}
+            spellCheck={false}
+            autoComplete="off"
+          />
+        </Field>
+        {saved !== null && saved.length === 0 ? <p className="text-sm text-muted-foreground">{t('contacts.none')}</p> : null}
+        <div>
+          <Button type="submit" disabled={busy || saved === null}>
+            {t('contacts.save')}
+          </Button>
+        </div>
+      </form>
+    </Section>
   );
 }
 

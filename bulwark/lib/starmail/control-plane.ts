@@ -60,6 +60,7 @@ const RULES: readonly RouteRule[] = [
   { pattern: ['tenants', ':id', 'scim-tokens'], methods: ['GET', 'POST'] },
   { pattern: ['tenants', ':id', 'scim-tokens', ':id'], methods: ['DELETE'] },
   { pattern: ['tenants', ':id', 'secret-notices'], methods: ['GET'] },
+  { pattern: ['tenants', ':id', 'security-contacts'], methods: ['GET', 'PUT'] },
   { pattern: ['tenants', ':id', 'webhooks', ':id'], methods: ['GET', 'PUT', 'DELETE'] },
   { pattern: ['tenants', ':id', 'webhooks', ':id', 'rotate-secret'], methods: ['POST'] },
   { pattern: ['tenants', ':id', 'webhooks', ':id', 'test'], methods: ['POST'] },

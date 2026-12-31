@@ -13,9 +13,10 @@ x-control-plane-environment: &control-plane-environment
   STARMAIL_MASTER_KEY_PREVIOUS: ${STARMAIL_MASTER_KEY_PREVIOUS:-}
   STARMAIL_DEV_ACTOR_TOKENS: ${STARMAIL_DEV_ACTOR_TOKENS:-}
   # Where the source of the AGPL components is published (GET /source;
-  # LICENSE_BOUNDARY.md, "Commercial deployment"). Set it before serving
-  # users.
-  STARMAIL_SOURCE_URL: ${STARMAIL_SOURCE_URL:-}
+  # LICENSE_BOUNDARY.md, "Commercial deployment"). StarMail is a public
+  # community project: by default its own repository. A deployment that
+  # changes the code points it at its own published copy (ideally a tag).
+  STARMAIL_SOURCE_URL: ${STARMAIL_SOURCE_URL:-https://github.com/Matheus-Matta/starmail}
   # The image of new cells; existing cells keep the image they are pinned
   # to until a cell upgrade moves them (control-plane/README.md, "Cell
   # upgrades"). STARMAIL_CELL_UPGRADE_IMAGES: further pinned images an
@@ -52,6 +53,17 @@ x-control-plane-environment: &control-plane-environment
   # The API's public base URL, for the SCIM base URL shown to tenant
   # administrators, e.g. https://api.mail.example.com. Optional.
   STARMAIL_PUBLIC_API_URL: ${STARMAIL_PUBLIC_API_URL:-}
+  # Security notices to tenant security contacts (root rotations): the SMTP
+  # relay the fleet's workers submit them to. smtp:// requires STARTTLS,
+  # smtps:// is TLS from the start; credentials never go in the URL.
+  # Unset: notices wait in the outbox (alert StarMailNotificationEmailsStuck).
+  STARMAIL_NOTIFY_SMTP_URL: ${STARMAIL_NOTIFY_SMTP_URL:-}
+  STARMAIL_NOTIFY_FROM: ${STARMAIL_NOTIFY_FROM:-}
+  STARMAIL_NOTIFY_SMTP_USERNAME: ${STARMAIL_NOTIFY_SMTP_USERNAME:-}
+  STARMAIL_NOTIFY_SMTP_PASSWORD_FILE: ${STARMAIL_NOTIFY_SMTP_PASSWORD_FILE:-}
+  # A PEM file of certificates to trust for the relay instead of the
+  # system roots (a private relay).
+  STARMAIL_NOTIFY_SMTP_CA: ${STARMAIL_NOTIFY_SMTP_CA:-}
   # Bearer token of every metrics endpoint (API /metrics, worker :9187) and
   # of the Alertmanager receiver; the development values match
   # observability/prometheus/prometheus.yml and alertmanager/alertmanager.yml.
@@ -370,7 +382,7 @@ services:
       # (edges that see private addresses: behind NAT, or in development).
       STARMAIL_EDGE_RELAY_SOURCES: ${STARMAIL_EDGE_RELAY_SOURCES:-public}
       # Named in the greetings mail clients see (AGPL source offer).
-      STARMAIL_SOURCE_URL: ${STARMAIL_SOURCE_URL:-}
+      STARMAIL_SOURCE_URL: ${STARMAIL_SOURCE_URL:-https://github.com/Matheus-Matta/starmail}
       RUST_LOG: starmail_control_plane=info
       RUST_LOG_FORMAT: json
     ports:

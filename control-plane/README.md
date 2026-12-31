@@ -26,7 +26,8 @@ key are defined in Compose and must never be used outside a local environment.
 The cells run Stalwart and the webmail runs Bulwark, both AGPL-3.0 programs
 with StarMail's changes, so their users must be offered the corresponding
 source. Build it with `scripts/source-bundle.sh <dir>`, publish it, and set
-`STARMAIL_SOURCE_URL` to that place on the API and the edges: the API
+`STARMAIL_SOURCE_URL` to that place on the API and the edges (by default,
+this public repository: https://github.com/Matheus-Matta/starmail): the API
 serves the offer at `GET /source` (public; JSON with `Accept:
 application/json`) and the edges name it in their SMTP, IMAP, submission and
 POP3 greetings. Point Bulwark's `SOURCE_CODE_URL` there too. The image
@@ -531,8 +532,60 @@ Tenants are told what to rotate:
   listed with `view_audit`, tokens with `manage_scim`. The console shows it
   as a banner above the tenant's tabs, with links to the webhook and SCIM
   tabs, until nothing is left.
-- The rotation and retirement responses, and their platform audit events,
-  report `tenantsNotified`.
+- Tenants with security contacts are e-mailed too (below). The rotation and
+  retirement responses, and their platform audit events, report
+  `tenantsNotified` and `tenantsEmailed`.
+
+A rotation has a deadline. `retireBy` in the rotation's body sets it, from
+two minutes to a year ahead; the default is 30 days. It is reported by the
+rotation, by `GET /v1/platform/keys` (`root.retireBy`) and by each tenant's
+secret notice (`rotation.retireBy`). When it passes, the fleet's worker
+retires the previous root with force, exactly as the endpoint would. A
+leaked root therefore stops being useful at the latest by the deadline,
+whether or not anyone remembers to retire it. The retirement's audit event
+says `"deadline": true`.
+
+#### Security notices by e-mail
+
+Tenant administrators (`manage_access`) set where security notices go with
+`PUT /v1/tenants/{tenantId}/security-contacts` (`{"emails": [...]}`, at
+most 10; an empty list stops them). Role bindings name OIDC subjects, not
+addresses, so this list is separate. Its audit event records counts, not
+addresses.
+
+A tenant holding secrets issued under the previous root is e-mailed:
+
+- at rotation, with what to rotate and the deadline;
+- a week before the deadline, and a day before it, if it still holds any
+  (a deadline closer than a week skips the first reminder; closer than a
+  day, both);
+- after a forced retirement, with what stopped working.
+
+Each notice is written to an outbox (`notification_emails`) in the
+transaction that decides it, once per tenant, root and stage, to the
+contacts as they are then. The fleet's workers send it through the relay in
+`STARMAIL_NOTIFY_SMTP_URL`:
+
+- `smtp://host[:587]` requires STARTTLS; `smtps://host[:465]` is TLS from
+  the start. `smtp+plain://` is refused outside development.
+- `STARMAIL_NOTIFY_FROM` (required) is the sender.
+- `STARMAIL_NOTIFY_SMTP_USERNAME` and `STARMAIL_NOTIFY_SMTP_PASSWORD_FILE`
+  are used with AUTH PLAIN, only over TLS.
+- `STARMAIL_NOTIFY_SMTP_CA` is a PEM file of certificates to trust instead
+  of the system roots.
+
+The relay's certificate is verified. A failed attempt is retried for about
+a day; a `5xx` refusal is not retried. Host-scoped workers neither read nor
+send the outbox.
+
+Without a relay, notices wait. The API's metrics report them
+(`starmail_notification_emails_pending`,
+`starmail_notification_email_oldest_pending_age_seconds`,
+`starmail_notification_emails_failed_last_day`), and the alerts
+`StarMailNotificationEmailsStuck` and `StarMailNotificationEmailsFailed`
+fire. The worker counts submissions in
+`starmail_notification_emails_total{kind,outcome}`. Notices link to the
+tenant's secret notice under `STARMAIL_PUBLIC_API_URL` when it is set.
 
 Values sealed by releases before key ids (`v1.`) stay readable with any
 configured key and are re-sealed like the others. Backups are not

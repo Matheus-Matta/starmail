@@ -955,6 +955,48 @@ paths:
                   data: { $ref: '#/components/schemas/LoginDiscovery' }
         '400': { description: 'Neither or both of `domain` and `email`, or not a domain' }
         '404': { description: No active tenant signs in with this domain }
+  /v1/tenants/{tenantId}/security-contacts:
+    get:
+      summary: The addresses StarMail e-mails security notices to
+      description: >-
+        Requires `view_audit`. Notices include a derivation-root rotation that
+        needs the tenant to rotate webhook secrets and SCIM tokens, reminders a
+        week and a day before its deadline, and the notice that they stopped
+        working.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: The contacts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/SecurityContacts' }
+    put:
+      summary: Replace the tenant's security contacts
+      description: >-
+        Requires `manage_access` (tenant administrators). Addresses are
+        lower-cased and deduplicated; at most 10. An empty list stops the
+        e-mails. The audit event records counts, not the addresses.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SecurityContacts' }
+      responses:
+        '200':
+          description: The contacts as stored
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/SecurityContacts' }
+        '400': { description: 'Not a single e-mail address (`invalid_email`), or more than 10 (`too_many_contacts`)' }
   /v1/tenants/{tenantId}/secret-notices:
     get:
       summary: Secrets the tenant must rotate after a derivation-root rotation
@@ -984,6 +1026,10 @@ paths:
                         nullable: true
                         properties:
                           rotatedAt: { type: string, format: date-time }
+                          retireBy:
+                            type: string
+                            format: date-time
+                            description: During a rotation, when the previous root is retired (with force) and what was issued under it stops working
                       counts:
                         type: object
                         properties:
@@ -1247,9 +1293,25 @@ paths:
         process loads the new root within 30 seconds. One rotation at a time.
         Each live tenant holding such secrets gets a `secrets.rotation_required`
         audit event (delivered to its webhooks) naming them, and sees them in
-        `GET /v1/tenants/{tenantId}/secret-notices`.
+        `GET /v1/tenants/{tenantId}/secret-notices`; tenants with security
+        contacts are also e-mailed, and reminded a week and a day before
+        `retireBy`. When `retireBy` passes, the fleet's worker retires the
+        previous root with force (as `POST /v1/platform/keys/root/retire`
+        with `force`).
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                retireBy:
+                  type: string
+                  format: date-time
+                  description: From 120 seconds to 365 days ahead; default 30 days
       responses:
         '200':
           description: The new and previous root ids
@@ -1263,7 +1325,10 @@ paths:
                     properties:
                       currentRootId: { type: string }
                       previousRootId: { type: string }
+                      retireBy: { type: string, format: date-time }
                       tenantsNotified: { type: integer, description: Tenants told to rotate secrets }
+                      tenantsEmailed: { type: integer, description: Of those, tenants whose security contacts were e-mailed }
+        '400': { description: '`retireBy` out of bounds (`invalid_retire_by`)' }
         '403': { description: Not a platform administrator }
         '409': { description: 'A rotation is in progress (`root_rotation_in_progress`): retire the previous root first' }
   /v1/platform/keys/root/retire:
@@ -2607,6 +2672,15 @@ components:
         role: { type: string, enum: [tenant_admin, tenant_operator, tenant_auditor] }
         durationMinutes: { type: integer, minimum: 5, maximum: 240 }
         reason: { type: string, minLength: 10, maxLength: 500, description: Shown to the tenant in its audit log }
+    SecurityContacts:
+      type: object
+      additionalProperties: false
+      required: [emails]
+      properties:
+        emails:
+          type: array
+          maxItems: 10
+          items: { type: string, format: email }
     Branding:
       type: object
       additionalProperties: false

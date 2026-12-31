@@ -60,7 +60,14 @@ export function SecretNoticesBanner({
       <p className="font-medium">{t('secretNotice.title')}</p>
       <p className="mt-1">{retired ? t('secretNotice.introRetired') : t('secretNotice.intro')}</p>
       {notices.rotation ? (
-        <p className="mt-1 text-xs text-muted-foreground">{t('secretNotice.since', { time: formatDate(notices.rotation.rotatedAt) })}</p>
+        <p className="mt-1 text-xs text-muted-foreground">
+          {t('secretNotice.since', { time: formatDate(notices.rotation.rotatedAt) })}
+          {notices.rotation.retireBy && !retired ? (
+            <span data-retire-by className="ml-1 font-medium text-foreground">
+              {t('secretNotice.deadline', { time: formatDate(notices.rotation.retireBy) })}
+            </span>
+          ) : null}
+        </p>
       ) : null}
       {listed ? (
         <ul className="mt-2 list-disc pl-5">

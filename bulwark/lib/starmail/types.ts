@@ -300,10 +300,16 @@ export interface LegalHold {
 /** Why a secret must be rotated: it works until the previous root is retired, or it already stopped. */
 export type SecretNoticeReason = 'previous_root' | 'retired_root';
 
+/** Where StarMail e-mails the tenant's security notices (`/v1/tenants/{id}/security-contacts`). */
+export interface SecurityContacts {
+  emails: string[];
+}
+
 /** What the tenant must rotate after a root rotation (`GET /v1/tenants/{id}/secret-notices`). */
 export interface SecretNotices {
   actionRequired: boolean;
-  rotation: { rotatedAt: string } | null;
+  /** `retireBy`: during a rotation, when secrets under the previous root stop working. */
+  rotation: { rotatedAt: string; retireBy?: string | null } | null;
   counts: { webhookEndpoints: number; scimTokens: number };
   /** Null when the actor may not see webhooks. */
   webhookEndpoints: Array<{ id: string; url: string; description: string | null; reason: SecretNoticeReason }> | null;

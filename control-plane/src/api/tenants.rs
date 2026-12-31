@@ -775,7 +775,7 @@ pub(super) async fn insert_job(
     Ok(id)
 }
 
-pub(super) async fn insert_audit(
+pub(crate) async fn insert_audit(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     actor: &Actor,
     tenant_id: Option<Uuid>,
