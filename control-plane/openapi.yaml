@@ -1030,6 +1030,10 @@ paths:
                             type: string
                             format: date-time
                             description: During a rotation, when the previous root is retired (with force) and what was issued under it stops working
+                          reason:
+                            type: string
+                            enum: [routine, compromise]
+                            description: '`compromise` when the previous root may have leaked: rotate at once'
                       counts:
                         type: object
                         properties:
@@ -1297,7 +1301,9 @@ paths:
         contacts are also e-mailed, and reminded a week and a day before
         `retireBy`. When `retireBy` passes, the fleet's worker retires the
         previous root with force (as `POST /v1/platform/keys/root/retire`
-        with `force`).
+        with `force`). With `reason: compromise` (the root may have leaked)
+        the deadline defaults to 24 hours and the notices and e-mails are
+        marked urgent.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1311,7 +1317,12 @@ paths:
                 retireBy:
                   type: string
                   format: date-time
-                  description: From 120 seconds to 365 days ahead; default 30 days
+                  description: From 120 seconds to 365 days ahead; default 30 days, or 24 hours with `reason` `compromise`
+                reason:
+                  type: string
+                  enum: [routine, compromise]
+                  default: routine
+                  description: Why the root is rotated; recorded, sent in `secrets.rotation_required`, and shown in the tenants' notices
       responses:
         '200':
           description: The new and previous root ids
@@ -1326,9 +1337,10 @@ paths:
                       currentRootId: { type: string }
                       previousRootId: { type: string }
                       retireBy: { type: string, format: date-time }
+                      reason: { type: string, enum: [routine, compromise] }
                       tenantsNotified: { type: integer, description: Tenants told to rotate secrets }
                       tenantsEmailed: { type: integer, description: Of those, tenants whose security contacts were e-mailed }
-        '400': { description: '`retireBy` out of bounds (`invalid_retire_by`)' }
+        '400': { description: '`retireBy` out of bounds (`invalid_retire_by`), or an unknown `reason`' }
         '403': { description: Not a platform administrator }
         '409': { description: 'A rotation is in progress (`root_rotation_in_progress`): retire the previous root first' }
   /v1/platform/keys/root/retire:

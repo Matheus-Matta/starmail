@@ -59,6 +59,11 @@ export function SecretNoticesBanner({
     >
       <p className="font-medium">{t('secretNotice.title')}</p>
       <p className="mt-1">{retired ? t('secretNotice.introRetired') : t('secretNotice.intro')}</p>
+      {notices.rotation?.reason === 'compromise' && !retired ? (
+        <p data-compromise className="mt-1 font-medium text-destructive">
+          {t('secretNotice.compromise')}
+        </p>
+      ) : null}
       {notices.rotation ? (
         <p className="mt-1 text-xs text-muted-foreground">
           {t('secretNotice.since', { time: formatDate(notices.rotation.rotatedAt) })}

@@ -148,9 +148,17 @@ SEV1. The master key or the database plus key material may have leaked.
 1. Rotate the master key, then the derivation root (control-plane README).
    The worker re-seals every stored secret within minutes.
    `GET $API/v1/platform/keys` shows progress.
-2. Tenants rotate their webhook secrets and replace their SCIM tokens. Tell
-   them, then retire the old root when the dependents are gone
-   (`POST $API/v1/platform/keys/root/retire`).
+   Rotate the root as a compromise:
+   `POST $API/v1/platform/keys/root/rotate` with `{"reason": "compromise"}`.
+   The old root is then retired with force after 24 hours (set
+   `retireBy` for less). Tenants' notices, events and e-mails are marked
+   urgent.
+2. Tenants rotate their webhook secrets and replace their SCIM tokens. Their
+   security contacts are e-mailed; tell the others directly. Retire the old
+   root as soon as the dependents are gone
+   (`POST $API/v1/platform/keys/root/retire`), or with `force` once the
+   exposure outweighs breaking their integrations. The deadline retires it
+   regardless.
 3. Rotate every cell's credentials (`rotate-credentials` per tenant), since
    cell administrator passwords were sealed under the old key.
 4. Backups taken before the rotation stay restorable (their data keys are

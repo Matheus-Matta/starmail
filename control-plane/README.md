@@ -545,6 +545,19 @@ leaked root therefore stops being useful at the latest by the deadline,
 whether or not anyone remembers to retire it. The retirement's audit event
 says `"deadline": true`.
 
+When the root may have leaked, rotate with `{"reason": "compromise"}`:
+
+- the deadline defaults to 24 hours (`retireBy` can still set it, down to
+  two minutes);
+- the reason is recorded with the previous root and reported by the
+  rotation, `GET /v1/platform/keys` (`root.reason`), each tenant's notice
+  (`rotation.reason`) and the `secrets.rotation_required` event;
+- the e-mails' subjects start `[StarMail] URGENT` and say the key may have
+  been exposed, and the console's banner says to rotate now.
+
+A window of a day or less sends no reminders. Retiring by hand earlier
+(`force`) is still possible.
+
 #### Security notices by e-mail
 
 Tenant administrators (`manage_access`) set where security notices go with
@@ -557,8 +570,8 @@ A tenant holding secrets issued under the previous root is e-mailed:
 
 - at rotation, with what to rotate and the deadline;
 - a week before the deadline, and a day before it, if it still holds any
-  (a deadline closer than a week skips the first reminder; closer than a
-  day, both);
+  (each reminder needs a window of at least twice its lead time: under
+  two weeks skips the first, under two days both);
 - after a forced retirement, with what stopped working.
 
 Each notice is written to an outbox (`notification_emails`) in the

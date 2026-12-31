@@ -9644,6 +9644,71 @@ async fn a_rotation_deadline_retires_the_root_and_emails_contacts() {
         metrics.contains("starmail_notification_emails_pending 3"),
         "{metrics}"
     );
+
+    // A root that may have leaked: rotated with `reason: compromise`, a day
+    // to act, and the notices say so.
+    let (status, body) = h
+        .admin(
+            "POST",
+            &format!("/v1/tenants/{acme}/scim-tokens"),
+            Some("deadline-scim-a2"),
+            Some(json!({"description": "IdP", "expiresInDays": 30})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, _) = h
+        .admin(
+            "POST",
+            "/v1/platform/keys/root/rotate",
+            Some("deadline-bad-reason"),
+            Some(json!({"reason": "boredom"})),
+        )
+        .await;
+    assert!(status.is_client_error(), "{status}");
+    let (status, rotated) = h
+        .admin(
+            "POST",
+            "/v1/platform/keys/root/rotate",
+            Some("deadline-compromise"),
+            Some(json!({"reason": "compromise"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    assert_eq!(rotated["data"]["reason"], "compromise");
+    assert_eq!(rotated["data"]["tenantsEmailed"], 1, "{rotated}");
+    let retire_by: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(rotated["data"]["retireBy"].clone()).unwrap();
+    let minutes = (retire_by - chrono::Utc::now()).num_minutes();
+    assert!((23 * 60..=24 * 60).contains(&minutes), "{minutes}");
+    let mails = outbox(acme.clone()).await;
+    let urgent = mails.last().unwrap();
+    assert_eq!(urgent.0, "secrets.rotation_required");
+    assert!(
+        urgent.3.starts_with("[StarMail] URGENT deadline-acme:"),
+        "{}",
+        urgent.3
+    );
+    assert!(urgent.4.contains("may have been exposed"), "{}", urgent.4);
+    let (_, body) = secret_notices(&h, ACME_ADMIN, &acme).await;
+    assert_eq!(body["data"]["rotation"]["reason"], "compromise", "{body}");
+    let (_, keys_body) = h.admin("GET", "/v1/platform/keys", None, None).await;
+    assert_eq!(keys_body["data"]["root"]["reason"], "compromise");
+    let event: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events WHERE tenant_id = $1::uuid
+         AND action = 'secrets.rotation_required' ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&acme)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(event["reason"], "compromise", "{event}");
+    // A day's window: no weekly or day-before reminder.
+    assert_eq!(
+        queue_root_reminders(&h.pool, &h.secrets, None)
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 /// R10: a host-scoped worker connects with its host's own database role.

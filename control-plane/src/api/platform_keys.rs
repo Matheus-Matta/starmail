@@ -17,7 +17,7 @@ use crate::{
     crypto::SecretBox,
     error::ApiError,
     idempotency::Key,
-    keys::{self, RootRotationError},
+    keys::{self, RootRotationError, RotationReason},
     notify::{self, RootNotice, RootStage},
     rbac,
 };
@@ -25,6 +25,8 @@ use crate::{
 /// How long tenants have to rotate after a root rotation, unless the
 /// request sets `retireBy`.
 pub const DEFAULT_RETIRE_AFTER_DAYS: i64 = 30;
+/// The default when the root may have leaked (`reason: compromise`).
+pub const COMPROMISE_RETIRE_AFTER_HOURS: i64 = 24;
 /// The furthest `retireBy` may be.
 pub const MAX_RETIRE_AFTER_DAYS: i64 = 365;
 
@@ -70,6 +72,7 @@ async fn notify_tenants(
     extra: Value,
     stage: RootStage,
     retire_by: Option<DateTime<Utc>>,
+    reason: RotationReason,
     api_url: Option<&str>,
 ) -> Result<(usize, usize), ApiError> {
     let tenants = keys::secrets_under(&mut **tx, root_id).await?;
@@ -98,7 +101,7 @@ async fn notify_tenants(
             metadata,
         )
         .await?;
-        if queue_root_notice(tx, tenant, stage, root_id, retire_by, api_url).await? {
+        if queue_root_notice(tx, tenant, stage, root_id, retire_by, reason, api_url).await? {
             emailed += 1;
         }
     }
@@ -113,6 +116,7 @@ async fn queue_root_notice(
     stage: RootStage,
     root_id: &str,
     retire_by: Option<DateTime<Utc>>,
+    reason: RotationReason,
     api_url: Option<&str>,
 ) -> Result<bool, ApiError> {
     let Some((slug, display_name)) = sqlx::query_as::<_, (String, String)>(
@@ -131,6 +135,7 @@ async fn queue_root_notice(
         display_name: &display_name,
         root_id,
         retire_by,
+        urgent: reason == RotationReason::Compromise,
         webhook_endpoints: tenant.webhook_endpoints.len(),
         scim_tokens: tenant.scim_tokens.len(),
         api_url,
@@ -161,9 +166,22 @@ pub async fn queue_root_reminders(
     let Some(stage) = RootStage::reminder(retire_by - rotated_at, retire_by - now) else {
         return Ok(0);
     };
+    let reason = keys::root_rotation_reason(&mut *tx)
+        .await?
+        .unwrap_or_default();
     let mut queued = 0;
     for tenant in keys::secrets_under(&mut *tx, &previous).await? {
-        if queue_root_notice(&mut tx, &tenant, stage, &previous, Some(retire_by), api_url).await? {
+        if queue_root_notice(
+            &mut tx,
+            &tenant,
+            stage,
+            &previous,
+            Some(retire_by),
+            reason,
+            api_url,
+        )
+        .await?
+        {
             queued += 1;
         }
     }
@@ -247,6 +265,7 @@ async fn retire(
         json!({"retiredRootId": retired_id}),
         RootStage::Invalidated,
         None,
+        RotationReason::Routine,
         api_url,
     )
     .await?;
@@ -311,16 +330,25 @@ struct RotateRequest {
     /// retired before: from two minutes to a year ahead (default 30 days).
     #[serde(default)]
     retire_by: Option<DateTime<Utc>>,
+    /// `compromise` when the root may have leaked: the deadline defaults to
+    /// a day and the notices are marked urgent. Default `routine`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<RotationReason>,
 }
 
 /// The rotation's deadline: `requested`, or the default, within bounds.
 fn retire_by(
     requested: Option<DateTime<Utc>>,
+    reason: RotationReason,
     now: DateTime<Utc>,
 ) -> Result<DateTime<Utc>, ApiError> {
     let earliest = now + chrono::Duration::seconds(keys::ROOT_SETTLE.as_secs() as i64);
     let latest = now + chrono::Duration::days(MAX_RETIRE_AFTER_DAYS);
-    let at = requested.unwrap_or(now + chrono::Duration::days(DEFAULT_RETIRE_AFTER_DAYS));
+    let default = match reason {
+        RotationReason::Routine => chrono::Duration::days(DEFAULT_RETIRE_AFTER_DAYS),
+        RotationReason::Compromise => chrono::Duration::hours(COMPROMISE_RETIRE_AFTER_HOURS),
+    };
+    let at = requested.unwrap_or(now + default);
     if at < earliest || at > latest {
         return Err(ApiError::bad_request(
             "invalid_retire_by",
@@ -342,7 +370,7 @@ async fn rotate_root(
     rbac::require_platform_admin(&actor)?;
     let request = body.map(|Json(request)| request).unwrap_or_default();
     // A request without a body keeps the key it always had.
-    let fingerprint = if request.retire_by.is_some() {
+    let fingerprint = if request.retire_by.is_some() || request.reason.is_some() {
         serde_json::to_value(&request).map_err(ApiError::internal)?
     } else {
         json!({})
@@ -358,8 +386,9 @@ async fn rotate_root(
         tx.commit().await?;
         return Ok((cached.status, Json(cached.body)));
     }
-    let deadline = retire_by(request.retire_by, Utc::now())?;
-    let (root, previous) = keys::rotate_root(&mut tx, &state.secrets, deadline)
+    let reason = request.reason.unwrap_or_default();
+    let deadline = retire_by(request.retire_by, reason, Utc::now())?;
+    let (root, previous) = keys::rotate_root(&mut tx, &state.secrets, deadline, reason)
         .await
         .map_err(rotation_error)?;
     let root_id = crate::crypto::root_id(&root);
@@ -369,9 +398,10 @@ async fn rotate_root(
         &actor,
         ROTATION_REQUIRED,
         &previous_id,
-        json!({"rotatedRootId": previous_id, "currentRootId": root_id}),
+        json!({"rotatedRootId": previous_id, "currentRootId": root_id, "reason": reason}),
         RootStage::Rotated,
         Some(deadline),
+        reason,
         state.public_api_url.as_deref(),
     )
     .await?;
@@ -385,6 +415,7 @@ async fn rotate_root(
         json!({
             "previousRootId": previous_id,
             "retireBy": deadline,
+            "reason": reason,
             "tenantsNotified": notified,
             "tenantsEmailed": emailed,
         }),
@@ -394,6 +425,7 @@ async fn rotate_root(
         "currentRootId": root_id,
         "previousRootId": previous_id,
         "retireBy": deadline,
+        "reason": reason,
         "tenantsNotified": notified,
         "tenantsEmailed": emailed,
     }});

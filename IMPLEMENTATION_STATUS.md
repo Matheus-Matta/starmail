@@ -3240,3 +3240,31 @@ Validation:
       arrives.
   - The checks now expect both. The worker's log of the retirement no
     longer quotes the root id twice.
+
+## R3: rotation after a known leak (2026-12-31)
+
+- `POST /v1/platform/keys/root/rotate` accepts `reason`: `routine`
+  (default) or `compromise`, stored beside the previous root
+  (migration `0030`).
+  - With `compromise` the deadline defaults to 24 hours. `retireBy` still
+    overrides it, down to two minutes.
+  - The reason is in the response, `GET /v1/platform/keys`
+    (`root.reason`), the tenants' notices (`rotation.reason`), the
+    `secrets.rotation_required` event and the platform audit.
+  - E-mails start `[StarMail] URGENT` and say the key may have been
+    exposed; the console banner says to rotate now. A notice sent after
+    retirement is never marked urgent.
+- The incident runbook for a compromised root now rotates with
+  `reason: compromise`. The THREAT_MODEL R3 next step is now an accepted
+  trade-off: the deadline is the operator's call per incident.
+- Bug found by the new test: a one-day window measures a few milliseconds
+  over a day (the transaction's `now()` comes first), so the day-before
+  reminder went out right after the rotation's own e-mail. A reminder now
+  needs a window of at least twice its lead time (two weeks, two days).
+- Validation:
+  - unit tests 171 + 1;
+  - integration 31/31 (30 in the full run, then the fixed test alone);
+  - clippy, runbook check and licence gate clean;
+  - Bulwark: `tsc`, `vitest` 47/47, `eslint`.
+  - No live run of this step: it changes no transport, and the
+    integration test drives the same handlers against real Postgres.

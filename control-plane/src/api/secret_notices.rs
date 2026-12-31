@@ -114,7 +114,11 @@ async fn notices(
     Ok(Json(json!({"data": {
         "actionRequired": action_required,
         "rotation": match (rotated_at, previous.is_some()) {
-            (Some(at), true) => json!({"rotatedAt": at, "retireBy": keys::root_retire_by(&state.pool).await?}),
+            (Some(at), true) => json!({
+                "rotatedAt": at,
+                "retireBy": keys::root_retire_by(&state.pool).await?,
+                "reason": keys::root_rotation_reason(&state.pool).await?.unwrap_or_default(),
+            }),
             (Some(at), false) => json!({"rotatedAt": at}),
             (None, _) => Value::Null,
         },

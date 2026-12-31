@@ -716,9 +716,12 @@ impl RootStage {
     pub fn reminder(window: chrono::Duration, left: chrono::Duration) -> Option<Self> {
         let day = chrono::Duration::days(1);
         let week = chrono::Duration::days(7);
-        if left <= day && window > day {
+        // A reminder is sent only if the window is at least twice its lead
+        // time, so it never lands right after the rotation's own notice (a
+        // one-day window is a few milliseconds longer than a day).
+        if left <= day && window >= day * 2 {
             Some(Self::DayLeft)
-        } else if left <= week && left > day && window > week {
+        } else if left <= week && left > day && window >= week * 2 {
             Some(Self::WeekLeft)
         } else {
             None
@@ -734,6 +737,8 @@ pub struct RootNotice<'a> {
     pub display_name: &'a str,
     pub root_id: &'a str,
     pub retire_by: Option<DateTime<Utc>>,
+    /// The root may have leaked: the notice says so and asks for haste.
+    pub urgent: bool,
     pub webhook_endpoints: usize,
     pub scim_tokens: usize,
     /// The API's public URL, for an absolute link to the notice.
@@ -745,17 +750,25 @@ impl RootNotice<'_> {
         let deadline = self
             .retire_by
             .map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string());
+        // Only a rotation still running can be urgent: once retired, there
+        // is nothing left to hurry.
+        let urgent = self.urgent && self.stage != RootStage::Invalidated;
+        let prefix = if urgent {
+            "[StarMail] URGENT"
+        } else {
+            "[StarMail]"
+        };
         let subject = match (self.stage, &deadline) {
             (RootStage::Invalidated, _) => format!(
-                "[StarMail] {}: webhook secrets or SCIM tokens stopped working",
+                "{prefix} {}: webhook secrets or SCIM tokens stopped working",
                 self.slug
             ),
             (_, Some(deadline)) => format!(
-                "[StarMail] {}: rotate webhook secrets and SCIM tokens by {deadline}",
+                "{prefix} {}: rotate webhook secrets and SCIM tokens by {deadline}",
                 self.slug
             ),
             (_, None) => format!(
-                "[StarMail] {}: rotate webhook secrets and SCIM tokens",
+                "{prefix} {}: rotate webhook secrets and SCIM tokens",
                 self.slug
             ),
         };
@@ -799,6 +812,14 @@ impl RootNotice<'_> {
                     );
                 }
                 body.push_str(&what);
+                if urgent {
+                    body.push_str(
+                        "\nThe previous key may have been exposed. Until these secrets \
+                         are rotated, someone holding it could forge webhook signatures \
+                         from StarMail and SCIM tokens of your tenant. Rotate them as \
+                         soon as you can.\n",
+                    );
+                }
                 match &deadline {
                     Some(deadline) => body.push_str(&format!(
                         "\nThey keep working until {deadline}. After that the previous key \
@@ -961,14 +982,19 @@ mod tests {
             RootStage::reminder(days(30), hours(23)),
             Some(RootStage::DayLeft)
         );
-        // A rotation that left less than a week skips the weekly reminder.
+        // A rotation that left less than two weeks skips the weekly reminder.
         assert_eq!(RootStage::reminder(days(3), days(2)), None);
+        assert_eq!(RootStage::reminder(days(10), days(6)), None);
         assert_eq!(
             RootStage::reminder(days(3), hours(20)),
             Some(RootStage::DayLeft)
         );
-        // ... and less than a day, both.
+        // ... and less than two days, both: not even a day and a moment
+        // (the compromise default, measured from the transaction's start).
         assert_eq!(RootStage::reminder(hours(12), hours(1)), None);
+        let compromise = hours(24) + chrono::Duration::milliseconds(5);
+        assert_eq!(RootStage::reminder(compromise, hours(24)), None);
+        assert_eq!(RootStage::reminder(compromise, hours(2)), None);
     }
 
     #[test]
@@ -981,11 +1007,17 @@ mod tests {
             display_name: "Acme Ltda",
             root_id: "r0",
             retire_by: Some("2027-01-30T12:00:00Z".parse().unwrap()),
+            urgent: false,
             webhook_endpoints: 2,
             scim_tokens: 1,
             api_url: Some("https://api.starmail.test/"),
+        };
+        let urgent = RootNotice {
+            urgent: true,
+            ..notice
         }
         .notice();
+        let notice = notice.notice();
         assert_eq!(notice.kind, "secrets.rotation_required");
         assert_eq!(notice.dedupe_key, format!("root:r0:{tenant}:rotated"));
         assert!(
@@ -993,6 +1025,16 @@ mod tests {
             "{}",
             notice.subject
         );
+        assert!(notice.subject.starts_with("[StarMail] acme:"));
+        assert!(!notice.body.contains("exposed"));
+        assert!(
+            urgent.subject.starts_with("[StarMail] URGENT acme:"),
+            "{}",
+            urgent.subject
+        );
+        assert!(urgent.body.contains("may have been exposed"));
+        // The same notice, so the same dedupe key: urgency does not resend.
+        assert_eq!(urgent.dedupe_key, notice.dedupe_key);
         assert!(notice.body.contains("webhook endpoints: 2"));
         assert!(notice.body.contains("SCIM tokens: 1"));
         assert!(notice.body.contains(&format!(
@@ -1001,6 +1043,7 @@ mod tests {
         let gone = RootNotice {
             stage: RootStage::Invalidated,
             retire_by: None,
+            urgent: true,
             api_url: None,
             tenant_id: tenant,
             slug: "acme",
@@ -1012,6 +1055,8 @@ mod tests {
         .notice();
         assert_eq!(gone.kind, "secrets.invalidated");
         assert!(gone.body.contains("no longer work"));
+        // Retired: nothing left to hurry.
+        assert!(!gone.subject.contains("URGENT") && !gone.body.contains("exposed"));
     }
 
     /// A relay speaking just enough SMTP: STARTTLS with a certificate from

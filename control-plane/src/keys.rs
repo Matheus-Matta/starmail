@@ -45,7 +45,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tracing::{error, info};
 use uuid::Uuid;
@@ -400,6 +400,7 @@ pub async fn rotate_root(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     secrets: &SecretBox,
     retire_by: DateTime<Utc>,
+    reason: RotationReason,
 ) -> Result<([u8; 32], [u8; 32]), RootRotationError> {
     lock_roots(tx).await?;
     let stored = read_roots(&mut **tx, secrets).await?;
@@ -408,12 +409,16 @@ pub async fn rotate_root(
     }
     let mut root = [0_u8; 32];
     getrandom::fill(&mut root).map_err(|_| CryptoError::Random)?;
-    sqlx::query("INSERT INTO platform_secrets (purpose, sealed, retire_by) VALUES ($1, $2, $3)")
-        .bind(PREVIOUS_ROOT_PURPOSE)
-        .bind(secrets.seal(Uuid::nil(), PREVIOUS_ROOT_PURPOSE, &stored.current)?)
-        .bind(retire_by)
-        .execute(&mut **tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO platform_secrets (purpose, sealed, retire_by, rotation_reason)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(PREVIOUS_ROOT_PURPOSE)
+    .bind(secrets.seal(Uuid::nil(), PREVIOUS_ROOT_PURPOSE, &stored.current)?)
+    .bind(retire_by)
+    .bind(reason.as_str())
+    .execute(&mut **tx)
+    .await?;
     sqlx::query(
         "UPDATE platform_secrets SET sealed = $2, created_at = now(), resealed_at = NULL
          WHERE purpose = $1",
@@ -537,6 +542,50 @@ pub struct RootStatus {
     pub previous_root_retirable: bool,
     /// When the fleet's worker retires the previous root, with force.
     pub retire_by: Option<DateTime<Utc>>,
+    /// Why the root was rotated, during a rotation.
+    pub reason: Option<RotationReason>,
+}
+
+/// Why a derivation root was rotated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RotationReason {
+    /// Scheduled hygiene: tenants have weeks to rotate.
+    #[default]
+    Routine,
+    /// The root may have leaked: a short deadline, and urgent notices.
+    Compromise,
+}
+
+impl RotationReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Routine => "routine",
+            Self::Compromise => "compromise",
+        }
+    }
+
+    /// Rows written before reasons were recorded count as routine.
+    fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("compromise") => Self::Compromise,
+            _ => Self::Routine,
+        }
+    }
+}
+
+/// Why the previous root was rotated, during a rotation.
+pub async fn root_rotation_reason<'e, E>(executor: E) -> Result<Option<RotationReason>, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    Ok(sqlx::query_scalar::<_, Option<String>>(
+        "SELECT rotation_reason FROM platform_secrets WHERE purpose = $1",
+    )
+    .bind(PREVIOUS_ROOT_PURPOSE)
+    .fetch_optional(executor)
+    .await?
+    .map(|reason| RotationReason::parse(reason.as_deref())))
 }
 
 /// When the previous root is due to be retired, during a rotation. Needs no
@@ -575,6 +624,7 @@ pub async fn root_status(pool: &PgPool, secrets: &SecretBox) -> Result<RootStatu
         rotated_at: stored.rotated_at,
         dependents,
         retire_by: root_retire_by(pool).await?,
+        reason: root_rotation_reason(pool).await?,
     })
 }
 
