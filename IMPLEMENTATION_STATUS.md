@@ -3341,9 +3341,22 @@ Validation:
   - naming a DPO;
   - container log retention (at least 6 months for access records under
     the Marco Civil);
-  - `NO_THIRD_PARTY_TRAFFIC=true` and `LOGIN_PRIVACY_POLICY_URL` on the
-    webmail. The code default was not flipped: it changes 17 outbound
-    paths and their tests, so it waits for a test run.
+  - `LOGIN_PRIVACY_POLICY_URL` on the webmail.
+- Webmail privacy by default:
+  - The StarMail Webmail image (`bulwark/Dockerfile`) sets
+    `NO_THIRD_PARTY_TRAFFIC=true`. `NO_THIRD_PARTY_TRAFFIC=false` turns
+    third-party traffic back on.
+  - The image labels name StarMail Webmail, credit Bulwark and point at
+    this repository.
+  - The code default was not flipped: that changes 17 outbound paths and
+    their tests, so it waits for a test run.
+  - A `webmail` service in `compose.control-plane.yml` (profile `webmail`)
+    builds `./bulwark`. It passes on:
+    - the privacy notice (`STARMAIL_PRIVACY_POLICY_URL` as
+      `LOGIN_PRIVACY_POLICY_URL`);
+    - the source offer (`SOURCE_CODE_URL`);
+    - the control-plane URL and the console OIDC settings.
+    It needs `STARMAIL_WEBMAIL_SESSION_SECRET`.
 - Tests written, not run (at the user's request):
   - the integration test `personal_data_is_published_reported_and_pruned`;
   - unit tests for retention and notice parsing and the report's hash;

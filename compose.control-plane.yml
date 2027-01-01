@@ -496,6 +496,39 @@ services:
       dockerfile: Dockerfile
     command: ["--help"]
 
+  # StarMail Webmail and the administration console (modified Bulwark, see
+  # bulwark/NOTICE). Opt-in: `--profile webmail`, with STARMAIL_WEBMAIL_SESSION_SECRET
+  # set to at least 32 random characters. Privacy by default (LGPD.md, section 5):
+  # no third-party traffic unless NO_THIRD_PARTY_TRAFFIC=false, and the login page
+  # links the provider's privacy notice. SOURCE_CODE_URL is the AGPL section 13
+  # offer for the webmail's modified source.
+  webmail:
+    profiles: ["webmail"]
+    image: starmail/webmail:dev
+    build:
+      context: ./bulwark
+    environment:
+      SESSION_SECRET: ${STARMAIL_WEBMAIL_SESSION_SECRET:-}
+      JMAP_SERVER_URL: ${STARMAIL_WEBMAIL_JMAP_URL:-}
+      NO_THIRD_PARTY_TRAFFIC: ${NO_THIRD_PARTY_TRAFFIC:-true}
+      LOGIN_PRIVACY_POLICY_URL: ${STARMAIL_PRIVACY_POLICY_URL:-}
+      SOURCE_CODE_URL: ${STARMAIL_SOURCE_URL:-https://github.com/Matheus-Matta/starmail}/tree/main/bulwark
+      STARMAIL_CONTROL_PLANE_URL: http://control-plane-api:8088
+      STARMAIL_CONSOLE_PUBLIC_URL: ${STARMAIL_CONSOLE_PUBLIC_URL:-http://127.0.0.1:3000}
+      STARMAIL_CONSOLE_OIDC_ISSUER: ${STARMAIL_CONSOLE_OIDC_ISSUER:-}
+      STARMAIL_CONSOLE_OIDC_CLIENT_ID: ${STARMAIL_CONSOLE_OIDC_CLIENT_ID:-}
+      STARMAIL_CONSOLE_OIDC_CLIENT_SECRET: ${STARMAIL_CONSOLE_OIDC_CLIENT_SECRET:-}
+      STARMAIL_CONSOLE_OIDC_AUDIENCE: ${STARMAIL_CONSOLE_OIDC_AUDIENCE:-}
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - starmail-webmail-data:/app/data
+    depends_on:
+      control-plane-api:
+        condition: service_healthy
+    # The image's own HEALTHCHECK (healthcheck.mjs) applies.
+    restart: unless-stopped
+
 networks:
   # Worker to docker-proxy only; internal, no route out.
   docker-control:
@@ -510,3 +543,4 @@ volumes:
   starmail-prometheus-data:
   starmail-alertmanager-data:
   starmail-grafana-data:
+  starmail-webmail-data:

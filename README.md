@@ -122,6 +122,12 @@ Stalwart product (Bulwark's licence, mobile and desktop apps, push relay,
 telemetry, version requirements, administration screens) keep their names.
 Bulwark's credit stays in Settings > About and in `bulwark/NOTICE`.
 
+To run the webmail and console next to the control plane, start
+`docker compose -f compose.control-plane.yml --profile webmail up` with
+`STARMAIL_WEBMAIL_SESSION_SECRET` set to at least 32 random characters. It
+listens on `127.0.0.1:3000`. The image sends nothing to third parties by
+default (`NO_THIRD_PARTY_TRAFFIC=true`; see [LGPD.md](LGPD.md), section 5).
+
 ## Documents
 
 - [Implementation plan](IMPLEMENTATION_PLAN.md)

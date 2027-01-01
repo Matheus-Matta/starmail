@@ -119,8 +119,11 @@ As medidas técnicas estão detalhadas em
 - trilha de auditoria assinada e encadeada, arquivada com Object Lock;
 - limites de requisição e alertas.
 
-Privacidade por padrão no webmail: configure o webmail com
-`NO_THIRD_PARTY_TRAFFIC=true`. Com isso ficam desligados:
+Privacidade por padrão no webmail: a imagem do StarMail Webmail
+(`bulwark/Dockerfile`) já vem com `NO_THIRD_PARTY_TRAFFIC=true`, e o
+serviço `webmail` do `compose.control-plane.yml` (perfil `webmail`) mantém
+esse valor. Só quem definir `NO_THIRD_PARTY_TRAFFIC=false` liga de novo.
+Com o valor padrão ficam desligados:
 
 - a telemetria e a verificação de versão;
 - o relay público de push e o diretório de extensões;
@@ -128,7 +131,8 @@ Privacidade por padrão no webmail: configure o webmail com
 
 São serviços do projeto Bulwark, fora do Brasil, e desligá-los evita
 transferência internacional sem necessidade. Configure também
-`LOGIN_PRIVACY_POLICY_URL` com o endereço do aviso de privacidade.
+`LOGIN_PRIVACY_POLICY_URL` com o endereço do aviso de privacidade. No
+compose, esse valor vem de `STARMAIL_PRIVACY_POLICY_URL`.
 
 ## 6. Encarregado (art. 41)
 
@@ -183,7 +187,8 @@ O procedimento está em [INCIDENT_RESPONSE.md](INCIDENT_RESPONSE.md), seção
 - [ ] Retenções revisadas (`STARMAIL_*_RETENTION_DAYS`) e retenção dos logs
       dos contêineres configurada (mínimo de 6 meses para registros de
       acesso, Marco Civil).
-- [ ] Webmail com `NO_THIRD_PARTY_TRAFFIC=true` e `LOGIN_PRIVACY_POLICY_URL`.
+- [ ] Webmail sem `NO_THIRD_PARTY_TRAFFIC=false` (o padrão da imagem é
+      `true`) e com `LOGIN_PRIVACY_POLICY_URL` definido.
 - [ ] Suboperadores listados; região dos dados escolhida; cláusulas de
       transferência, se houver.
 - [ ] Procedimento de incidente ensaiado; contatos da ANPD à mão.

@@ -81,16 +81,25 @@ COPY --from=bundle /sourcemaps /
 
 FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS runner
 
-LABEL org.opencontainers.image.title="Bulwark Webmail"
-LABEL org.opencontainers.image.description="Modern webmail client built with Next.js and the JMAP protocol"
-LABEL org.opencontainers.image.source="https://github.com/bulwarkmail/webmail"
-LABEL org.opencontainers.image.url="https://github.com/bulwarkmail/webmail"
+# StarMail's build of a modified Bulwark Webmail (see NOTICE): its labels
+# name the StarMail project, which publishes this source, and credit the
+# original in the description.
+LABEL org.opencontainers.image.title="StarMail Webmail"
+LABEL org.opencontainers.image.description="StarMail's webmail and administration console, based on Bulwark Webmail (https://github.com/bulwarkmail/webmail)"
+LABEL org.opencontainers.image.source="https://github.com/Matheus-Matta/starmail"
+LABEL org.opencontainers.image.url="https://github.com/Matheus-Matta/starmail"
 LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
-LABEL org.opencontainers.image.vendor="rbm.systems"
+LABEL org.opencontainers.image.vendor="StarMail project"
 
 WORKDIR /app
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
+# Privacy by default (LGPD art. 46 § 2, see LGPD.md): no built-in outside
+# service is contacted (telemetry, version check, push relay, extension
+# directory, sender favicons, maps links, WKD). An env "on" can't be
+# switched off from the admin panel; a deployment that wants them sets
+# NO_THIRD_PARTY_TRAFFIC=false and then decides in the admin panel.
+ENV NO_THIRD_PARTY_TRAFFIC=true
 RUN apk upgrade --no-cache && \
     npm uninstall -g npm && \
     rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npx && \
