@@ -101,6 +101,19 @@ The first build downloads and compiles a large Rust dependency graph. Docker
 remains the preferred runtime for integration tests and reproducible Linux
 artifacts.
 
+## Licence
+
+StarMail is free software under the GNU Affero General Public License,
+version 3 only ([LICENSE](LICENSE), SPDX `AGPL-3.0-only`). It builds on
+other people's AGPL work: the Stalwart mail server (in `stalwart/`, with its
+`LicenseRef-SEL` code removed) and the Bulwark webmail (modified in
+`bulwark/`). Their copyright and
+licence notices stay with their code, and
+[control-plane/THIRD_PARTY_NOTICES.md](control-plane/THIRD_PARTY_NOTICES.md)
+lists the control plane's dependencies. Anyone who offers a modified StarMail
+over a network must offer its source to its users (AGPL section 13; see
+`STARMAIL_SOURCE_URL` in [LICENSE_BOUNDARY.md](LICENSE_BOUNDARY.md)).
+
 ## Documents
 
 - [Implementation plan](IMPLEMENTATION_PLAN.md)

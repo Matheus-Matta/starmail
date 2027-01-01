@@ -64,7 +64,7 @@ What each part is:
 | --- | --- | --- |
 | Stalwart (tenant cells), `stalwart/` | AGPL-3.0-only, modified (the SEL code removed, `enterprise` not built) | Offer its corresponding source to every user who reaches a cell over the network. Never ship or enable code under `LicenseRef-SEL`; buy a Stalwart Enterprise licence instead if an enterprise feature is ever needed. |
 | Bulwark (webmail and the StarMail administration screens), `bulwark/` | AGPL-3.0-only, modified | Offer its corresponding source the same way, and keep its copyright and licence notices. The administration screens built into it are part of that modified Bulwark and are offered with it. |
-| Control plane, edge, relay, cellcrypt, netguard, docker proxy, `control-plane/` | StarMail's own code | May stay proprietary: it links no Stalwart or Bulwark code and talks to the cells only over their HTTP, JMAP and mail protocols (licence gate, checks 4 and 5). Its image ships the notices of its dependencies (`THIRD_PARTY_NOTICES.md`). |
+| Control plane, edge, relay, cellcrypt, netguard, docker proxy, `control-plane/` | StarMail's own code, AGPL-3.0-only (root `LICENSE`, since 2027-01-01) | Offer its source with the rest. It links no Stalwart or Bulwark code and talks to the cells only over their HTTP, JMAP and mail protocols (licence gate, checks 4 and 5), so its licence is StarMail's choice, not inherited. Its image ships the notices of its dependencies (`THIRD_PARTY_NOTICES.md`). |
 | Observability stack | Upstream images, unmodified | Nothing beyond the upstream licences. |
 
 The source offer (AGPL section 13), set up for each deployment:
@@ -100,7 +100,12 @@ control-plane/THIRD_PARTY_NOTICES.md`). Bulwark's own npm dependencies are
 part of an AGPL program and need only be compatible with it.
 
 Names: "Stalwart" and "Bulwark" are their authors' names; StarMail is sold
-under its own name and does not present itself as either product.
+under its own name and does not present itself as either product. Its
+screens and user documentation say "StarMail" (the webmail is "StarMail
+Webmail", the cells' server "the mail server"). Credit and licences stay
+where the AGPL puts them: each project's copyright and licence files, the
+modified files' notices, `THIRD_PARTY_NOTICES.md`, the source offer, and
+Settings > About.
 
 ## Third-party services
 
