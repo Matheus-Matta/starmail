@@ -64,6 +64,20 @@ x-control-plane-environment: &control-plane-environment
   # A PEM file of certificates to trust for the relay instead of the
   # system roots (a private relay).
   STARMAIL_NOTIFY_SMTP_CA: ${STARMAIL_NOTIFY_SMTP_CA:-}
+  # LGPD (LGPD.md). Who answers for personal data, published at GET /privacy:
+  # the operator's legal name, the DPO ("encarregado", art. 41) and the
+  # privacy notice. The API warns at start-up without a DPO e-mail.
+  STARMAIL_PRIVACY_CONTROLLER: ${STARMAIL_PRIVACY_CONTROLLER:-}
+  STARMAIL_DPO_NAME: ${STARMAIL_DPO_NAME:-}
+  STARMAIL_DPO_EMAIL: ${STARMAIL_DPO_EMAIL:-}
+  STARMAIL_PRIVACY_POLICY_URL: ${STARMAIL_PRIVACY_POLICY_URL:-}
+  # Days records holding personal data are kept: idempotency records (their
+  # cached responses), sent or failed notice e-mails, and audit events in
+  # the database (unset: kept; with the audit archive, only events already
+  # archived and verified leave, and the archive keeps its own retention).
+  STARMAIL_IDEMPOTENCY_RETENTION_DAYS: ${STARMAIL_IDEMPOTENCY_RETENTION_DAYS:-7}
+  STARMAIL_NOTICE_RETENTION_DAYS: ${STARMAIL_NOTICE_RETENTION_DAYS:-30}
+  STARMAIL_AUDIT_RETENTION_DAYS: ${STARMAIL_AUDIT_RETENTION_DAYS:-}
   # Bearer token of every metrics endpoint (API /metrics, worker :9187) and
   # of the Alertmanager receiver; the development values match
   # observability/prometheus/prometheus.yml and alertmanager/alertmanager.yml.

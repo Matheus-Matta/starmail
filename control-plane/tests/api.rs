@@ -6798,6 +6798,14 @@ fn fill(path: &str, value: impl Fn(&str) -> String) -> String {
         .join("/")
 }
 
+/// A valid query for each operation that needs one, for the same reason.
+fn query_for(method: &str, shape: &str) -> Option<&'static str> {
+    match (method, shape) {
+        ("GET", "/v1/tenants/{}/personal-data") => Some("address=someone%40iso.example"),
+        _ => None,
+    }
+}
+
 /// A valid body for each operation that takes one, so requests reach the
 /// authorization and lookup they are meant to test, not body validation.
 fn body_for(method: &str, shape: &str) -> Option<Value> {
@@ -6872,6 +6880,10 @@ async fn probe(
     shape: &str,
 ) -> (StatusCode, String) {
     let scim = uri.starts_with("/scim/");
+    let uri = match query_for(method, shape) {
+        Some(query) => format!("{uri}?{query}"),
+        None => uri.to_owned(),
+    };
     let mut builder = Request::builder()
         .method(method)
         .uri(uri)
@@ -7176,6 +7188,7 @@ async fn every_operation_is_isolated_between_tenants() {
         ("GET", "/health/live"),
         ("GET", "/health/ready"),
         ("GET", "/source"),
+        ("GET", "/privacy"),
         ("GET", "/metrics"),
         ("GET", "/internal/v1/mail-routes"),
         ("GET", "/v1/alerts"),
@@ -7254,6 +7267,7 @@ async fn every_operation_is_isolated_between_tenants() {
         "/health/live",
         "/health/ready",
         "/source",
+        "/privacy",
         "/v1/tenants",
         "/v1/audit-export/keys",
         "/v1/jobs",
@@ -8355,6 +8369,252 @@ async fn every_tenant_secret_purpose_is_storable() {
         .await
         .unwrap_or_else(|error| panic!("{purpose}: {error}"));
     }
+}
+
+/// LGPD: `/privacy` publishes the DPO's contact and the retention; a
+/// tenant administrator gets what the control plane holds about one
+/// address, audited by hash; records past their retention are pruned, and
+/// audit events only through the retention sweep.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn personal_data_is_published_reported_and_pruned() {
+    use starmail_control_plane::privacy::{self, Notice, Retention};
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+
+    // The public notice, with and without a DPO contact.
+    let auth = Authenticator::Dev {
+        admin_token: Arc::from(ADMIN),
+        actor_tokens: Arc::from(Vec::new()),
+    };
+    let notice = Notice {
+        controller: Some("Acme <Ltda>".to_owned()),
+        dpo_name: Some("Maria".to_owned()),
+        dpo_email: Some("dpo@acme.example".to_owned()),
+        policy_url: Some("https://acme.example/privacidade".to_owned()),
+    };
+    let retention = Retention {
+        idempotency_days: 7,
+        notice_days: 30,
+        audit_days: Some(400),
+    };
+    let get = |notice: Notice, accept: &'static str| {
+        let app = api::router(
+            AppState::with_auth(h.pool.clone(), auth.clone(), h.secrets.clone())
+                .with_privacy(notice, retention),
+        );
+        async move {
+            let request = Request::builder()
+                .uri("/privacy")
+                .header("accept", accept)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    let (status, page) = get(notice.clone(), "text/html").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Acme &lt;Ltda&gt;"), "{page}");
+    assert!(page.contains("mailto:dpo@acme.example"), "{page}");
+    assert!(page.contains("https://acme.example/privacidade"), "{page}");
+    let (status, body) = get(notice, "application/json").await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["data"]["dpo"]["email"], "dpo@acme.example");
+    assert_eq!(body["data"]["retention"]["idempotencyDays"], 7);
+    assert_eq!(body["data"]["retention"]["auditDays"], 400);
+    let (_, page) = get(Notice::default(), "text/html").await;
+    assert!(page.contains("ainda não publicou"), "{page}");
+
+    // The report: administrators only, one address, audited by hash.
+    let acme = h.create_tenant("tenant-lgpd-acme", "lgpd-acme").await;
+    h.wait_tenant(&acme, "active").await;
+    h.bind("oidc|acme-admin", &acme, "tenant_admin").await;
+    h.bind("oidc|acme-operator", &acme, "tenant_operator").await;
+    let domain = h.create_domain(&acme, "lgpd-acme.example").await;
+    let (status, mailbox) = h.create_mailbox(&acme, &domain, "ana").await;
+    assert_eq!(status, StatusCode::CREATED, "{mailbox}");
+    let mailbox_id = mailbox["data"]["id"].as_str().unwrap().to_owned();
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "PUT",
+            &format!("/v1/tenants/{acme}/security-contacts"),
+            None,
+            None,
+            Some(json!({"emails": ["ana@lgpd-acme.example"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let report = format!("/v1/tenants/{acme}/personal-data?address=Ana%40LGPD-acme.example");
+    let (status, _) = h
+        .call(Some(ACME_OPERATOR), "GET", &report, None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = h
+        .call(
+            Some(ACME_ADMIN),
+            "GET",
+            &format!("/v1/tenants/{acme}/personal-data?address=nope"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = h
+        .call(Some(ACME_ADMIN), "GET", &report, None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let data = &body["data"];
+    assert_eq!(data["address"], "ana@lgpd-acme.example");
+    assert_eq!(data["mailbox"]["id"], mailbox_id.as_str());
+    assert_eq!(data["mailbox"]["displayName"], "ana");
+    assert_eq!(data["securityContact"], true);
+    assert!(
+        data["auditEvents"]["total"].as_i64().unwrap() >= 1,
+        "{body}"
+    );
+    assert!(
+        data["auditEvents"]["listed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["action"] == "mailbox.created"),
+        "{body}"
+    );
+    assert!(data["mail"]["erase"].is_string());
+    assert!(!body.to_string().contains("Sup3r-Secret"), "no password");
+    let (actor, resource, metadata): (String, String, Value) = sqlx::query_as(
+        "SELECT actor_id, resource_id, metadata FROM audit_events
+         WHERE action = 'tenant.personal_data_reported' AND tenant_id = $1::uuid
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&acme)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(actor, "oidc|acme-admin");
+    assert!(
+        resource.starts_with("sha256:") && !resource.contains("ana"),
+        "{resource}"
+    );
+    assert_eq!(metadata["mailboxFound"], true);
+    // Another tenant's administrator learns nothing.
+    let (status, _) = h
+        .call(
+            Some(ACME_ADMIN),
+            "GET",
+            &format!(
+                "/v1/tenants/{}/personal-data?address=ana%40lgpd-acme.example",
+                Uuid::now_v7()
+            ),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(status.is_client_error());
+
+    // Audit events stay append-only outside the retention sweep.
+    let refused = sqlx::query("DELETE FROM audit_events WHERE tenant_id = $1::uuid")
+        .bind(&acme)
+        .execute(&h.pool)
+        .await;
+    assert!(refused.is_err(), "append-only");
+    let refused = sqlx::query("UPDATE audit_events SET action = action WHERE tenant_id = $1::uuid")
+        .bind(&acme)
+        .execute(&h.pool)
+        .await;
+    assert!(refused.is_err(), "never updated");
+
+    // Retention: old idempotency records and finished notices go; recent
+    // ones and pending notices stay.
+    sqlx::query(
+        "INSERT INTO idempotency_keys (actor_id, method, route, key, request_hash, created_at)
+         VALUES ('lgpd', 'POST', '/old', 'k1', 'h', now() - interval '8 days'),
+                ('lgpd', 'POST', '/new', 'k2', 'h', now() - interval '1 day')",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO notification_emails
+             (id, tenant_id, kind, dedupe_key, recipients, subject, body, status, updated_at)
+         VALUES (gen_random_uuid(), $1::uuid, 'test', 'lgpd-sent', ARRAY['a@lgpd-acme.example'],
+                 's', 'b', 'sent', now() - interval '31 days'),
+                (gen_random_uuid(), $1::uuid, 'test', 'lgpd-pending', ARRAY['a@lgpd-acme.example'],
+                 's', 'b', 'pending', now() - interval '31 days')",
+    )
+    .bind(&acme)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let pruned = privacy::prune(&h.pool, &Retention::default(), false)
+        .await
+        .unwrap();
+    assert!(
+        pruned.idempotency_keys >= 1 && pruned.notices >= 1,
+        "{pruned:?}"
+    );
+    assert_eq!(pruned.audit_events, 0, "audit kept without a retention");
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT route FROM idempotency_keys WHERE actor_id = 'lgpd' ORDER BY route",
+    )
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, ["/new"]);
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT dedupe_key FROM notification_emails WHERE dedupe_key LIKE 'lgpd-%'",
+    )
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, ["lgpd-pending"]);
+
+    // Audit retention without an archive: by age, through the guard.
+    let before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE tenant_id = $1::uuid")
+            .bind(&acme)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert!(before > 0);
+    let pruned = privacy::prune(
+        &h.pool,
+        &Retention {
+            audit_days: Some(36_500),
+            ..Retention::default()
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pruned.audit_events, 0, "nothing that old");
+    // With the archive on, nothing goes until a verified segment holds it.
+    let pruned = privacy::prune(
+        &h.pool,
+        &Retention {
+            audit_days: Some(1),
+            ..Retention::default()
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pruned.audit_segments, 0);
+    let after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE tenant_id = $1::uuid")
+            .bind(&acme)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(after, before, "recent events kept either way");
 }
 
 /// `/source`: the AGPL source offer, public, naming where the source is.

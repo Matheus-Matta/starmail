@@ -47,6 +47,19 @@ describe('controlPlaneRoute', () => {
       });
     }
     expect(controlPlaneRoute('DELETE', ['tenants', TENANT, 'security-contacts'], none)).toEqual({ ok: false, status: 405 });
+    // A data subject's request: one address passes, nothing else does.
+    expect(controlPlaneRoute('GET', ['tenants', TENANT, 'personal-data'], new URLSearchParams({ address: 'ana.silva+x@acme.example' }))).toEqual({
+      ok: true,
+      path: `/v1/tenants/${TENANT}/personal-data`,
+      search: '?address=ana.silva%2Bx%40acme.example',
+      file: false,
+    });
+    for (const bad of ['not-an-address', 'a@b&x=1', 'a b@acme.example', '<a>@acme.example']) {
+      expect(controlPlaneRoute('GET', ['tenants', TENANT, 'personal-data'], new URLSearchParams({ address: bad }))).toEqual({ ok: false, status: 400 });
+    }
+    expect(controlPlaneRoute('POST', ['tenants', TENANT, 'personal-data'], none)).toEqual({ ok: false, status: 405 });
+    // `address` is dropped on routes that do not take it.
+    expect(controlPlaneRoute('GET', ['tenants', TENANT, 'secret-notices'], new URLSearchParams({ address: 'ana@acme.example' }))).toMatchObject({ ok: true, search: '' });
   });
 
   it('refuses anything else', () => {

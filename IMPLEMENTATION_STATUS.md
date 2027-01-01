@@ -3301,3 +3301,53 @@ Validation:
 - Tests updated for the new names, plus a new About card test (credit and
   default logo). Written, not run, at the user's request.
   `tsc` and the rebrand check pass.
+
+## LGPD: personal data (2027-01-01)
+
+- LGPD.md (Portuguese) sets out:
+  - the roles: processor of the tenants' mail, controller of the
+    platform's own data;
+  - the data inventory with legal bases and retention (art. 37);
+  - how each data subject right is answered (arts. 18 and 19);
+  - the security measures, the DPO and sub-processors;
+  - international transfer, breaches, and an operator's checklist.
+- Templates for legal review in `docs/lgpd/`: processor clauses for the
+  customer contract and a privacy notice.
+- Control plane:
+  - `GET /privacy` (public): the operator, the DPO's contact and the
+    retention in force (`STARMAIL_PRIVACY_CONTROLLER`, `STARMAIL_DPO_*`,
+    `STARMAIL_PRIVACY_POLICY_URL`). The API warns without a DPO e-mail.
+  - `GET /v1/tenants/{id}/personal-data?address=` (`manage_access`): what
+    the control plane holds about one address, for a data subject's
+    request. Audited under a hash of the address.
+  - Retention on the fleet's worker (`src/privacy.rs`):
+    - idempotency records after 7 days (they were never pruned before, and
+      their cached responses hold addresses and names);
+    - finished notice e-mails after 30 days;
+    - audit events optionally, only through verified archive segments
+      when the archive is on (`audit_archive_segments.pruned_at`, with the
+      verifier skipping the database comparison for pruned segments).
+  - Migration `0031`: audit events stay append-only. The guard now allows
+    a delete only inside a transaction that sets
+    `starmail.audit_retention`; an update is always refused.
+- Console: Access > "Data subject request", with a summary and a JSON
+  download. The proxy accepts an `address` query only on that route,
+  checked as one e-mail address.
+- Incident runbook: "Personal data breach (LGPD)", covering the 3
+  business-day clock, tenants first, the ANPD for the platform's own data,
+  and 5 years of records.
+- Left to the operator (LGPD.md, checklist):
+  - contracts and the privacy notice;
+  - naming a DPO;
+  - container log retention (at least 6 months for access records under
+    the Marco Civil);
+  - `NO_THIRD_PARTY_TRAFFIC=true` and `LOGIN_PRIVACY_POLICY_URL` on the
+    webmail. The code default was not flipped: it changes 17 outbound
+    paths and their tests, so it waits for a test run.
+- Tests written, not run (at the user's request):
+  - the integration test `personal_data_is_published_reported_and_pruned`;
+  - unit tests for retention and notice parsing and the report's hash;
+  - the isolation matrix extended (`query_for`, `/privacy` public);
+  - console proxy route tests.
+  `cargo clippy --all-targets`, `tsc`, `eslint`, the runbook check and
+  `compose config` pass.

@@ -45,7 +45,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_POLL: Duration = Duration::from_secs(2);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 /// Finished deliveries are kept this long for the tenant to inspect.
-const RETENTION_DAYS: i64 = 30;
+pub const RETENTION_DAYS: i64 = 30;
 
 /// Validate and normalize an endpoint URL.
 pub fn endpoint_url(value: &str, allow_private: bool) -> Result<Url, ApiError> {

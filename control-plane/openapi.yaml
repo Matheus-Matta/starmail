@@ -51,6 +51,41 @@ paths:
       security: []
       responses:
         '200': { description: The source offer }
+  /privacy:
+    get:
+      description: >-
+        Public privacy notice (LGPD): the operator (`STARMAIL_PRIVACY_CONTROLLER`),
+        the DPO's name and e-mail (`STARMAIL_DPO_NAME`, `STARMAIL_DPO_EMAIL`;
+        LGPD art. 41 § 1), the privacy policy (`STARMAIL_PRIVACY_POLICY_URL`) and
+        the retention in force. HTML in Portuguese, or JSON with
+        `Accept: application/json`.
+      security: []
+      responses:
+        '200':
+          description: The privacy notice
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      controller: { type: string, nullable: true }
+                      dpo:
+                        type: object
+                        properties:
+                          name: { type: string, nullable: true }
+                          email: { type: string, nullable: true }
+                      policyUrl: { type: string, nullable: true }
+                      retention:
+                        type: object
+                        properties:
+                          idempotencyDays: { type: integer }
+                          noticeDays: { type: integer }
+                          auditDays: { type: integer, nullable: true, description: Audit events leave the database after this many days; null keeps them }
+                          auditArchived: { type: boolean }
+                          webhookDeliveryDays: { type: integer }
   /health/ready:
     get:
       security: []
@@ -955,6 +990,52 @@ paths:
                   data: { $ref: '#/components/schemas/LoginDiscovery' }
         '400': { description: 'Neither or both of `domain` and `email`, or not a domain' }
         '404': { description: No active tenant signs in with this domain }
+  /v1/tenants/{tenantId}/personal-data:
+    get:
+      summary: What the control plane holds about one address of the tenant
+      description: >-
+        For the tenant, as controller of its users' data, to answer a data
+        subject's request (LGPD art. 18 and 19). Requires `manage_access`.
+        Lists the mailbox record, legal holds on it, mail migrations into it,
+        whether the address is a security contact, and audit events about the
+        mailbox or naming the address (all counted, the first 1000 listed),
+        with where the mail itself is and how it is exported and erased. Each
+        report is audited (`tenant.personal_data_reported`) under a SHA-256 of
+        the address, not the address.
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - name: address
+          in: query
+          required: true
+          schema: { type: string, maxLength: 254 }
+      responses:
+        '200':
+          description: The report
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      address: { type: string }
+                      generatedAt: { type: string, format: date-time }
+                      mailbox: { type: object, nullable: true }
+                      legalHolds: { type: array, items: { type: object } }
+                      migrations: { type: array, items: { type: object } }
+                      securityContact: { type: boolean }
+                      auditEvents:
+                        type: object
+                        properties:
+                          total: { type: integer }
+                          listed: { type: array, items: { type: object } }
+                          retainedBecause: { type: string }
+                      mail: { type: object }
+                      retention: { type: object }
+        '400': { description: Not a single e-mail address (`invalid_address`) }
+        '403': { description: Lacks `manage_access` on the tenant }
+        '404': { description: Tenant not found }
   /v1/tenants/{tenantId}/security-contacts:
     get:
       summary: The addresses StarMail e-mails security notices to

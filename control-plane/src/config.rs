@@ -99,6 +99,10 @@ pub struct Config {
     /// `STARMAIL_NOTIFY_SMTP_URL` and beside it: the relay the fleet's
     /// workers send security notices through. `None`: they wait.
     pub notify_relay: Option<crate::notify::SmtpConfig>,
+    /// How long records holding personal data are kept (LGPD).
+    pub retention: crate::privacy::Retention,
+    /// The operator's and the DPO's public contact (`GET /privacy`).
+    pub privacy: crate::privacy::Notice,
 }
 
 /// How mail reaches the cells: every tenant domain points its MX at one
@@ -608,6 +612,8 @@ impl Config {
 
         let backup_s3 = parse_backup_s3(dev)?;
         let audit_archive = parse_audit_archive(dev)?;
+        let retention = crate::privacy::Retention::from_env()?;
+        let privacy = crate::privacy::Notice::from_env(dev)?;
         let backup_online = match optional("STARMAIL_BACKUP_MODE", "online").trim() {
             "online" => true,
             "offline" => false,
@@ -734,6 +740,8 @@ impl Config {
             backup_dir,
             backup_s3,
             audit_archive,
+            retention,
+            privacy,
             backup_online,
             backup_dir_shared,
             cell_host,

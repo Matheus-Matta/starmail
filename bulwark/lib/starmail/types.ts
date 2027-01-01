@@ -301,6 +301,22 @@ export interface LegalHold {
 export type SecretNoticeReason = 'previous_root' | 'retired_root';
 
 /** Where StarMail e-mails the tenant's security notices (`/v1/tenants/{id}/security-contacts`). */
+/**
+ * What the control plane holds about one address of the tenant, for a data
+ * subject's request (`GET /v1/tenants/{id}/personal-data?address=`, LGPD).
+ */
+export interface PersonalDataReport {
+  address: string;
+  generatedAt: string;
+  mailbox: Record<string, unknown> | null;
+  legalHolds: Record<string, unknown>[];
+  migrations: Record<string, unknown>[];
+  securityContact: boolean;
+  auditEvents: { total: number; listed: Record<string, unknown>[]; retainedBecause: string };
+  mail: { where: string; export: string; erase: string };
+  retention: Record<string, unknown>;
+}
+
 export interface SecurityContacts {
   emails: string[];
 }

@@ -35,6 +35,36 @@ carries the notices of the control plane's own dependencies at
 `/usr/share/doc/starmail/THIRD_PARTY_NOTICES.md`. See LICENSE_BOUNDARY.md,
 "Commercial deployment".
 
+### Personal data (LGPD)
+
+[LGPD.md](../LGPD.md) has the roles (StarMail is its tenants' processor),
+the data inventory and the operator's checklist. The control plane:
+
+- publishes who answers for personal data at `GET /privacy` (public; HTML
+  in Portuguese, or JSON): `STARMAIL_PRIVACY_CONTROLLER`,
+  `STARMAIL_DPO_NAME`, `STARMAIL_DPO_EMAIL`, `STARMAIL_PRIVACY_POLICY_URL`,
+  and the retention in force. The API warns at start-up without a DPO
+  e-mail;
+- reports what it holds about one address of a tenant, for a data
+  subject's request: `GET /v1/tenants/{id}/personal-data?address=`
+  (`manage_access`; in the console, Access > "Data subject request"). It
+  covers:
+  - the mailbox record, legal holds and migrations;
+  - whether the address is a security contact;
+  - the audit events about it;
+  - where the mail is, and how it is exported and erased.
+  Each report is audited as `tenant.personal_data_reported` under a
+  SHA-256 of the address;
+- prunes records past their retention, on the fleet's worker:
+  - idempotency records (`STARMAIL_IDEMPOTENCY_RETENTION_DAYS`, 7);
+  - sent or failed notice e-mails (`STARMAIL_NOTICE_RETENTION_DAYS`, 30);
+  - optionally, audit events (`STARMAIL_AUDIT_RETENTION_DAYS`, unset: kept).
+    With the audit archive on, only events of segments already verified
+    against the bucket leave the database. The segment is marked
+    `pruned_at`, and later checks compare it with the bucket only. Audit
+    events stay append-only: an update is always refused, and a delete
+    only inside the retention sweep's transaction.
+
 Example:
 
 ```powershell

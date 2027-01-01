@@ -18,6 +18,8 @@ interface RouteRule {
   file?: boolean;
   /** The request may be a CSV file (or JSON) of up to MAX_UPLOAD_BYTES. */
   upload?: boolean;
+  /** Takes an `address` query parameter (one e-mail address). */
+  address?: boolean;
 }
 
 const RULES: readonly RouteRule[] = [
@@ -61,6 +63,7 @@ const RULES: readonly RouteRule[] = [
   { pattern: ['tenants', ':id', 'scim-tokens', ':id'], methods: ['DELETE'] },
   { pattern: ['tenants', ':id', 'secret-notices'], methods: ['GET'] },
   { pattern: ['tenants', ':id', 'security-contacts'], methods: ['GET', 'PUT'] },
+  { pattern: ['tenants', ':id', 'personal-data'], methods: ['GET'], address: true },
   { pattern: ['tenants', ':id', 'webhooks', ':id'], methods: ['GET', 'PUT', 'DELETE'] },
   { pattern: ['tenants', ':id', 'webhooks', ':id', 'rotate-secret'], methods: ['POST'] },
   { pattern: ['tenants', ':id', 'webhooks', ':id', 'test'], methods: ['POST'] },
@@ -80,6 +83,11 @@ const QUERY_KEYS = new Set([
   'dryRun', 'onExisting', 'format', 'mailboxId', 'check',
 ]);
 const QUERY_VALUE = /^[0-9A-Za-z-]{1,64}$/;
+/**
+ * `address`, only on the rules that take one (a data subject's request):
+ * one e-mail address, nothing that could split the query.
+ */
+const QUERY_ADDRESS = /^[A-Za-z0-9.!#$%'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9.-]{1,189}$/;
 
 export type RouteMatch =
   | { ok: true; path: string; search: string; file: boolean; upload?: true }
@@ -99,6 +107,11 @@ export function controlPlaneRoute(method: string, segments: readonly string[], p
 
   const query = new URLSearchParams();
   for (const [key, value] of params) {
+    if (key === 'address' && rule.address) {
+      if (query.has(key) || !QUERY_ADDRESS.test(value)) return { ok: false, status: 400 };
+      query.set(key, value);
+      continue;
+    }
     if (!QUERY_KEYS.has(key)) continue;
     if (query.has(key) || !QUERY_VALUE.test(value)) return { ok: false, status: 400 };
     query.set(key, value);

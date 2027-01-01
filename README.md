@@ -126,6 +126,8 @@ Bulwark's credit stays in Settings > About and in `bulwark/NOTICE`.
 
 - [Implementation plan](IMPLEMENTATION_PLAN.md)
 - [License and clean-room boundary](LICENSE_BOUNDARY.md)
+- [StarMail e a LGPD](LGPD.md) (personal data, in Portuguese) and its
+  templates in [docs/lgpd/](docs/lgpd/)
 - [Baseline validation](BASELINE.md)
 - [Implementation status](IMPLEMENTATION_STATUS.md)
 

@@ -84,6 +84,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    // LGPD art. 41 § 1: the DPO's contact must be public (`GET /privacy`).
+    if !matches!(config.runtime_mode, RuntimeMode::Worker) && !config.privacy.has_dpo_contact() {
+        warn!("STARMAIL_DPO_EMAIL is not set: GET /privacy publishes no DPO contact");
+    }
     match config.runtime_mode {
         RuntimeMode::Api => {
             let auth = Authenticator::from_config(&config.auth).await?;
@@ -92,6 +96,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .with_cell_public_url(config.cell_public_url.clone())
                 .with_public_api_url(config.public_api_url.clone())
                 .with_source_url(config.source_url.clone())
+                .with_privacy(config.privacy.clone(), config.retention)
                 .with_http_sso_issuers(config.sso_allow_http_issuer)
                 .with_metrics_token(config.metrics_token.clone())
                 .with_alertmanager_token(config.alertmanager_token.clone())
@@ -125,6 +130,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .with_cell_public_url(config.cell_public_url.clone())
                 .with_public_api_url(config.public_api_url.clone())
                 .with_source_url(config.source_url.clone())
+                .with_privacy(config.privacy.clone(), config.retention)
                 .with_http_sso_issuers(config.sso_allow_http_issuer)
                 .with_metrics_token(config.metrics_token.clone())
                 .with_alertmanager_token(config.alertmanager_token.clone())
@@ -327,6 +333,7 @@ fn build_worker(
     .with_cell_host(config.cell_host.clone())
     .with_netguard_status(config.netguard_status.clone())
     .with_notices(config.notify_relay.clone(), config.public_api_url.clone())
+    .with_retention(config.retention, config.audit_archive.is_some())
     .with_metrics_listener(config.metrics_bind.zip(config.metrics_token.clone()))
     .with_migrations(
         config.migration_allow_insecure,

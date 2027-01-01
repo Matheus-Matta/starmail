@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { download, request, type Identity } from '@/lib/starmail/client';
 import type { MessageKey } from '@/lib/starmail/messages';
-import { TENANT_ROLES, type AuditEvent, type Job, type RoleBinding, type SecurityContacts, type Tenant } from '@/lib/starmail/types';
+import { TENANT_ROLES, type AuditEvent, type Job, type PersonalDataReport, type RoleBinding, type SecurityContacts, type Tenant } from '@/lib/starmail/types';
 import { Cell, ConfirmModal, Field, Section, SelectInput, StatusBadge, Table, TRANSITIONAL, useAction, useDateFormat, useNotice, usePolling, useText } from './shared';
 
 export function AccessTab({ identity, tenant }: { identity: Identity; tenant: Tenant }) {
@@ -109,6 +109,7 @@ export function AccessTab({ identity, tenant }: { identity: Identity; tenant: Te
       </Section>
 
       <SecurityContactsSection tenant={tenant} />
+      <DataSubjectSection tenant={tenant} />
 
       <ConfirmModal
         open={removing !== null}
@@ -121,6 +122,75 @@ export function AccessTab({ identity, tenant }: { identity: Identity; tenant: Te
         onClose={() => setRemoving(null)}
       />
     </div>
+  );
+}
+
+/**
+ * A data subject's request (LGPD art. 18): what the platform holds about one
+ * address, shown as a summary and downloaded as JSON for the reply.
+ */
+function DataSubjectSection({ tenant }: { tenant: Tenant }) {
+  const { t } = useText();
+  const [address, setAddress] = useState('');
+  const [report, setReport] = useState<PersonalDataReport | null>(null);
+  const { busy, run } = useAction();
+
+  const generate = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const value = address.trim();
+    if (!value) return;
+    const query = new URLSearchParams({ address: value }).toString();
+    const result = await run(() => request<PersonalDataReport>('GET', `/tenants/${tenant.id}/personal-data?${query}`));
+    if (result) setReport(result.data);
+  };
+
+  const saveReport = () => {
+    if (!report) return;
+    const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `personal-data-${report.address}-${report.generatedAt.slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <Section title={t('subject.title')}>
+      <form onSubmit={generate} className="flex flex-col gap-3" data-data-subject>
+        <Field id="data-subject-address" label={t('subject.address')} help={t('subject.help')}>
+          <Input
+            id="data-subject-address"
+            type="email"
+            value={address}
+            onChange={(event) => setAddress(event.target.value)}
+            maxLength={254}
+            autoComplete="off"
+            spellCheck={false}
+          />
+        </Field>
+        <div className="flex gap-2">
+          <Button type="submit" disabled={busy || !address.trim()}>
+            {t('subject.generate')}
+          </Button>
+          {report ? (
+            <Button type="button" variant="outline" onClick={saveReport}>
+              {t('subject.download')}
+            </Button>
+          ) : null}
+        </div>
+        {report ? (
+          <p className="text-sm text-muted-foreground" data-data-subject-summary>
+            {t('subject.summary', {
+              mailbox: report.mailbox ? t('subject.found') : t('subject.notFound'),
+              events: String(report.auditEvents.total),
+              holds: String(report.legalHolds.length),
+              migrations: String(report.migrations.length),
+            })}
+          </p>
+        ) : null}
+      </form>
+    </Section>
   );
 }
 

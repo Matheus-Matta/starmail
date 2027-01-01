@@ -142,6 +142,11 @@ pub struct Worker {
     notify_relay: Option<crate::notify::SmtpConfig>,
     /// The API's public URL, for links in notices.
     public_api_url: Option<String>,
+    /// How long records holding personal data are kept (LGPD).
+    retention: crate::privacy::Retention,
+    /// The audit log is shipped to an archive: pruned events must be in a
+    /// verified segment first.
+    audit_archived: bool,
 }
 
 #[derive(Debug, FromRow)]
@@ -253,10 +258,19 @@ impl Worker {
             host_scoped: false,
             notify_relay: None,
             public_api_url: None,
+            retention: crate::privacy::Retention::default(),
+            audit_archived: false,
         }
     }
 
     /// Where security notices are submitted, and the API URL they link to.
+    /// Retention of personal data, and whether the audit log is archived.
+    pub fn with_retention(mut self, retention: crate::privacy::Retention, archived: bool) -> Self {
+        self.retention = retention;
+        self.audit_archived = archived;
+        self
+    }
+
     pub fn with_notices(
         mut self,
         relay: Option<crate::notify::SmtpConfig>,
@@ -550,6 +564,22 @@ impl Worker {
             }
             if let Err(error) = prune_rate_limits(&self.pool).await {
                 warn!(%error, "rate-limit bucket pruning failed");
+            }
+            // Personal data past its retention (LGPD). A host-scoped worker's
+            // role reaches none of these tables: the fleet's worker prunes.
+            if !self.host_scoped {
+                match crate::privacy::prune(&self.pool, &self.retention, self.audit_archived).await
+                {
+                    Ok(pruned) if pruned.any() => info!(
+                        idempotency_keys = pruned.idempotency_keys,
+                        notices = pruned.notices,
+                        audit_events = pruned.audit_events,
+                        audit_segments = pruned.audit_segments,
+                        "records past their retention deleted"
+                    ),
+                    Ok(_) => {}
+                    Err(error) => warn!(%error, "personal data retention sweep failed"),
+                }
             }
             // A root rotation's deadline: reminders before it, the
             // previous root retired with force once it passes. Only a

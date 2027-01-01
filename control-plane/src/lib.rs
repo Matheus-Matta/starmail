@@ -24,6 +24,7 @@ pub mod model;
 pub mod netguard;
 pub mod notify;
 pub mod placement;
+pub mod privacy;
 pub mod provisioner;
 pub mod rate_limit;
 pub mod rbac;

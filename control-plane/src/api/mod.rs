@@ -20,6 +20,7 @@ mod me;
 mod metrics;
 mod migrations;
 mod platform_keys;
+mod privacy;
 mod scim;
 mod scim_tokens;
 mod secret_notices;
@@ -90,6 +91,10 @@ pub struct AppState {
     pub cell_encryption: bool,
     /// `STARMAIL_SOURCE_URL`: the AGPL source offer shown on `/source`.
     pub source_url: Option<Arc<str>>,
+    /// Who answers for personal data (`GET /privacy`).
+    pub privacy: Arc<crate::privacy::Notice>,
+    /// How long records holding personal data are kept.
+    pub retention: crate::privacy::Retention,
 }
 
 impl AppState {
@@ -127,6 +132,8 @@ impl AppState {
             cell_images: Arc::from(Vec::new()),
             cell_encryption: false,
             source_url: None,
+            privacy: Arc::default(),
+            retention: crate::privacy::Retention::default(),
         }
     }
 
@@ -151,6 +158,8 @@ impl AppState {
             cell_images: Arc::from(Vec::new()),
             cell_encryption: false,
             source_url: None,
+            privacy: Arc::default(),
+            retention: crate::privacy::Retention::default(),
         }
     }
 
@@ -169,6 +178,17 @@ impl AppState {
     /// Limits request rates (`None`: unlimited, as in tests).
     pub fn with_source_url(mut self, url: Option<String>) -> Self {
         self.source_url = url.map(Arc::from);
+        self
+    }
+
+    /// The public privacy contact, and the retention it reports.
+    pub fn with_privacy(
+        mut self,
+        notice: crate::privacy::Notice,
+        retention: crate::privacy::Retention,
+    ) -> Self {
+        self.privacy = Arc::new(notice);
+        self.retention = retention;
         self
     }
 
@@ -282,6 +302,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health/ready", get(health::ready))
         .route("/openapi.yaml", get(openapi))
         .route("/source", get(source::offer))
+        .route("/privacy", get(privacy::notice))
         .route("/metrics", get(metrics::scrape))
         .route("/internal/v1/mail-routes", get(mail_routes::list))
         .nest("/v1/tenants", tenants::routes())
@@ -299,6 +320,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/v1", scim_tokens::routes())
         .nest("/v1", secret_notices::routes())
         .nest("/v1", security_contacts::routes())
+        .nest("/v1", privacy::routes())
         .nest("/v1", sso::routes())
         .nest("/v1", backups::routes())
         .nest("/v1", legal_holds::routes())

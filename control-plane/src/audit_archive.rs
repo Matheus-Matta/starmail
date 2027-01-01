@@ -510,10 +510,12 @@ impl AuditArchiver {
         }
         let segments: Vec<SegmentRow> = sqlx::query_as(
             r#"
-            (SELECT seq, object_key, sha256, version_id, last_txid::text AS last_txid, last_event_id
+            (SELECT seq, object_key, sha256, version_id, last_txid::text AS last_txid, last_event_id,
+                    pruned_at IS NOT NULL AS pruned
              FROM audit_archive_segments WHERE verified_at IS NULL ORDER BY seq LIMIT $1)
             UNION ALL
-            (SELECT seq, object_key, sha256, version_id, last_txid::text, last_event_id
+            (SELECT seq, object_key, sha256, version_id, last_txid::text, last_event_id,
+                    pruned_at IS NOT NULL
              FROM audit_archive_segments WHERE verified_at IS NOT NULL
              ORDER BY verified_at, seq LIMIT $2)
             "#,
@@ -617,6 +619,12 @@ impl AuditArchiver {
                 segment.seq - 1
             )));
         }
+        // Pruned (src/privacy.rs): its events left the database after it was
+        // verified, so the bucket, the signature and the chain are what is
+        // left to check.
+        if segment.pruned {
+            return Ok(None);
+        }
         // The database's events in the segment's range, in order.
         let (after_txid, after_id) = previous
             .map(|(_, txid, id)| (txid, id))
@@ -668,6 +676,8 @@ struct SegmentRow {
     version_id: Option<String>,
     last_txid: String,
     last_event_id: Uuid,
+    /// Its events were pruned from the database after it was verified.
+    pruned: bool,
 }
 
 /// The first difference between a segment's events and the database's

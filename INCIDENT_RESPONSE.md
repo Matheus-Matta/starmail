@@ -245,6 +245,51 @@ SEV2. Many failed logins (`StarMailTenantSignInFailures`, the edge's
 3. Advise the tenant: SSO, password resets for targeted users
    (`mailboxes/{id}/rotate-credentials`).
 
+### Personal data breach (LGPD)
+
+SEV1 when personal data may have been read, changed, lost or exposed:
+- mail content;
+- mailbox records;
+- the audit log;
+- backups;
+- security contacts.
+
+Most other scenarios here (cross-tenant access, a compromised key, a lost
+host) are also this one. LGPD.md has the roles and the data inventory.
+
+1. **Clock.** Record when the team learned that personal data was
+   affected. The ANPD and the affected data subjects must be told within
+   **3 business days** of that moment, when the breach may bring relevant
+   risk or harm (LGPD art. 48; Resolução CD/ANPD nº 15/2024).
+2. **Contain** first, with the scenario that fits. Keep the evidence
+   (see Evidence): logs, the audit archive segments, affected hosts.
+3. **Scope:**
+   - which tenants are affected;
+   - which categories of data (the inventory in LGPD.md);
+   - how many data subjects, and whether the data was encrypted at rest
+     (LUKS) and in transit;
+   - whether the keys were exposed too.
+   `GET /v1/tenants/{id}/personal-data?address=` answers per address.
+4. **Tenants first.** For mail and mailbox data StarMail is the processor
+   and each tenant the controller. Tell each affected tenant's
+   administrators and security contacts without delay, within the time the
+   contract sets (the model in `docs/lgpd/contrato-operador.md` says
+   24 hours), with what is known. They notify the ANPD and their data
+   subjects; help them with facts.
+5. **ANPD, for the platform's own data.** The platform is the controller
+   of administrator accounts, security contacts and security logs. For
+   those, the DPO (`STARMAIL_DPO_*`) files the communication with the ANPD
+   through its online form, and tells the affected people. The
+   communication covers:
+   - the nature of the breach;
+   - the data and the data subjects affected;
+   - the measures taken, and the risks;
+   - the DPO's contact;
+   - if late, why.
+6. **Record.** Keep a record of the breach for at least 5 years: facts,
+   decisions, communications, and the reasons for any decision not to
+   notify. The postmortem (template above) is part of it.
+
 ---
 
 ## Alerts
