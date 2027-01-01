@@ -1,7 +1,7 @@
 {
   "policy_impact": {
     "title": "Oceni število računov, na katere bi vplivala sprememba",
-    "description": "V vsako vrstico vnesite en račun in za njim naslove njegovih skupin. Naslove ločite s presledki ali vejicami. Vnesete lahko največ 5.000 vrstic in 512 KiB besedila. Bulwark v vašem brskalniku preveri samo ta vzorec. Ko zaprete ta razdelek, se vzorec izbriše.",
+    "description": "V vsako vrstico vnesite en račun in za njim naslove njegovih skupin. Naslove ločite s presledki ali vejicami. Vnesete lahko največ 5.000 vrstic in 512 KiB besedila. StarMail v vašem brskalniku preveri samo ta vzorec. Ko zaprete ta razdelek, se vzorec izbriše.",
     "sample": "Naslovi računov in skupin",
     "estimate": "Oceni vpliv",
     "clear": "Počisti vzorec",
@@ -637,11 +637,11 @@
     "too_long": "To ime je predolgo.",
     "loading": "Nalaganje…",
     "unsupported": "Ta poštni strežnik ne more hraniti skupnih oznak, zato ta poštni predal prikazuje vaše lastne oznake.",
-    "unavailable": "Skupnih oznak tega poštnega predala ni bilo mogoče naložiti, zato so prikazane vaše lastne oznake. Bulwark bo pozneje poskusil znova.",
+    "unavailable": "Skupnih oznak tega poštnega predala ni bilo mogoče naložiti, zato so prikazane vaše lastne oznake. StarMail bo pozneje poskusil znova.",
     "no_rights": "Te oznake lahko uporabljate, ne morete pa jih spreminjati v tem poštnem predalu.",
     "too_many": "Skupnih oznak je preveč. Preden dodate nove, nekaj izbrišite.",
-    "save_failed": "Skupnih oznak ni bilo mogoče shraniti. Bulwark bo poskusil znova, ko se strežnik odzove.",
-    "save_pending": "Še ni shranjeno. Bulwark bo poskusil znova, ko se strežnik odzove."
+    "save_failed": "Skupnih oznak ni bilo mogoče shraniti. StarMail bo poskusil znova, ko se strežnik odzove.",
+    "save_pending": "Še ni shranjeno. StarMail bo poskusil znova, ko se strežnik odzove."
   },
   "email_viewer": {
     "copy_link_address": "Kopiraj naslov povezave",
@@ -1377,7 +1377,7 @@
     "send_offline": "Videti je, da niste povezani. Sporočilo je še vedno tukaj; pošljite ga znova, ko boste spet povezani.",
     "archive_after_reply_queued": "Vaše sporočilo bo poslano, ko boste spet povezani. Izvirnik ostane v mapi Prejeto.",
     "send_timeout": "Strežnik se je nehal odzivati. Preden pošljete znova, preverite mapo Poslano – sporočilo je morda že odšlo.",
-    "submission_quota": "Strežnik ima za ta račun preveč zapisov o poslanih sporočilih. Bulwark je odstranil tiste, ki jih je lahko; če se to ponavlja, prosite skrbnika, naj poviša omejitev oddaje sporočil.",
+    "submission_quota": "Strežnik ima za ta račun preveč zapisov o poslanih sporočilih. StarMail je odstranil tiste, ki jih je lahko; če se to ponavlja, prosite skrbnika, naj poviša omejitev oddaje sporočil.",
     "submission_limit": "Strežnik je zavrnil pošiljanje sporočila, ker je bila dosežena omejitev: {reason}",
     "recipients_refused": "Ni poslano: strežnik je zavrnil {recipients}.",
     "recipients_partly_refused": "Strežnik je zavrnil {recipients}. Drugi prejemniki bodo sporočilo prejeli.",
@@ -3207,7 +3207,7 @@
         "button": "Uvozi"
       },
       "about": {
-        "title": "Bulwark Webmail",
+        "title": "StarMail Webmail",
         "source_code": "Izvorna koda"
       },
       "spam_siege": {
@@ -4102,7 +4102,7 @@
     "mountain_view_description": "Iskanje na vrhu, sporočila se odprejo čez celo širino"
   },
   "setup": {
-    "title": "Namestitev Bulwark Webmail",
+    "title": "Namestitev StarMail Webmail",
     "loading": "Nalaganje…",
     "back": "Nazaj",
     "next": "Naprej",
@@ -4121,7 +4121,7 @@
       "title": "Več nastavitev",
       "secret_own": "Lastna skrivnost seje",
       "logs": "dnevniki kot {format} od ravni {level}",
-      "branding_default": "blagovna znamka Bulwark",
+      "branding_default": "blagovna znamka StarMail",
       "branding_custom": "lastna blagovna znamka",
       "sync_off": "sinhronizacija nastavitev izklopljena",
       "telemetry_on": "statistika uporabe vklopljena",
@@ -5957,7 +5957,7 @@
     "label": "Blokiraj moj koledar",
     "description": "Za čas vaše odsotnosti doda dogodek z oznako zasedeno, da vam takrat nihče ne rezervira sestankov.",
     "no_access_managed": "Koledarja tega računa ni mogoče blokirati: nimate pravice pisanja vanj.",
-    "no_calendar": "Vašega koledarja ni mogoče blokirati: Bulwark ni našel koledarja, v katerega bi dodal dogodek.",
+    "no_calendar": "Vašega koledarja ni mogoče blokirati: StarMail ni našel koledarja, v katerega bi dodal dogodek.",
     "filter_warning": "Ko to vklopite, se vaša lastna skripta filtrov izklopi, dokler je odgovor aktiven."
   },
   "calendar_delegate": {
@@ -6097,13 +6097,13 @@
     "slot": "{day}, {start}–{end}",
     "none": "V naslednjih 10 delovnih dneh ni prostega termina.",
     "rate_limited": "Preveč poizvedb v zadnji minuti. Poskusite znova čez minuto.",
-    "unavailable": "Prosto/zasedeno na tem strežniku ni na voljo, zato Bulwark ne more predlagati terminov.",
+    "unavailable": "Prosto/zasedeno na tem strežniku ni na voljo, zato StarMail ne more predlagati terminov.",
     "reason_external": "zunaj vaše organizacije",
     "reason_unknown": "zasedeni termini niso znani",
     "reason_not_found": "ni najden na tem strežniku",
     "reason_error": "preverjanje ni uspelo",
-    "unknown_note": "Bulwark vidi zasedene termine samo v koledarjih, ki so deljeni z vami. Pri teh osebah ne more ločiti prostega od nedeljenega.",
-    "directory_off": "Bulwark na tem strežniku ne more iskati oseb. Skrbnik lahko v Stalwartu vklopi poizvedbe po imeniku.",
+    "unknown_note": "StarMail vidi zasedene termine samo v koledarjih, ki so deljeni z vami. Pri teh osebah ne more ločiti prostega od nedeljenega.",
+    "directory_off": "StarMail na tem strežniku ne more iskati oseb. Skrbnik lahko v StarMailu vklopi poizvedbe po imeniku.",
     "not_looked_up": "Tega naslova ni bilo mogoče poiskati"
   },
   "team_availability": {
@@ -6158,7 +6158,7 @@
     "loading_principals": "Nalaganje uporabnikov…",
     "no_principals": "Ni najdenih drugih uporabnikov ali skupin.",
     "no_match": "Ni zadetkov.",
-    "directory_restricted": "Vaš strežnik ne dovoli brskanja po imeniku uporabnikov, zato so navedene samo vaše skupine in osebe, ki so delile z vami. Skrbnik lahko v nastavitvah deljenja Stalwart vklopi poizvedbe po imeniku.",
+    "directory_restricted": "Vaš strežnik ne dovoli brskanja po imeniku uporabnikov, zato so navedene samo vaše skupine in osebe, ki so delile z vami. Skrbnik lahko v nastavitvah deljenja StarMail vklopi poizvedbe po imeniku.",
     "directory_not_browsable": "Vaš strežnik ne dovoli brskanja po imeniku uporabnikov.",
     "directory_failed": "Seznama uporabnikov in skupin ni bilo mogoče naložiti.",
     "remove": "Odstrani dostop",
@@ -6223,7 +6223,7 @@
     "lookup_failed": "Tega naslova ni bilo mogoče poiskati.",
     "is_you": "To ste vi.",
     "known_only": "Navedene so samo vaše skupine in osebe, ki so kaj delile z vami.",
-    "directory_off_note": "Preden lahko dodate novo osebo, mora skrbnik v Stalwartu vklopiti iskanje po imeniku.",
+    "directory_off_note": "Preden lahko dodate novo osebo, mora skrbnik v StarMailu vklopiti iskanje po imeniku.",
     "directory_failed": "Seznama oseb in skupin ni bilo mogoče naložiti.",
     "what": "Kaj",
     "mail": "Pošta",
@@ -6248,7 +6248,7 @@
     "rights_write_hint": "Pošto lahko tudi razvrščajo, označujejo in brišejo ter spreminjajo dogodke in stike.",
     "rights_keep": "Ohrani, kot je",
     "rights_keep_hint": "Kar že imajo, obdrži svoje pravice; vse dodano dobi pravice, ki jih ima preostanek te vrste, ali branje.",
-    "send_note": "Pooblaščenci lahko berejo in urejajo vašo pošto in koledar. Stalwart jim ne dovoli pošiljanja kot vi ali v vašem imenu. Če želite en naslov deliti med več osebami, prosite skrbnika za deljeni poštni predal.",
+    "send_note": "Pooblaščenci lahko berejo in urejajo vašo pošto in koledar. StarMail jim ne dovoli pošiljanja kot vi ali v vašem imenu. Če želite en naslov deliti med več osebami, prosite skrbnika za deljeni poštni predal.",
     "apply_add": "Dodeli dostop",
     "apply_change": "Shrani",
     "partial_title": "Tega ni bilo mogoče spremeniti. Preostanek je opravljen.",
@@ -6350,7 +6350,7 @@
     "start_tour": "Začni ogled"
   },
   "demo_welcome": {
-    "title": "Dobrodošli v Bulwark Mail",
+    "title": "Dobrodošli v StarMail",
     "description": "Raziščite polno opremljen spletni poštni odjemalec kar v brskalniku. Vsi podatki ostanejo na vaši napravi, zato lahko vse preizkusite brez skrbi.",
     "feature_email": "Branje in pisanje pošte",
     "feature_organize": "Oznake, zvezdice in mape",
@@ -6797,9 +6797,9 @@
     "cancelled_hint": "Za poznejše nadaljevanje znova uvozite iste datoteke v isto mapo.",
     "close": "Zapri",
     "pst_note": "Iz datotek Outlook se uvozi samo pošta. Stiki, elementi koledarja in opravila se preštejejo in izpustijo.",
-    "pst_error_encrypted": "Ta datoteka Outlook uporablja močno šifriranje, ki ga Bulwark ne more prebrati. V Outlooku izvozite pošto v novo datoteko .pst brez šifriranja.",
-    "pst_error_not_pst": "Ta datoteka ni podatkovna datoteka Outlook, ki jo Bulwark lahko prebere.",
-    "pst_error_unreadable": "Bulwark te datoteke Outlook ni mogel prebrati.",
+    "pst_error_encrypted": "Ta datoteka Outlook uporablja močno šifriranje, ki ga StarMail ne more prebrati. V Outlooku izvozite pošto v novo datoteko .pst brez šifriranja.",
+    "pst_error_not_pst": "Ta datoteka ni podatkovna datoteka Outlook, ki jo StarMail lahko prebere.",
+    "pst_error_unreadable": "StarMail te datoteke Outlook ni mogel prebrati.",
     "pst_error_worker": "Bralnik datotek Outlook se ni naložil. Znova naložite stran in poskusite znova.",
     "error_over_quota": "Poštni predal je poln, zato se je uvoz ustavil. Sprostite prostor in znova uvozite iste datoteke v isto mapo, da nadaljujete.",
     "error_forbidden": "V to mapo ne smete dodajati pošte, zato se je uvoz ustavil.",
@@ -6916,13 +6916,13 @@
     "restore": "Obnovi",
     "restored": "{count, plural, one {# sporočilo se vrača} two {# sporočili se vračata} few {# sporočila se vračajo} other {# sporočil se vrača}} v Prejeto.",
     "restore_partial": "{count, plural, one {# sporočila ni bilo mogoče obnoviti. Ostane izbrano, da lahko poskusite znova.} two {# sporočil ni bilo mogoče obnoviti. Ostaneta izbrani, da lahko poskusite znova.} few {# sporočil ni bilo mogoče obnoviti. Ostanejo izbrana, da lahko poskusite znova.} other {# sporočil ni bilo mogoče obnoviti. Ostanejo izbrana, da lahko poskusite znova.}}",
-    "restore_hint": "Obnovljena pošta se vrne v Prejeto kot neprebrana, razvrščena po izvirnem datumu, zato je lahko daleč spodaj na seznamu. Strežnik jo obnavlja v ozadju. Če tam ne uspe, je sporočilo izgubljeno in Bulwark tega ne more zaznati.",
+    "restore_hint": "Obnovljena pošta se vrne v Prejeto kot neprebrana, razvrščena po izvirnem datumu, zato je lahko daleč spodaj na seznamu. Strežnik jo obnavlja v ozadju. Če tam ne uspe, je sporočilo izgubljeno in StarMail tega ne more zaznati.",
     "unknown_sender": "Neznan pošiljatelj",
     "no_subject": "(brez zadeve)",
     "deleted_on": "Izbrisano {date}",
     "trash_hint": "Ste kaj trajno izbrisali po pomoti?",
     "trash_link": "Obnovi izbrisane elemente",
-    "empty_hint": "Izbrisana pošta je tukaj prikazana samo, če je skrbnik v Stalwartu vklopil arhiviranje izbrisanih elementov.",
+    "empty_hint": "Izbrisana pošta je tukaj prikazana samo, če je skrbnik v StarMailu vklopil arhiviranje izbrisanih elementov.",
     "restore_gone": "{count, plural, one {# sporočila ni bilo več v arhivu: obnovljeno je bilo drugje ali pa ga strežnik ne hrani več.} two {# sporočil ni bilo več v arhivu: obnovljeni sta bili drugje ali pa ju strežnik ne hrani več.} few {# sporočil ni bilo več v arhivu: obnovljena so bila drugje ali pa jih strežnik ne hrani več.} other {# sporočil ni bilo več v arhivu: obnovljena so bila drugje ali pa jih strežnik ne hrani več.}}",
     "show_older": "Pokaži starejše"
   },
@@ -7105,14 +7105,14 @@
     "clear_confirm": "Počisti",
     "persist_refused": "Ta brskalnik lahko shranjeno pošto izbriše, ko zmanjka prostora. Namestitev aplikacije to običajno prepreči.",
     "persist_retry": "Prosi brskalnik, naj jo obdrži",
-    "safari_hint": "Safari izbriše podatke spletnega mesta po 7 dneh brez obiska. Dodajte Bulwark na začetni zaslon ali v Dock, da pošta ostane na tej napravi.",
+    "safari_hint": "Safari izbriše podatke spletnega mesta po 7 dneh brez obiska. Dodajte StarMail na začetni zaslon ali v Dock, da pošta ostane na tej napravi.",
     "evicted": "Brskalnik je izbrisal pošto, shranjeno na tej napravi. Prenaša se znova.",
     "evicted_lost": "{count, plural, one {# neposlano sporočilo ali sprememba je bila izgubljena.} two {# neposlani sporočili ali spremembi sta bili izgubljeni.} few {# neposlana sporočila ali spremembe so bili izgubljeni.} other {# neposlanih sporočil ali sprememb je bilo izgubljenih.}}",
     "evicted_dismiss": "V redu",
     "storage_full_title": "Prostor na napravi je poln.",
-    "storage_full_text": "Bulwark je prenehal shranjevati pošto sem. Hranite manj pošte ali počistite ta račun, da sprostite prostor.",
+    "storage_full_text": "StarMail je prenehal shranjevati pošto sem. Hranite manj pošte ali počistite ta račun, da sprostite prostor.",
     "open_settings": "Odpri nastavitve",
-    "default_on": "Bulwark hrani vašo pošto na tej napravi, zato deluje tudi brez povezave. To lahko spremenite v Nastavitvah.",
+    "default_on": "StarMail hrani vašo pošto na tej napravi, zato deluje tudi brez povezave. To lahko spremenite v Nastavitvah.",
     "conflict_calendar": "Dogodek v koledarju",
     "conflict_contacts": "Stik",
     "kept_files_title": "Datoteke, shranjene brez povezave",
@@ -7562,7 +7562,7 @@
       },
       "ui_tasks": {
         "title": "Dodajanje v opravila",
-        "body": "Prikaže svoje razdelke v podrobnostih opravila, gumbe na seznamu opravil in svoj seznam opravil namesto Bulwarkovega."
+        "body": "Prikaže svoje razdelke v podrobnostih opravila, gumbe na seznamu opravil in svoj seznam opravil namesto StarMailovega."
       },
       "ui_files": {
         "title": "Dodajanje v datoteke",
@@ -8449,7 +8449,7 @@
     "other_ways": "Drugi načini prijave",
     "trouble": "Imate težave?",
     "trouble_cors": "Vaš poštni strežnik mora dovoliti prijave s tega spletnega mesta. Če prijava ne uspe, prosite upravitelja vašega poštnega strežnika, naj jo dovoli.",
-    "provider_unsupported": "{provider} ne ponuja JMAP, načina, na katerega Bulwark komunicira s poštnimi strežniki, zato se Bulwark nanj še ne more neposredno povezati."
+    "provider_unsupported": "{provider} ne ponuja JMAP, načina, na katerega StarMail komunicira s poštnimi strežniki, zato se StarMail nanj še ne more neposredno povezati."
   },
   "login_a11y": {
     "caps_lock_on": "Caps Lock je vklopljen",

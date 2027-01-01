@@ -12,7 +12,7 @@ const router = vi.hoisted(() => ({ replace: () => {}, push: () => {} }));
 vi.mock('next/navigation', () => ({ useRouter: () => router }));
 vi.mock('@/lib/browser-navigation', () => ({
   apiFetch: vi.fn(async () => new Response(
-    JSON.stringify({ state: 'bootstrap', authenticated: true, readOnly: false, partialConfig: { appName: 'Bulwark Webmail' } }),
+    JSON.stringify({ state: 'bootstrap', authenticated: true, readOnly: false, partialConfig: { appName: 'StarMail Webmail' } }),
     { status: 200, headers: { 'content-type': 'application/json' } },
   )),
   getPathPrefix: () => '',

@@ -34,7 +34,7 @@ export function CompletedScreen({ adminSignedIn }: { adminSignedIn: boolean }) {
     <CenteredCard>
       <h1 className="text-xl font-semibold">{t('done.title')}</h1>
       <p className="text-sm text-muted-foreground mt-2">
-        {t('done.body', { appName: 'Bulwark Webmail' })}
+        {t('done.body', { appName: 'StarMail Webmail' })}
       </p>
       <div className="mt-6 space-y-2">
         {/* The finish signed the admin in: the dashboard opens without the password. */}
@@ -97,7 +97,7 @@ export function AlreadyConfiguredScreen() {
     <CenteredCard>
       <h1 className="text-xl font-semibold">{t('already.title')}</h1>
       <p className="text-sm text-muted-foreground mt-2">
-        {t('already.body', { appName: 'Bulwark Webmail' })}
+        {t('already.body', { appName: 'StarMail Webmail' })}
       </p>
       <div className="mt-6 space-y-2">
         <a

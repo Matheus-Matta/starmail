@@ -11,11 +11,11 @@ describe('productName', () => {
   });
 
   it('keeps Bulwark on a stock install', () => {
-    expect(productName('Webmail')).toBe('Bulwark');
-    expect(productName('')).toBe('Bulwark');
-    expect(productName('  ')).toBe('Bulwark');
-    expect(productName(undefined)).toBe('Bulwark');
-    expect(productName(null)).toBe('Bulwark');
+    expect(productName('Webmail')).toBe('StarMail');
+    expect(productName('')).toBe('StarMail');
+    expect(productName('  ')).toBe('StarMail');
+    expect(productName(undefined)).toBe('StarMail');
+    expect(productName(null)).toBe('StarMail');
   });
 });
 

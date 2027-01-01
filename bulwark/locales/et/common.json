@@ -1,7 +1,7 @@
 {
   "policy_impact": {
     "title": "Hinda mõjutatud kontode arvu",
-    "description": "Sisesta igale reale üks konto ja selle järele konto rühmade aadressid. Eralda aadressid tühikute või komadega. Lubatud on kuni 5000 rida ja 512 KiB teksti. Bulwark kontrollib sinu brauseris ainult seda valimit. Jaotise sulgemisel valim kustutatakse.",
+    "description": "Sisesta igale reale üks konto ja selle järele konto rühmade aadressid. Eralda aadressid tühikute või komadega. Lubatud on kuni 5000 rida ja 512 KiB teksti. StarMail kontrollib sinu brauseris ainult seda valimit. Jaotise sulgemisel valim kustutatakse.",
     "sample": "Kontode ja rühmade aadressid",
     "estimate": "Hinda mõju",
     "clear": "Tühjenda valim",
@@ -637,11 +637,11 @@
     "too_long": "See nimi on liiga pikk.",
     "loading": "Laadimine…",
     "unsupported": "See meiliserver ei saa jagatud silte hoida, seega näitab see postkast sinu enda silte.",
-    "unavailable": "Selle postkasti jagatud silte ei õnnestunud laadida, seega näitab see sinu enda silte. Bulwark proovib hiljem uuesti.",
+    "unavailable": "Selle postkasti jagatud silte ei õnnestunud laadida, seega näitab see sinu enda silte. StarMail proovib hiljem uuesti.",
     "no_rights": "Saad neid silte kasutada, kuid ei saa neid selles postkastis muuta.",
     "too_many": "Jagatud silte on liiga palju. Kustuta mõni enne uute lisamist.",
-    "save_failed": "Jagatud silte ei õnnestunud salvestada. Bulwark proovib uuesti, kui server vastab.",
-    "save_pending": "Pole veel salvestatud. Bulwark proovib uuesti, kui server vastab."
+    "save_failed": "Jagatud silte ei õnnestunud salvestada. StarMail proovib uuesti, kui server vastab.",
+    "save_pending": "Pole veel salvestatud. StarMail proovib uuesti, kui server vastab."
   },
   "email_viewer": {
     "copy_link_address": "Kopeeri lingi aadress",
@@ -1377,7 +1377,7 @@
     "send_offline": "Paistab, et oled võrgust väljas. Kiri on alles, saada see uuesti, kui oled taas ühenduses.",
     "archive_after_reply_queued": "Kiri saadetakse, kui oled taas võrgus. Algne kiri jääb postkasti.",
     "send_timeout": "Server lakkas vastamast. Enne uuesti saatmist kontrolli oma saadetud kirjade kausta — sõnum võis siiski välja minna.",
-    "submission_quota": "Serveris on selle konto kohta liiga palju saadetud kirjade kirjeid. Bulwark eemaldas need, mida sai; kui see kordub, palu administraatoril e-kirjade saatmise piirangut tõsta.",
+    "submission_quota": "Serveris on selle konto kohta liiga palju saadetud kirjade kirjeid. StarMail eemaldas need, mida sai; kui see kordub, palu administraatoril e-kirjade saatmise piirangut tõsta.",
     "submission_limit": "Server keeldus kirja saatmast, sest piirang on täis: {reason}",
     "recipients_refused": "Ei saadetud: server lükkas tagasi {recipients}.",
     "recipients_partly_refused": "Server lükkas tagasi {recipients}. Teised adressaadid saavad kirja kätte.",
@@ -3200,7 +3200,7 @@
         "button": "Impordi"
       },
       "about": {
-        "title": "Bulwark Webmail",
+        "title": "StarMail Webmail",
         "source_code": "Lähtekood"
       },
       "spam_siege": {
@@ -4095,7 +4095,7 @@
     "mountain_view_description": "Otsing üleval üle kogu laiuse, kirjad avanevad täislaiuses"
   },
   "setup": {
-    "title": "Bulwark Webmaili seadistamine",
+    "title": "StarMail Webmaili seadistamine",
     "loading": "Laadimine…",
     "back": "Tagasi",
     "next": "Edasi",
@@ -4114,7 +4114,7 @@
       "title": "Rohkem seadeid",
       "secret_own": "Oma seansi saladus",
       "logs": "logid {format}-vormingus alates tasemest {level}",
-      "branding_default": "Bulwarki kujundus",
+      "branding_default": "StarMaili kujundus",
       "branding_custom": "oma kujundus",
       "sync_off": "seadete sünkroonimine väljas",
       "telemetry_on": "kasutusstatistika sees",
@@ -5950,7 +5950,7 @@
     "label": "Blokeeri minu kalender",
     "description": "Lisab äraoleku ajaks hõivatud sündmuse, et keegi sel ajal sulle koosolekuid ei paneks.",
     "no_access_managed": "Selle konto kalendrit ei saa blokeerida: sul pole sinna kirjutusõigust.",
-    "no_calendar": "Kalendrit ei saa blokeerida: Bulwark ei leidnud kalendrit, kuhu sündmus lisada.",
+    "no_calendar": "Kalendrit ei saa blokeerida: StarMail ei leidnud kalendrit, kuhu sündmus lisada.",
     "filter_warning": "Selle sisselülitamine lülitab sinu oma filtriskripti välja, kuni vastus on aktiivne."
   },
   "calendar_delegate": {
@@ -6090,13 +6090,13 @@
     "slot": "{day}, {start} kuni {end}",
     "none": "Järgmise 10 tööpäeva jooksul pole vaba aega.",
     "rate_limited": "Viimase minuti jooksul oli liiga palju päringuid. Proovi minuti pärast uuesti.",
-    "unavailable": "Vaba/hõivatud teave pole selles serveris saadaval, seega ei saa Bulwark aegu soovitada.",
+    "unavailable": "Vaba/hõivatud teave pole selles serveris saadaval, seega ei saa StarMail aegu soovitada.",
     "reason_external": "väljaspool sinu organisatsiooni",
     "reason_unknown": "hõivatud ajad teadmata",
     "reason_not_found": "selles serveris ei leitud",
     "reason_error": "ei saanud kontrollida",
-    "unknown_note": "Bulwark näeb hõivatud aegu ainult sinuga jagatud kalendrites. Nende inimeste puhul ei saa ta eristada vaba ajast jagamata kalendrit.",
-    "directory_off": "Bulwark ei saa selles serveris inimesi otsida. Administraator saab Stalwartis kataloogipäringud sisse lülitada.",
+    "unknown_note": "StarMail näeb hõivatud aegu ainult sinuga jagatud kalendrites. Nende inimeste puhul ei saa ta eristada vaba ajast jagamata kalendrit.",
+    "directory_off": "StarMail ei saa selles serveris inimesi otsida. Administraator saab StarMailis kataloogipäringud sisse lülitada.",
     "not_looked_up": "Seda aadressi ei leitud"
   },
   "team_availability": {
@@ -6151,7 +6151,7 @@
     "loading_principals": "Kasutajate laadimine…",
     "no_principals": "Teisi kasutajaid ega gruppe ei leitud.",
     "no_match": "Vasteid ei leitud.",
-    "directory_restricted": "Sinu server ei luba oma kasutajakataloogi sirvida, seega on loetletud ainult sinu grupid ja inimesed, kes on sinuga midagi jaganud. Administraator saab kataloogipäringud Stalwarti jagamisseadetes sisse lülitada.",
+    "directory_restricted": "Sinu server ei luba oma kasutajakataloogi sirvida, seega on loetletud ainult sinu grupid ja inimesed, kes on sinuga midagi jaganud. Administraator saab kataloogipäringud StarMaili jagamisseadetes sisse lülitada.",
     "directory_not_browsable": "Sinu server ei luba sul oma kasutajakataloogi sirvida.",
     "directory_failed": "Kasutajate ja gruppide loendit ei õnnestunud laadida.",
     "remove": "Eemalda juurdepääs",
@@ -6216,7 +6216,7 @@
     "lookup_failed": "Seda aadressi ei õnnestunud otsida.",
     "is_you": "See oled sina.",
     "known_only": "Loetletud on ainult sinu grupid ja inimesed, kes on sinuga midagi jaganud.",
-    "directory_off_note": "Enne kui saad kellegi uue lisada, peab administraator Stalwartis kataloogipäringud sisse lülitama.",
+    "directory_off_note": "Enne kui saad kellegi uue lisada, peab administraator StarMailis kataloogipäringud sisse lülitama.",
     "directory_failed": "Inimeste ja gruppide loendit ei õnnestunud laadida.",
     "what": "Mida",
     "mail": "Kirjad",
@@ -6241,7 +6241,7 @@
     "rights_write_hint": "Lisaks kirju kaustadesse paigutada, märkida ja kustutada ning sündmusi ja kontakte muuta.",
     "rights_keep": "Jäta nii, nagu on",
     "rights_keep_hint": "Olemasolev säilitab oma õigused; lisatu saab samad õigused nagu ülejäänud sama tüüpi asjad, muidu lugemise.",
-    "send_note": "Asendajad saavad sinu kirju ja kalendrit lugeda ja korrastada. Stalwart ei luba neil saata sinu nimel ega sinu eest. Kui ühte aadressi peavad jagama mitu inimest, palu administraatorilt jagatud postkasti.",
+    "send_note": "Asendajad saavad sinu kirju ja kalendrit lugeda ja korrastada. StarMail ei luba neil saata sinu nimel ega sinu eest. Kui ühte aadressi peavad jagama mitu inimest, palu administraatorilt jagatud postkasti.",
     "apply_add": "Anna juurdepääs",
     "apply_change": "Salvesta",
     "partial_title": "Neid ei õnnestunud muuta. Ülejäänu on tehtud.",
@@ -6343,7 +6343,7 @@
     "start_tour": "Alusta tutvustust"
   },
   "demo_welcome": {
-    "title": "Tere tulemast Bulwark Maili juurde",
+    "title": "Tere tulemast StarMaili juurde",
     "description": "Tutvu täisfunktsionaalse veebipostiga - otse oma brauseris. Kõik andmed jäävad sinu seadmesse, seega võid vabalt kõike proovida.",
     "feature_email": "Loe ja kirjuta e-kirju",
     "feature_organize": "Märgid, tähed ja kaustad",
@@ -6790,9 +6790,9 @@
     "cancelled_hint": "Hiljem jätkamiseks importige samad failid uuesti samasse kausta.",
     "close": "Sulge",
     "pst_note": "Outlooki failidest tulevad ainult kirjad. Kontaktid, kalendrikirjed ja ülesanded loendatakse ja jäetakse välja.",
-    "pst_error_encrypted": "See Outlooki fail kasutab tugevat krüpteerimist, mida Bulwark lugeda ei saa. Eksportige kirjad Outlookis uude krüpteerimata .pst-faili.",
-    "pst_error_not_pst": "See fail pole Outlooki andmefail, mida Bulwark lugeda oskab.",
-    "pst_error_unreadable": "Bulwark ei saanud seda Outlooki faili lugeda.",
+    "pst_error_encrypted": "See Outlooki fail kasutab tugevat krüpteerimist, mida StarMail lugeda ei saa. Eksportige kirjad Outlookis uude krüpteerimata .pst-faili.",
+    "pst_error_not_pst": "See fail pole Outlooki andmefail, mida StarMail lugeda oskab.",
+    "pst_error_unreadable": "StarMail ei saanud seda Outlooki faili lugeda.",
     "pst_error_worker": "Outlooki failide lugeja ei laadinud. Laadige leht uuesti ja proovige veel kord.",
     "error_over_quota": "Postkast on täis, seega import peatus. Tehke ruumi ja importige samad failid uuesti samasse kausta, et jätkata.",
     "error_forbidden": "Sellesse kausta ei tohi te kirju lisada, seega import peatus.",
@@ -6909,13 +6909,13 @@
     "restore": "Taasta",
     "restored": "{count, plural, one {# kiri liigub} other {# kirja liiguvad}} tagasi sinu saabunud kirjade kausta.",
     "restore_partial": "{count, plural, one {# kirja ei õnnestunud taastada. See jääb valituks, et saaksid uuesti proovida.} other {# kirja ei õnnestunud taastada. Need jäävad valituks, et saaksid uuesti proovida.}}",
-    "restore_hint": "Taastatud kirjad tulevad tagasi saabunud kirjade kausta lugemata kujul ja algse kuupäeva järgi sorteerituna, seega võivad need olla loendis kaugel all. Server taastab need taustal. Kui see seal ebaõnnestub, läheb kiri kaotsi ja Bulwark ei saa sellest teada.",
+    "restore_hint": "Taastatud kirjad tulevad tagasi saabunud kirjade kausta lugemata kujul ja algse kuupäeva järgi sorteerituna, seega võivad need olla loendis kaugel all. Server taastab need taustal. Kui see seal ebaõnnestub, läheb kiri kaotsi ja StarMail ei saa sellest teada.",
     "unknown_sender": "Tundmatu saatja",
     "no_subject": "(teema puudub)",
     "deleted_on": "Kustutatud {date}",
     "trash_hint": "Kustutasid kogemata jäädavalt?",
     "trash_link": "Taasta kustutatud üksused",
-    "empty_hint": "Kustutatud kirjad ilmuvad siia ainult siis, kui administraator on Stalwartis kustutatud üksuste arhiveerimise sisse lülitanud.",
+    "empty_hint": "Kustutatud kirjad ilmuvad siia ainult siis, kui administraator on StarMailis kustutatud üksuste arhiveerimise sisse lülitanud.",
     "restore_gone": "{count, plural, one {# kirja polnud enam arhiivis: see on mujal taastatud või server ei hoia seda enam.} other {# kirja polnud enam arhiivis: need on mujal taastatud või server ei hoia neid enam.}}",
     "show_older": "Näita vanemaid"
   },
@@ -7098,14 +7098,14 @@
     "clear_confirm": "Tühjenda",
     "persist_refused": "See brauser võib hoitud kirjad kustutada, kui ruumi napib. Rakenduse paigaldamine hoiab selle tavaliselt ära.",
     "persist_retry": "Palu brauseril need alles hoida",
-    "safari_hint": "Safari kustutab saidi andmed, kui seda pole 7 päeva külastatud. Lisa Bulwark avaekraanile või Dockile, et su kirjad sellesse seadmesse alles jääksid.",
+    "safari_hint": "Safari kustutab saidi andmed, kui seda pole 7 päeva külastatud. Lisa StarMail avaekraanile või Dockile, et su kirjad sellesse seadmesse alles jääksid.",
     "evicted": "Brauser kustutas selles seadmes hoitud kirjad. Need laaditakse uuesti alla.",
     "evicted_lost": "{count, plural, one {# saatmata kiri või muudatus läks kaotsi.} other {# saatmata kirja või muudatust läks kaotsi.}}",
     "evicted_dismiss": "OK",
     "storage_full_title": "Seadme salvestusruum on täis.",
-    "storage_full_text": "Bulwark ei salvesta siin enam kirju. Hoia vähem kirju või tühjenda see konto, et ruumi vabastada.",
+    "storage_full_text": "StarMail ei salvesta siin enam kirju. Hoia vähem kirju või tühjenda see konto, et ruumi vabastada.",
     "open_settings": "Ava seaded",
-    "default_on": "Bulwark hoiab su kirju selles seadmes, et see töötaks ka ilma ühenduseta. Saad seda seadetes muuta.",
+    "default_on": "StarMail hoiab su kirju selles seadmes, et see töötaks ka ilma ühenduseta. Saad seda seadetes muuta.",
     "conflict_calendar": "Kalendrisündmus",
     "conflict_contacts": "Kontakt",
     "kept_files_title": "Võrguta hoitud failid",
@@ -7555,7 +7555,7 @@
       },
       "ui_tasks": {
         "title": "Lisa ülesannetesse",
-        "body": "Näidata oma jaotisi ülesande üksikasjades, nuppe ülesannete nimekirjas ja oma ülesannete nimekirja Bulwarki oma asemel."
+        "body": "Näidata oma jaotisi ülesande üksikasjades, nuppe ülesannete nimekirjas ja oma ülesannete nimekirja StarMaili oma asemel."
       },
       "ui_files": {
         "title": "Lisa failidesse",
@@ -8442,7 +8442,7 @@
     "other_ways": "Muud sisselogimise viisid",
     "trouble": "Probleeme?",
     "trouble_cors": "Sinu meiliserver peab lubama sisselogimist sellelt veebisaidilt. Kui sisselogimine ei õnnestu, palu meiliserveri haldajal see lubada.",
-    "provider_unsupported": "{provider} ei paku JMAP-i, mille kaudu Bulwark meiliserveritega suhtleb, seega ei saa Bulwark sellega veel otse ühendust luua."
+    "provider_unsupported": "{provider} ei paku JMAP-i, mille kaudu StarMail meiliserveritega suhtleb, seega ei saa StarMail sellega veel otse ühendust luua."
   },
   "login_a11y": {
     "caps_lock_on": "Caps Lock on sees",

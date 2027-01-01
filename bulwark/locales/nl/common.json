@@ -1,7 +1,7 @@
 {
   "policy_impact": {
     "title": "Schat hoeveel accounts worden beïnvloed",
-    "description": "Voer per regel één account in, gevolgd door de adressen van de bijbehorende groepen. Scheid de adressen met spaties of komma’s. Gebruik maximaal 5.000 regels en 512 KiB tekst. Bulwark controleert alleen deze steekproef in je browser. De steekproef wordt gewist als je dit onderdeel sluit.",
+    "description": "Voer per regel één account in, gevolgd door de adressen van de bijbehorende groepen. Scheid de adressen met spaties of komma’s. Gebruik maximaal 5.000 regels en 512 KiB tekst. StarMail controleert alleen deze steekproef in je browser. De steekproef wordt gewist als je dit onderdeel sluit.",
     "sample": "Account- en groepsadressen",
     "estimate": "Impact inschatten",
     "clear": "Steekproef wissen",
@@ -637,11 +637,11 @@
     "too_long": "Deze naam is te lang.",
     "loading": "Laden…",
     "unsupported": "Deze mailserver kan geen gedeelde labels bewaren, daarom toont dit postvak je eigen labels.",
-    "unavailable": "De gedeelde labels van dit postvak konden niet worden geladen, daarom toont het je eigen labels. Bulwark probeert het later opnieuw.",
+    "unavailable": "De gedeelde labels van dit postvak konden niet worden geladen, daarom toont het je eigen labels. StarMail probeert het later opnieuw.",
     "no_rights": "Je kunt deze labels gebruiken, maar je kunt ze in dit postvak niet wijzigen.",
     "too_many": "Er zijn te veel gedeelde labels. Verwijder er een paar voordat je meer toevoegt.",
-    "save_failed": "De gedeelde labels konden niet worden opgeslagen. Bulwark probeert het opnieuw zodra de server antwoordt.",
-    "save_pending": "Nog niet opgeslagen. Bulwark probeert het opnieuw zodra de server antwoordt."
+    "save_failed": "De gedeelde labels konden niet worden opgeslagen. StarMail probeert het opnieuw zodra de server antwoordt.",
+    "save_pending": "Nog niet opgeslagen. StarMail probeert het opnieuw zodra de server antwoordt."
   },
   "email_viewer": {
     "copy_link_address": "Linkadres kopiëren",
@@ -1378,7 +1378,7 @@
     "smime_unlock_button": "Ontgrendelen",
     "smime_passphrase_placeholder": "S/MIME-wachtwoordzin",
     "send_timeout": "De server reageert niet meer. Controleer de map Verzonden voordat u opnieuw verstuurt — het bericht is mogelijk al verzonden.",
-    "submission_quota": "De server bewaart te veel records van verzonden berichten voor dit account. Bulwark heeft verwijderd wat kon; blijft dit gebeuren, vraag uw beheerder dan de limiet voor e-mailverzendingen te verhogen.",
+    "submission_quota": "De server bewaart te veel records van verzonden berichten voor dit account. StarMail heeft verwijderd wat kon; blijft dit gebeuren, vraag uw beheerder dan de limiet voor e-mailverzendingen te verhogen.",
     "submission_limit": "De server weigerde het bericht te verzenden omdat een limiet is bereikt: {reason}",
     "recipients_refused": "Niet verzonden: de server heeft {recipients} geweigerd.",
     "recipients_partly_refused": "De server heeft {recipients} geweigerd. De andere ontvangers krijgen het bericht.",
@@ -3196,7 +3196,7 @@
         "button": "Importeren"
       },
       "about": {
-        "title": "Bulwark Webmail",
+        "title": "StarMail Webmail",
         "source_code": "Broncode"
       },
       "spam_siege": {
@@ -4098,7 +4098,7 @@
     "mountain_view_description": "Zoeken bovenaan, berichten openen over de volle breedte"
   },
   "setup": {
-    "title": "Bulwark Webmail instellen",
+    "title": "StarMail Webmail instellen",
     "loading": "Laden…",
     "back": "Terug",
     "next": "Volgende",
@@ -4117,7 +4117,7 @@
       "title": "Meer instellingen",
       "secret_own": "Eigen sessiegeheim",
       "logs": "logs als {format} vanaf {level}",
-      "branding_default": "Bulwark-huisstijl",
+      "branding_default": "StarMail-huisstijl",
       "branding_custom": "je eigen huisstijl",
       "sync_off": "instellingen synchroniseren uit",
       "telemetry_on": "gebruiksstatistieken aan",
@@ -6011,7 +6011,7 @@
     "start_tour": "Tour starten"
   },
   "demo_welcome": {
-    "title": "Welkom bij Bulwark Mail",
+    "title": "Welkom bij StarMail",
     "description": "Ontdek een volwaardige webmail-client - rechtstreeks in je browser. Alle gegevens blijven op je apparaat, dus test gerust alles.",
     "feature_email": "E-mails lezen en schrijven",
     "feature_organize": "Tags, sterren en mappen",
@@ -6458,9 +6458,9 @@
     "cancelled_hint": "Importeer later dezelfde bestanden opnieuw in dezelfde map om verder te gaan.",
     "close": "Sluiten",
     "pst_note": "Uit Outlook-bestanden komt alleen e-mail mee. Contacten, agenda-items en taken worden geteld en overgeslagen.",
-    "pst_error_encrypted": "Dit Outlook-bestand gebruikt sterke versleuteling, die Bulwark niet kan lezen. Exporteer de e-mail in Outlook naar een nieuw .pst-bestand zonder versleuteling.",
-    "pst_error_not_pst": "Dit bestand is geen Outlook-gegevensbestand dat Bulwark kan lezen.",
-    "pst_error_unreadable": "Bulwark kon dit Outlook-bestand niet lezen.",
+    "pst_error_encrypted": "Dit Outlook-bestand gebruikt sterke versleuteling, die StarMail niet kan lezen. Exporteer de e-mail in Outlook naar een nieuw .pst-bestand zonder versleuteling.",
+    "pst_error_not_pst": "Dit bestand is geen Outlook-gegevensbestand dat StarMail kan lezen.",
+    "pst_error_unreadable": "StarMail kon dit Outlook-bestand niet lezen.",
     "pst_error_worker": "De lezer voor Outlook-bestanden is niet geladen. Laad de pagina opnieuw en probeer het nog eens.",
     "error_over_quota": "De mailbox is vol, dus de import is gestopt. Maak ruimte en importeer dezelfde bestanden opnieuw in dezelfde map om verder te gaan.",
     "error_forbidden": "U mag geen e-mail aan deze map toevoegen, dus de import is gestopt.",
@@ -6577,13 +6577,13 @@
     "restore": "Herstellen",
     "restored": "{count, plural, one {# bericht gaat} other {# berichten gaan}} terug naar je Postvak IN.",
     "restore_partial": "{count, plural, one {# bericht kon niet worden hersteld. Het blijft geselecteerd, zodat je het opnieuw kunt proberen.} other {# berichten konden niet worden hersteld. Ze blijven geselecteerd, zodat je het opnieuw kunt proberen.}}",
-    "restore_hint": "Herstelde e-mail komt ongelezen terug in je Postvak IN, gesorteerd op de oorspronkelijke datum, dus misschien ver onderaan de lijst. De server herstelt het op de achtergrond. Mislukt dat daar, dan is het bericht verloren en kan Bulwark dat niet zien.",
+    "restore_hint": "Herstelde e-mail komt ongelezen terug in je Postvak IN, gesorteerd op de oorspronkelijke datum, dus misschien ver onderaan de lijst. De server herstelt het op de achtergrond. Mislukt dat daar, dan is het bericht verloren en kan StarMail dat niet zien.",
     "unknown_sender": "Onbekende afzender",
     "no_subject": "(geen onderwerp)",
     "deleted_on": "Verwijderd op {date}",
     "trash_hint": "Per ongeluk definitief verwijderd?",
     "trash_link": "Verwijderde items herstellen",
-    "empty_hint": "Verwijderde e-mail verschijnt hier alleen als je beheerder in Stalwart het archiveren van verwijderde items heeft ingeschakeld.",
+    "empty_hint": "Verwijderde e-mail verschijnt hier alleen als je beheerder in StarMail het archiveren van verwijderde items heeft ingeschakeld.",
     "restore_gone": "{count, plural, one {# bericht stond niet meer in het archief: het is elders hersteld of de server bewaart het niet meer.} other {# berichten stonden niet meer in het archief: ze zijn elders hersteld of de server bewaart ze niet meer.}}",
     "show_older": "Oudere tonen"
   },
@@ -6612,7 +6612,7 @@
     "label": "Mijn agenda blokkeren",
     "description": "Zet een bezette afspraak in je agenda voor de tijd dat je weg bent, zodat niemand dan vergaderingen met je plant.",
     "no_access_managed": "De agenda van dit account kan niet worden geblokkeerd: je hebt er geen schrijfrechten voor.",
-    "no_calendar": "Je agenda kan niet worden geblokkeerd: Bulwark vond geen agenda om de afspraak in te zetten.",
+    "no_calendar": "Je agenda kan niet worden geblokkeerd: StarMail vond geen agenda om de afspraak in te zetten.",
     "filter_warning": "Als je dit aanzet, staat je eigen filterscript uit zolang het antwoord actief is."
   },
   "calendar_delegate": {
@@ -6752,13 +6752,13 @@
     "slot": "{day}, {start} tot {end}",
     "none": "Geen vrije tijd in de komende 10 werkdagen.",
     "rate_limited": "Te veel opvragingen in de afgelopen minuut. Probeer het over een minuut opnieuw.",
-    "unavailable": "Vrij/bezet is niet beschikbaar op deze server, dus Bulwark kan geen tijden voorstellen.",
+    "unavailable": "Vrij/bezet is niet beschikbaar op deze server, dus StarMail kan geen tijden voorstellen.",
     "reason_external": "buiten je organisatie",
     "reason_unknown": "bezette tijden onbekend",
     "reason_not_found": "niet gevonden op deze server",
     "reason_error": "kon niet worden gecontroleerd",
-    "unknown_note": "Bulwark ziet bezette tijden alleen in agenda’s die met je zijn gedeeld. Bij deze mensen kan het vrij niet onderscheiden van niet gedeeld.",
-    "directory_off": "Bulwark kan op deze server geen mensen opzoeken. Je beheerder kan directoryquery’s aanzetten in Stalwart.",
+    "unknown_note": "StarMail ziet bezette tijden alleen in agenda’s die met je zijn gedeeld. Bij deze mensen kan het vrij niet onderscheiden van niet gedeeld.",
+    "directory_off": "StarMail kan op deze server geen mensen opzoeken. Je beheerder kan directoryquery’s aanzetten in StarMail.",
     "not_looked_up": "Dit adres kon niet worden opgezocht"
   },
   "team_availability": {
@@ -6813,7 +6813,7 @@
     "loading_principals": "Gebruikers laden…",
     "no_principals": "Geen andere gebruikers of groepen gevonden.",
     "no_match": "Geen overeenkomsten.",
-    "directory_restricted": "Uw server staat het doorbladeren van de gebruikersdirectory niet toe, daarom worden alleen uw groepen en personen die iets met u hebben gedeeld weergegeven. Een beheerder kan directoryquery's inschakelen in de instellingen voor delen van Stalwart.",
+    "directory_restricted": "Uw server staat het doorbladeren van de gebruikersdirectory niet toe, daarom worden alleen uw groepen en personen die iets met u hebben gedeeld weergegeven. Een beheerder kan directoryquery's inschakelen in de instellingen voor delen van StarMail.",
     "directory_not_browsable": "Uw server staat u niet toe de gebruikersdirectory te doorbladeren.",
     "directory_failed": "Kan de lijst met gebruikers en groepen niet laden.",
     "remove": "Toegang intrekken",
@@ -6878,7 +6878,7 @@
     "lookup_failed": "Dit adres kon niet worden opgezocht.",
     "is_you": "Dat ben jij.",
     "known_only": "Alleen je groepen en personen die iets met je hebben gedeeld, worden getoond.",
-    "directory_off_note": "Je beheerder moet directoryquery's in Stalwart inschakelen voordat je iemand nieuw kunt toevoegen.",
+    "directory_off_note": "Je beheerder moet directoryquery's in StarMail inschakelen voordat je iemand nieuw kunt toevoegen.",
     "directory_failed": "De lijst met personen en groepen kon niet worden geladen.",
     "what": "Wat",
     "mail": "E-mail",
@@ -6903,7 +6903,7 @@
     "rights_write_hint": "Ook e-mail archiveren, markeren en verwijderen, en afspraken en contacten wijzigen.",
     "rights_keep": "Laten zoals het is",
     "rights_keep_hint": "Wat deze persoon al heeft, houdt zijn rechten; wat erbij komt, krijgt de rechten die de rest van dat soort heeft, anders lezen.",
-    "send_note": "Gedelegeerden kunnen je e-mail en agenda lezen en ordenen. Stalwart laat ze niet als jou of namens jou verzenden. Wil je één adres met meerdere mensen delen, vraag je beheerder dan om een gedeeld postvak.",
+    "send_note": "Gedelegeerden kunnen je e-mail en agenda lezen en ordenen. StarMail laat ze niet als jou of namens jou verzenden. Wil je één adres met meerdere mensen delen, vraag je beheerder dan om een gedeeld postvak.",
     "apply_add": "Toegang geven",
     "apply_change": "Opslaan",
     "partial_title": "Deze konden niet worden gewijzigd. De rest is klaar.",
@@ -7101,14 +7101,14 @@
     "clear_confirm": "Wissen",
     "persist_refused": "Deze browser kan de bewaarde e-mail verwijderen als de ruimte opraakt. De app installeren voorkomt dat meestal.",
     "persist_retry": "Browser vragen het te bewaren",
-    "safari_hint": "Safari verwijdert de gegevens van een site na 7 dagen zonder bezoek. Zet Bulwark op je beginscherm of in het Dock om je e-mail op dit apparaat te houden.",
+    "safari_hint": "Safari verwijdert de gegevens van een site na 7 dagen zonder bezoek. Zet StarMail op je beginscherm of in het Dock om je e-mail op dit apparaat te houden.",
     "evicted": "De browser heeft de e-mail verwijderd die op dit apparaat was bewaard. Ze wordt opnieuw gedownload.",
     "evicted_lost": "{count, plural, one {# niet-verzonden bericht of wijziging is verloren gegaan.} other {# niet-verzonden berichten of wijzigingen zijn verloren gegaan.}}",
     "evicted_dismiss": "OK",
     "storage_full_title": "De opslag van het apparaat is vol.",
-    "storage_full_text": "Bulwark slaat hier geen e-mail meer op. Bewaar minder e-mail of wis dit account om ruimte te maken.",
+    "storage_full_text": "StarMail slaat hier geen e-mail meer op. Bewaar minder e-mail of wis dit account om ruimte te maken.",
     "open_settings": "Instellingen openen",
-    "default_on": "Bulwark bewaart je e-mail op dit apparaat, zodat het ook zonder verbinding werkt. Je kunt dit wijzigen in de instellingen.",
+    "default_on": "StarMail bewaart je e-mail op dit apparaat, zodat het ook zonder verbinding werkt. Je kunt dit wijzigen in de instellingen.",
     "conflict_calendar": "Agenda-item",
     "conflict_contacts": "Contact",
     "kept_files_title": "Offline bewaarde bestanden",
@@ -7586,7 +7586,7 @@
       },
       "ui_tasks": {
         "title": "Toevoegen aan de takenweergave",
-        "body": "Eigen secties tonen in de details van een taak, knoppen in de takenlijst en een eigen takenlijst in plaats van die van Bulwark."
+        "body": "Eigen secties tonen in de details van een taak, knoppen in de takenlijst en een eigen takenlijst in plaats van die van StarMail."
       },
       "ui_files": {
         "title": "Toevoegen aan de bestandenweergave",
@@ -8445,7 +8445,7 @@
     "other_ways": "Andere manieren om in te loggen",
     "trouble": "Lukt het niet?",
     "trouble_cors": "Je mailserver moet aanmelden vanaf deze website toestaan. Lukt aanmelden niet, vraag dan wie je mailserver beheert om het toe te staan.",
-    "provider_unsupported": "{provider} biedt geen JMAP, de manier waarop Bulwark met mailservers praat, dus Bulwark kan er nog niet rechtstreeks mee verbinden."
+    "provider_unsupported": "{provider} biedt geen JMAP, de manier waarop StarMail met mailservers praat, dus StarMail kan er nog niet rechtstreeks mee verbinden."
   },
   "login_a11y": {
     "caps_lock_on": "Caps Lock staat aan",

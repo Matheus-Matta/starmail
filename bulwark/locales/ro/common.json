@@ -1,7 +1,7 @@
 {
   "policy_impact": {
     "title": "Estimați numărul de conturi afectate",
-    "description": "Introduceți câte un cont pe fiecare rând, urmat de adresele grupurilor din care face parte. Separați adresele prin spații sau virgule. Puteți introduce cel mult 5.000 de rânduri și 512 KiB de text. Bulwark verifică doar acest eșantion în browser. Eșantionul se șterge când închideți secțiunea.",
+    "description": "Introduceți câte un cont pe fiecare rând, urmat de adresele grupurilor din care face parte. Separați adresele prin spații sau virgule. Puteți introduce cel mult 5.000 de rânduri și 512 KiB de text. StarMail verifică doar acest eșantion în browser. Eșantionul se șterge când închideți secțiunea.",
     "sample": "Adresele conturilor și ale grupurilor",
     "estimate": "Estimează impactul",
     "clear": "Șterge eșantionul",
@@ -637,11 +637,11 @@
     "too_long": "Acest nume este prea lung.",
     "loading": "Se încarcă…",
     "unsupported": "Acest server de e-mail nu poate păstra etichete partajate, așa că această căsuță afișează etichetele dvs. proprii.",
-    "unavailable": "Etichetele partajate ale acestei căsuțe nu au putut fi încărcate, așa că afișează etichetele dvs. proprii. Bulwark va încerca din nou mai târziu.",
+    "unavailable": "Etichetele partajate ale acestei căsuțe nu au putut fi încărcate, așa că afișează etichetele dvs. proprii. StarMail va încerca din nou mai târziu.",
     "no_rights": "Puteți folosi aceste etichete, dar nu le puteți modifica în această căsuță.",
     "too_many": "Există prea multe etichete partajate. Ștergeți câteva înainte de a adăuga altele.",
-    "save_failed": "Etichetele partajate nu au putut fi salvate. Bulwark va încerca din nou când serverul răspunde.",
-    "save_pending": "Încă nesalvat. Bulwark va încerca din nou când serverul răspunde."
+    "save_failed": "Etichetele partajate nu au putut fi salvate. StarMail va încerca din nou când serverul răspunde.",
+    "save_pending": "Încă nesalvat. StarMail va încerca din nou când serverul răspunde."
   },
   "email_viewer": {
     "copy_link_address": "Copiază adresa linkului",
@@ -1374,7 +1374,7 @@
     "send_failed": "Nu s-a putut trimite e-mailul",
     "send_changed_while_sending": "Mesajul s-a schimbat în timp ce era trimis. Verificați-l și trimiteți-l din nou.",
     "send_timeout": "Serverul a încetat să răspundă. Verificați folderul Trimise înainte de a trimite din nou — mesajul poate să fi plecat deja.",
-    "submission_quota": "Serverul păstrează prea multe înregistrări de mesaje trimise pentru acest cont. Bulwark le-a eliminat pe cele pe care a putut; dacă problema persistă, cereți administratorului să mărească limita de trimiteri de e-mail.",
+    "submission_quota": "Serverul păstrează prea multe înregistrări de mesaje trimise pentru acest cont. StarMail le-a eliminat pe cele pe care a putut; dacă problema persistă, cereți administratorului să mărească limita de trimiteri de e-mail.",
     "submission_limit": "Serverul a refuzat să trimită mesajul deoarece s-a atins o limită: {reason}",
     "recipients_refused": "Netrimis: serverul a respins {recipients}.",
     "recipients_partly_refused": "Serverul a respins {recipients}. Ceilalți destinatari primesc mesajul.",
@@ -3203,7 +3203,7 @@
         "button": "Import"
       },
       "about": {
-        "title": "Bulwark Webmail",
+        "title": "StarMail Webmail",
         "source_code": "Cod sursă"
       },
       "spam_siege": {
@@ -4098,7 +4098,7 @@
     "mountain_view_description": "Căutare sus, mesajele se deschid pe toată lățimea"
   },
   "setup": {
-    "title": "Configurarea Bulwark Webmail",
+    "title": "Configurarea StarMail Webmail",
     "loading": "Se încarcă…",
     "back": "Înapoi",
     "next": "Înainte",
@@ -4117,7 +4117,7 @@
       "title": "Mai multe setări",
       "secret_own": "Secret de sesiune propriu",
       "logs": "jurnale ca {format} de la nivelul {level}",
-      "branding_default": "identitate Bulwark",
+      "branding_default": "identitate StarMail",
       "branding_custom": "identitate proprie",
       "sync_off": "sincronizarea setărilor oprită",
       "telemetry_on": "statistici de utilizare pornite",
@@ -5953,7 +5953,7 @@
     "label": "Blochează-mi calendarul",
     "description": "Adaugă un eveniment ocupat pe durata absenței, ca nimeni să nu vă programeze ședințe atunci.",
     "no_access_managed": "Calendarul acestui cont nu poate fi blocat: nu aveți acces de scriere la el.",
-    "no_calendar": "Calendarul nu poate fi blocat: Bulwark nu a găsit un calendar în care să adauge evenimentul.",
+    "no_calendar": "Calendarul nu poate fi blocat: StarMail nu a găsit un calendar în care să adauge evenimentul.",
     "filter_warning": "Activarea oprește scriptul dvs. de filtre cât timp răspunsul este activ."
   },
   "calendar_delegate": {
@@ -6093,13 +6093,13 @@
     "slot": "{day}, de la {start} la {end}",
     "none": "Nu există timp liber în următoarele 10 zile lucrătoare.",
     "rate_limited": "Prea multe interogări în ultimul minut. Încercați din nou peste un minut.",
-    "unavailable": "Disponibilitatea nu este accesibilă pe acest server, așa că Bulwark nu poate sugera ore.",
+    "unavailable": "Disponibilitatea nu este accesibilă pe acest server, așa că StarMail nu poate sugera ore.",
     "reason_external": "din afara organizației dvs.",
     "reason_unknown": "ore ocupate necunoscute",
     "reason_not_found": "negăsit pe acest server",
     "reason_error": "nu a putut fi verificat",
-    "unknown_note": "Bulwark vede orele ocupate doar în calendarele partajate cu dvs. Pentru aceste persoane nu poate deosebi liber de nepartajat.",
-    "directory_off": "Bulwark nu poate căuta persoane pe acest server. Administratorul poate activa interogările de director în Stalwart.",
+    "unknown_note": "StarMail vede orele ocupate doar în calendarele partajate cu dvs. Pentru aceste persoane nu poate deosebi liber de nepartajat.",
+    "directory_off": "StarMail nu poate căuta persoane pe acest server. Administratorul poate activa interogările de director în StarMail.",
     "not_looked_up": "Adresa nu a putut fi căutată"
   },
   "team_availability": {
@@ -6154,7 +6154,7 @@
     "loading_principals": "Se încarcă utilizatorii…",
     "no_principals": "Nu s-au găsit alți utilizatori sau grupuri.",
     "no_match": "Nu s-au găsit rezultate.",
-    "directory_restricted": "Serverul dvs. nu permite răsfoirea directorului de utilizatori, așa că sunt afișate doar grupurile dvs. și persoanele care au partajat ceva cu dvs. Un administrator poate activa interogările directorului în setările de partajare ale Stalwart.",
+    "directory_restricted": "Serverul dvs. nu permite răsfoirea directorului de utilizatori, așa că sunt afișate doar grupurile dvs. și persoanele care au partajat ceva cu dvs. Un administrator poate activa interogările directorului în setările de partajare ale StarMail.",
     "directory_not_browsable": "Serverul dvs. nu vă permite să răsfoiți directorul de utilizatori.",
     "directory_failed": "Lista de utilizatori și grupuri nu a putut fi încărcată.",
     "remove": "Eliminați accesul",
@@ -6219,7 +6219,7 @@
     "lookup_failed": "Adresa nu a putut fi căutată.",
     "is_you": "Sunteți dvs.",
     "known_only": "Sunt afișate doar grupurile dvs. și persoanele care au partajat ceva cu dvs.",
-    "directory_off_note": "Administratorul trebuie să activeze interogările directorului în Stalwart înainte să puteți adăuga pe cineva nou.",
+    "directory_off_note": "Administratorul trebuie să activeze interogările directorului în StarMail înainte să puteți adăuga pe cineva nou.",
     "directory_failed": "Lista de persoane și grupuri nu a putut fi încărcată.",
     "what": "Ce",
     "mail": "E-mail",
@@ -6244,7 +6244,7 @@
     "rights_write_hint": "În plus, poate muta în dosare, marca și șterge e-mailuri și poate modifica evenimente și contacte.",
     "rights_keep": "Lăsați cum este",
     "rights_keep_hint": "Ce are deja își păstrează drepturile; ce se adaugă primește drepturile pe care le are restul de același tip sau citire.",
-    "send_note": "Delegații pot citi și organiza e-mailul și calendarul dvs. Stalwart nu le permite să trimită ca dvs. sau în numele dvs. Pentru a partaja o adresă între mai multe persoane, cereți administratorului o căsuță partajată.",
+    "send_note": "Delegații pot citi și organiza e-mailul și calendarul dvs. StarMail nu le permite să trimită ca dvs. sau în numele dvs. Pentru a partaja o adresă între mai multe persoane, cereți administratorului o căsuță partajată.",
     "apply_add": "Oferiți acces",
     "apply_change": "Salvare",
     "partial_title": "Acestea nu au putut fi modificate. Restul este gata.",
@@ -6346,7 +6346,7 @@
     "start_tour": "Începe turul"
   },
   "demo_welcome": {
-    "title": "Bine ați venit la Bulwark Mail",
+    "title": "Bine ați venit la StarMail",
     "description": "Explorați un client de e-mail web cu funcționalități complete – direct în browserul dvs. Toate datele rămân pe dispozitivul dvs., așa că nu ezitați să testați totul.",
     "feature_email": "Citiți și redactați e-mailuri",
     "feature_organize": "Etichete, stele și dosare",
@@ -6793,9 +6793,9 @@
     "cancelled_hint": "Pentru a continua mai târziu, importați din nou aceleași fișiere în același dosar.",
     "close": "Închide",
     "pst_note": "Din fișierele Outlook vin doar e-mailurile. Contactele, elementele de calendar și sarcinile sunt numărate și lăsate deoparte.",
-    "pst_error_encrypted": "Acest fișier Outlook folosește criptare puternică, pe care Bulwark nu o poate citi. În Outlook, exportați e-mailurile într-un fișier .pst nou, fără criptare.",
-    "pst_error_not_pst": "Acest fișier nu este un fișier de date Outlook pe care Bulwark îl poate citi.",
-    "pst_error_unreadable": "Bulwark nu a putut citi acest fișier Outlook.",
+    "pst_error_encrypted": "Acest fișier Outlook folosește criptare puternică, pe care StarMail nu o poate citi. În Outlook, exportați e-mailurile într-un fișier .pst nou, fără criptare.",
+    "pst_error_not_pst": "Acest fișier nu este un fișier de date Outlook pe care StarMail îl poate citi.",
+    "pst_error_unreadable": "StarMail nu a putut citi acest fișier Outlook.",
     "pst_error_worker": "Cititorul de fișiere Outlook nu s-a încărcat. Reîncărcați pagina și încercați din nou.",
     "error_over_quota": "Căsuța poștală este plină, așa că importul s-a oprit. Faceți loc și importați din nou aceleași fișiere în același dosar pentru a continua.",
     "error_forbidden": "Nu puteți adăuga e-mailuri în acest dosar, așa că importul s-a oprit.",
@@ -6912,13 +6912,13 @@
     "restore": "Restabilește",
     "restored": "{count, plural, one {# mesaj revine} few {# mesaje revin} other {# de mesaje revin}} în dosarul Primite.",
     "restore_partial": "{count, plural, one {# mesaj nu a putut fi restabilit. Rămâne selectat, ca să puteți încerca din nou.} few {# mesaje nu au putut fi restabilite. Rămân selectate, ca să puteți încerca din nou.} other {# de mesaje nu au putut fi restabilite. Rămân selectate, ca să puteți încerca din nou.}}",
-    "restore_hint": "E-mailurile restabilite revin în Primite ca necitite, ordonate după data inițială, deci pot fi mult mai jos în listă. Serverul le restabilește în fundal. Dacă acolo nu reușește, mesajul se pierde și Bulwark nu are cum să afle.",
+    "restore_hint": "E-mailurile restabilite revin în Primite ca necitite, ordonate după data inițială, deci pot fi mult mai jos în listă. Serverul le restabilește în fundal. Dacă acolo nu reușește, mesajul se pierde și StarMail nu are cum să afle.",
     "unknown_sender": "Expeditor necunoscut",
     "no_subject": "(fără subiect)",
     "deleted_on": "Șters pe {date}",
     "trash_hint": "Șters definitiv din greșeală?",
     "trash_link": "Recuperați elementele șterse",
-    "empty_hint": "E-mailurile șterse apar aici doar dacă administratorul a activat în Stalwart arhivarea elementelor șterse.",
+    "empty_hint": "E-mailurile șterse apar aici doar dacă administratorul a activat în StarMail arhivarea elementelor șterse.",
     "restore_gone": "{count, plural, one {# mesaj nu mai era în arhivă: a fost restabilit în altă parte sau serverul nu îl mai păstrează.} few {# mesaje nu mai erau în arhivă: au fost restabilite în altă parte sau serverul nu le mai păstrează.} other {# de mesaje nu mai erau în arhivă: au fost restabilite în altă parte sau serverul nu le mai păstrează.}}",
     "show_older": "Afișați mai vechi"
   },
@@ -7101,14 +7101,14 @@
     "clear_confirm": "Golește",
     "persist_refused": "Acest browser poate șterge e-mailurile păstrate când se termină spațiul. Instalarea aplicației de obicei previne asta.",
     "persist_retry": "Cereți browserului să le păstreze",
-    "safari_hint": "Safari șterge datele unui site după 7 zile fără vizite. Adăugați Bulwark pe ecranul principal sau în Dock ca să păstrați e-mailurile pe acest dispozitiv.",
+    "safari_hint": "Safari șterge datele unui site după 7 zile fără vizite. Adăugați StarMail pe ecranul principal sau în Dock ca să păstrați e-mailurile pe acest dispozitiv.",
     "evicted": "Browserul a șters e-mailurile păstrate pe acest dispozitiv. Se descarcă din nou.",
     "evicted_lost": "{count, plural, one {# mesaj sau modificare netrimis s-a pierdut.} few {# mesaje sau modificări netrimise s-au pierdut.} other {# de mesaje sau modificări netrimise s-au pierdut.}}",
     "evicted_dismiss": "OK",
     "storage_full_title": "Spațiul dispozitivului este plin.",
-    "storage_full_text": "Bulwark nu mai salvează e-mailuri aici. Păstrați mai puține e-mailuri sau goliți acest cont pentru a face loc.",
+    "storage_full_text": "StarMail nu mai salvează e-mailuri aici. Păstrați mai puține e-mailuri sau goliți acest cont pentru a face loc.",
     "open_settings": "Deschide setările",
-    "default_on": "Bulwark păstrează e-mailurile pe acest dispozitiv, ca să funcționeze fără conexiune. Puteți schimba asta în Setări.",
+    "default_on": "StarMail păstrează e-mailurile pe acest dispozitiv, ca să funcționeze fără conexiune. Puteți schimba asta în Setări.",
     "conflict_calendar": "Eveniment din calendar",
     "conflict_contacts": "Contact",
     "kept_files_title": "Fișiere păstrate offline",
@@ -7586,7 +7586,7 @@
       },
       "ui_tasks": {
         "title": "Adăugarea în vizualizarea sarcinilor",
-        "body": "Afișează secțiuni proprii în detaliile unei sarcini, butoane în lista de sarcini și o listă de sarcini proprie în locul celei din Bulwark."
+        "body": "Afișează secțiuni proprii în detaliile unei sarcini, butoane în lista de sarcini și o listă de sarcini proprie în locul celei din StarMail."
       },
       "ui_files": {
         "title": "Adăugarea în vizualizarea fișierelor",
@@ -8445,7 +8445,7 @@
     "other_ways": "Alte moduri de conectare",
     "trouble": "Ai probleme?",
     "trouble_cors": "Serverul tău de e-mail trebuie să permită autentificarea de pe acest site. Dacă autentificarea nu reușește, cere celui care administrează serverul să o permită.",
-    "provider_unsupported": "{provider} nu oferă JMAP, modul în care Bulwark comunică cu serverele de e-mail, așa că Bulwark nu se poate conecta încă direct la el."
+    "provider_unsupported": "{provider} nu oferă JMAP, modul în care StarMail comunică cu serverele de e-mail, așa că StarMail nu se poate conecta încă direct la el."
   },
   "login_a11y": {
     "caps_lock_on": "Caps Lock este activat",

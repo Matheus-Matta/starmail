@@ -1,7 +1,7 @@
 {
   "policy_impact": {
     "title": "Az érintett fiókok számának becslése",
-    "description": "Soronként egy fiókot adj meg, utána pedig sorold fel a hozzá tartozó csoportok címeit. A címeket szóközzel vagy vesszővel válaszd el. A szöveg legfeljebb 5000 sor és 512 KiB lehet. A Bulwark csak ezt a mintát ellenőrzi a böngésződben. A szakasz bezárásakor a minta törlődik.",
+    "description": "Soronként egy fiókot adj meg, utána pedig sorold fel a hozzá tartozó csoportok címeit. A címeket szóközzel vagy vesszővel válaszd el. A szöveg legfeljebb 5000 sor és 512 KiB lehet. A StarMail csak ezt a mintát ellenőrzi a böngésződben. A szakasz bezárásakor a minta törlődik.",
     "sample": "Fiókok és csoportok címei",
     "estimate": "Hatás becslése",
     "clear": "Minta törlése",
@@ -637,11 +637,11 @@
     "too_long": "Ez a név túl hosszú.",
     "loading": "Betöltés…",
     "unsupported": "Ez a levelezőszerver nem tud megosztott címkéket tárolni, ezért ez a postafiók a saját címkéidet mutatja.",
-    "unavailable": "Nem sikerült betölteni a postafiók megosztott címkéit, ezért a saját címkéidet mutatja. A Bulwark később újra próbálkozik.",
+    "unavailable": "Nem sikerült betölteni a postafiók megosztott címkéit, ezért a saját címkéidet mutatja. A StarMail később újra próbálkozik.",
     "no_rights": "Használhatod ezeket a címkéket, de ebben a postafiókban nem módosíthatod őket.",
     "too_many": "Túl sok a megosztott címke. Törölj néhányat, mielőtt újakat adsz hozzá.",
-    "save_failed": "Nem sikerült menteni a megosztott címkéket. A Bulwark újra próbálkozik, amikor a szerver válaszol.",
-    "save_pending": "Még nincs mentve. A Bulwark újra próbálkozik, amikor a szerver válaszol."
+    "save_failed": "Nem sikerült menteni a megosztott címkéket. A StarMail újra próbálkozik, amikor a szerver válaszol.",
+    "save_pending": "Még nincs mentve. A StarMail újra próbálkozik, amikor a szerver válaszol."
   },
   "email_viewer": {
     "copy_link_address": "Hivatkozás címének másolása",
@@ -1374,7 +1374,7 @@
     "send_failed": "Nem sikerült elküldeni az e-mailt",
     "send_changed_while_sending": "Az üzenet küldés közben megváltozott. Ellenőrizze, és küldje el újra.",
     "send_timeout": "A kiszolgáló nem válaszol többé. Újraküldés előtt ellenőrizze az Elküldött mappát – az üzenet lehet, hogy már kiment.",
-    "submission_quota": "A kiszolgáló túl sok elküldött üzenetről szóló bejegyzést tárol ehhez a fiókhoz. A Bulwark eltávolította, amit tudott; ha ez továbbra is előfordul, kérje meg a rendszergazdát, hogy emelje meg az e-mail-küldési korlátot.",
+    "submission_quota": "A kiszolgáló túl sok elküldött üzenetről szóló bejegyzést tárol ehhez a fiókhoz. A StarMail eltávolította, amit tudott; ha ez továbbra is előfordul, kérje meg a rendszergazdát, hogy emelje meg az e-mail-küldési korlátot.",
     "submission_limit": "A kiszolgáló elutasította az üzenet küldését, mert elért egy korlátot: {reason}",
     "recipients_refused": "Nincs elküldve: a kiszolgáló elutasította a következőt: {recipients}.",
     "recipients_partly_refused": "A kiszolgáló elutasította a következőt: {recipients}. A többi címzett megkapja az üzenetet.",
@@ -3195,7 +3195,7 @@
         "button": "Importálás"
       },
       "about": {
-        "title": "Bulwark Webmail",
+        "title": "StarMail Webmail",
         "source_code": "Forráskód"
       },
       "spam_siege": {
@@ -4094,7 +4094,7 @@
     "mountain_view_description": "Keresés felül, az üzenetek teljes szélességben nyílnak meg"
   },
   "setup": {
-    "title": "A Bulwark Webmail beállítása",
+    "title": "A StarMail Webmail beállítása",
     "loading": "Betöltés…",
     "back": "Vissza",
     "next": "Tovább",
@@ -4113,7 +4113,7 @@
       "title": "További beállítások",
       "secret_own": "Saját munkamenet-titok",
       "logs": "naplók {format} formában, {level} szinttől",
-      "branding_default": "Bulwark arculat",
+      "branding_default": "StarMail arculat",
       "branding_custom": "saját arculat",
       "sync_off": "beállítások szinkronizálása ki",
       "telemetry_on": "használati statisztika be",
@@ -5949,7 +5949,7 @@
     "label": "Naptáram foglalása",
     "description": "Foglalt eseményt tesz a távollét idejére, hogy addig senki ne szervezzen Önnel megbeszélést.",
     "no_access_managed": "Ennek a fióknak a naptára nem foglalható: nincs hozzá írási joga.",
-    "no_calendar": "A naptár nem foglalható: a Bulwark nem talált naptárt az eseményhez.",
+    "no_calendar": "A naptár nem foglalható: a StarMail nem talált naptárt az eseményhez.",
     "filter_warning": "Ha bekapcsolja, a saját szűrőszkriptje kikapcsol, amíg a válasz aktív."
   },
   "calendar_delegate": {
@@ -6089,13 +6089,13 @@
     "slot": "{day}, {start}–{end}",
     "none": "A következő 10 munkanapon nincs szabad idő.",
     "rate_limited": "Túl sok lekérdezés az elmúlt percben. Próbálja újra egy perc múlva.",
-    "unavailable": "A szabad/foglalt adatok ezen a szerveren nem érhetők el, ezért a Bulwark nem tud időpontot javasolni.",
+    "unavailable": "A szabad/foglalt adatok ezen a szerveren nem érhetők el, ezért a StarMail nem tud időpontot javasolni.",
     "reason_external": "a szervezetén kívül",
     "reason_unknown": "foglalt idők ismeretlenek",
     "reason_not_found": "nem található ezen a szerveren",
     "reason_error": "nem sikerült ellenőrizni",
-    "unknown_note": "A Bulwark csak az Önnel megosztott naptárakban látja a foglalt időket. Ezeknél a személyeknél nem tudja megkülönböztetni a szabadot a nem megosztottól.",
-    "directory_off": "A Bulwark ezen a szerveren nem tud személyeket keresni. A rendszergazda a Stalwartban bekapcsolhatja a címtár-lekérdezéseket.",
+    "unknown_note": "A StarMail csak az Önnel megosztott naptárakban látja a foglalt időket. Ezeknél a személyeknél nem tudja megkülönböztetni a szabadot a nem megosztottól.",
+    "directory_off": "A StarMail ezen a szerveren nem tud személyeket keresni. A rendszergazda a StarMailban bekapcsolhatja a címtár-lekérdezéseket.",
     "not_looked_up": "A cím nem kereshető"
   },
   "team_availability": {
@@ -6150,7 +6150,7 @@
     "loading_principals": "Felhasználók betöltése...",
     "no_principals": "Nincs más felhasználó vagy csoport.",
     "no_match": "Nincs találat.",
-    "directory_restricted": "A szervered nem engedi a felhasználói címtár böngészését, ezért csak a csoportjaid és azok jelennek meg, akik megosztottak veled valamit. Egy rendszergazda a Stalwart megosztási beállításaiban engedélyezheti a címtár-lekérdezéseket.",
+    "directory_restricted": "A szervered nem engedi a felhasználói címtár böngészését, ezért csak a csoportjaid és azok jelennek meg, akik megosztottak veled valamit. Egy rendszergazda a StarMail megosztási beállításaiban engedélyezheti a címtár-lekérdezéseket.",
     "directory_not_browsable": "A szervered nem engedi, hogy böngészd a felhasználói címtárát.",
     "directory_failed": "Nem sikerült betölteni a felhasználók és csoportok listáját.",
     "remove": "Hozzáférés eltávolítása",
@@ -6215,7 +6215,7 @@
     "lookup_failed": "Nem sikerült megkeresni ezt a címet.",
     "is_you": "Ez te vagy.",
     "known_only": "Csak a csoportjaid és azok jelennek meg, akik megosztottak veled valamit.",
-    "directory_off_note": "Ahhoz, hogy új személyt adhass hozzá, a rendszergazdának be kell kapcsolnia a címtár-lekérdezéseket a Stalwartban.",
+    "directory_off_note": "Ahhoz, hogy új személyt adhass hozzá, a rendszergazdának be kell kapcsolnia a címtár-lekérdezéseket a StarMailban.",
     "directory_failed": "Nem sikerült betölteni a személyek és csoportok listáját.",
     "what": "Mit",
     "mail": "Levelek",
@@ -6240,7 +6240,7 @@
     "rights_write_hint": "Leveleket mappába is rendezhet, megjelölhet és törölhet, továbbá eseményeket és névjegyeket módosíthat.",
     "rights_keep": "Maradjon így",
     "rights_keep_hint": "Ami már megvan, megtartja a jogait; az új elemek azokat a jogokat kapják, amelyek az azonos típusú többi elemnek vannak, egyébként olvasást.",
-    "send_note": "A meghatalmazottak olvashatják és rendezhetik a leveleidet és a naptáradat. A Stalwart nem engedi, hogy a nevedben vagy helyetted küldjenek. Ha egy címet több embernek kell használnia, kérj a rendszergazdától megosztott postafiókot.",
+    "send_note": "A meghatalmazottak olvashatják és rendezhetik a leveleidet és a naptáradat. A StarMail nem engedi, hogy a nevedben vagy helyetted küldjenek. Ha egy címet több embernek kell használnia, kérj a rendszergazdától megosztott postafiókot.",
     "apply_add": "Hozzáférés adása",
     "apply_change": "Mentés",
     "partial_title": "Ezeket nem sikerült módosítani. A többi kész.",
@@ -6342,7 +6342,7 @@
     "start_tour": "Bemutató indítása"
   },
   "demo_welcome": {
-    "title": "Üdvözlünk a Bulwark Mail-ben",
+    "title": "Üdvözlünk a StarMail-ben",
     "description": "Fedezz fel egy teljes funkciókkal rendelkező webmail klienst - közvetlenül a böngésződben. Az összes adat az eszközödön marad, nyugodtan tesztelj mindent.",
     "feature_email": "E-mailek olvasása és írása",
     "feature_organize": "Címkék, csillagok és mappák",
@@ -6789,9 +6789,9 @@
     "cancelled_hint": "A későbbi folytatáshoz importálja újra ugyanazokat a fájlokat ugyanabba a mappába.",
     "close": "Bezárás",
     "pst_note": "Az Outlook-fájlokból csak a levelek kerülnek át. A névjegyeket, naptárelemeket és feladatokat megszámolja és kihagyja.",
-    "pst_error_encrypted": "Ez az Outlook-fájl erős titkosítást használ, amelyet a Bulwark nem tud olvasni. Az Outlookban exportálja a leveleket egy új, titkosítás nélküli .pst fájlba.",
-    "pst_error_not_pst": "Ez a fájl nem olyan Outlook-adatfájl, amelyet a Bulwark olvasni tud.",
-    "pst_error_unreadable": "A Bulwark nem tudta beolvasni ezt az Outlook-fájlt.",
+    "pst_error_encrypted": "Ez az Outlook-fájl erős titkosítást használ, amelyet a StarMail nem tud olvasni. Az Outlookban exportálja a leveleket egy új, titkosítás nélküli .pst fájlba.",
+    "pst_error_not_pst": "Ez a fájl nem olyan Outlook-adatfájl, amelyet a StarMail olvasni tud.",
+    "pst_error_unreadable": "A StarMail nem tudta beolvasni ezt az Outlook-fájlt.",
     "pst_error_worker": "Az Outlook-fájlok olvasója nem töltődött be. Töltse újra az oldalt, és próbálja meg ismét.",
     "error_over_quota": "A postafiók megtelt, ezért az importálás leállt. Szabadítson fel helyet, és importálja újra ugyanazokat a fájlokat ugyanabba a mappába a folytatáshoz.",
     "error_forbidden": "Ebbe a mappába nem adhat hozzá leveleket, ezért az importálás leállt.",
@@ -6908,13 +6908,13 @@
     "restore": "Visszaállítás",
     "restored": "{count, plural, one {# üzenet} other {# üzenet}} úton van vissza a Beérkező levelekbe.",
     "restore_partial": "{count, plural, one {# üzenetet nem sikerült visszaállítani. Kijelölve marad, így újra megpróbálhatod.} other {# üzenetet nem sikerült visszaállítani. Kijelölve maradnak, így újra megpróbálhatod.}}",
-    "restore_hint": "A visszaállított levelek olvasatlanként kerülnek vissza a Beérkező levelek közé, az eredeti dátumuk szerint rendezve, így messze lent is lehetnek a listában. A szerver a háttérben állítja vissza őket. Ha ez ott nem sikerül, az üzenet elvész, és a Bulwark ezt nem tudja észlelni.",
+    "restore_hint": "A visszaállított levelek olvasatlanként kerülnek vissza a Beérkező levelek közé, az eredeti dátumuk szerint rendezve, így messze lent is lehetnek a listában. A szerver a háttérben állítja vissza őket. Ha ez ott nem sikerül, az üzenet elvész, és a StarMail ezt nem tudja észlelni.",
     "unknown_sender": "Ismeretlen feladó",
     "no_subject": "(nincs tárgy)",
     "deleted_on": "Törölve: {date}",
     "trash_hint": "Véletlenül véglegesen törölted?",
     "trash_link": "Törölt elemek visszaállítása",
-    "empty_hint": "A törölt levelek csak akkor jelennek meg itt, ha a rendszergazda bekapcsolta a Stalwartban a törölt elemek archiválását.",
+    "empty_hint": "A törölt levelek csak akkor jelennek meg itt, ha a rendszergazda bekapcsolta a StarMailban a törölt elemek archiválását.",
     "restore_gone": "{count, plural, one {# üzenet már nem volt az archívumban: máshol visszaállították, vagy a szerver már nem őrzi.} other {# üzenet már nem volt az archívumban: máshol visszaállították őket, vagy a szerver már nem őrzi őket.}}",
     "show_older": "Régebbiek megjelenítése"
   },
@@ -7097,14 +7097,14 @@
     "clear_confirm": "Kiürítés",
     "persist_refused": "Ez a böngésző törölheti a megtartott leveleket, ha fogy a hely. Az alkalmazás telepítése ezt általában megakadályozza.",
     "persist_retry": "A böngésző megkérése a megőrzésre",
-    "safari_hint": "A Safari 7 nap látogatás nélkül törli egy webhely adatait. Adja hozzá a Bulwarkot a Főképernyőhöz vagy a Dockhoz, hogy a levelei az eszközön maradjanak.",
+    "safari_hint": "A Safari 7 nap látogatás nélkül törli egy webhely adatait. Adja hozzá a StarMailot a Főképernyőhöz vagy a Dockhoz, hogy a levelei az eszközön maradjanak.",
     "evicted": "A böngésző törölte az ezen az eszközön megtartott leveleket. Újra letöltődnek.",
     "evicted_lost": "{count, plural, one {# el nem küldött levél vagy módosítás elveszett.} other {# el nem küldött levél vagy módosítás elveszett.}}",
     "evicted_dismiss": "OK",
     "storage_full_title": "Az eszköz tárhelye megtelt.",
-    "storage_full_text": "A Bulwark nem ment több levelet ide. Tartson meg kevesebb levelet, vagy ürítse ki ezt a fiókot, hogy legyen hely.",
+    "storage_full_text": "A StarMail nem ment több levelet ide. Tartson meg kevesebb levelet, vagy ürítse ki ezt a fiókot, hogy legyen hely.",
     "open_settings": "Beállítások megnyitása",
-    "default_on": "A Bulwark ezen az eszközön tartja meg a leveleit, hogy kapcsolat nélkül is működjön. Ezt a Beállításokban módosíthatja.",
+    "default_on": "A StarMail ezen az eszközön tartja meg a leveleit, hogy kapcsolat nélkül is működjön. Ezt a Beállításokban módosíthatja.",
     "conflict_calendar": "Naptáresemény",
     "conflict_contacts": "Névjegy",
     "kept_files_title": "Offline megtartott fájlok",
@@ -7582,7 +7582,7 @@
       },
       "ui_tasks": {
         "title": "Tartalom a feladatok nézetében",
-        "body": "Saját szakaszokat jelenít meg egy feladat részleteiben, gombokat a feladatlistában, és saját feladatlistát a Bulwark listája helyett."
+        "body": "Saját szakaszokat jelenít meg egy feladat részleteiben, gombokat a feladatlistában, és saját feladatlistát a StarMail listája helyett."
       },
       "ui_files": {
         "title": "Tartalom a fájlok nézetében",
@@ -8441,7 +8441,7 @@
     "other_ways": "Más bejelentkezési módok",
     "trouble": "Probléma van?",
     "trouble_cors": "A levelezőszervernek engedélyeznie kell a bejelentkezést erről a webhelyről. Ha a bejelentkezés nem sikerül, kérje meg a levelezőszerver üzemeltetőjét, hogy engedélyezze.",
-    "provider_unsupported": "A(z) {provider} nem kínál JMAP-ot, azt a módot, ahogyan a Bulwark a levelezőszerverekkel beszél, ezért a Bulwark még nem tud közvetlenül csatlakozni hozzá."
+    "provider_unsupported": "A(z) {provider} nem kínál JMAP-ot, azt a módot, ahogyan a StarMail a levelezőszerverekkel beszél, ezért a StarMail még nem tud közvetlenül csatlakozni hozzá."
   },
   "login_a11y": {
     "caps_lock_on": "A Caps Lock be van kapcsolva",

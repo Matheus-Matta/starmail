@@ -1,7 +1,7 @@
 {
   "policy_impact": {
     "title": "Stima il numero di account interessati",
-    "description": "Inserisci un account per riga, seguito dagli indirizzi dei suoi gruppi. Separa gli indirizzi con spazi o virgole. Sono consentiti fino a 5.000 righe e 512 KiB di testo. Bulwark analizza solo questo campione nel browser. Quando chiudi questa sezione, il campione viene cancellato.",
+    "description": "Inserisci un account per riga, seguito dagli indirizzi dei suoi gruppi. Separa gli indirizzi con spazi o virgole. Sono consentiti fino a 5.000 righe e 512 KiB di testo. StarMail analizza solo questo campione nel browser. Quando chiudi questa sezione, il campione viene cancellato.",
     "sample": "Indirizzi degli account e dei gruppi",
     "estimate": "Stima l’impatto",
     "clear": "Cancella campione",
@@ -637,11 +637,11 @@
     "too_long": "Questo nome è troppo lungo.",
     "loading": "Caricamento…",
     "unsupported": "Questo server di posta non può conservare etichette condivise, quindi questa casella mostra le tue etichette.",
-    "unavailable": "Impossibile caricare le etichette condivise di questa casella, quindi mostra le tue etichette. Bulwark riproverà più tardi.",
+    "unavailable": "Impossibile caricare le etichette condivise di questa casella, quindi mostra le tue etichette. StarMail riproverà più tardi.",
     "no_rights": "Puoi usare queste etichette, ma non modificarle in questa casella.",
     "too_many": "Ci sono troppe etichette condivise. Eliminane alcune prima di aggiungerne altre.",
-    "save_failed": "Impossibile salvare le etichette condivise. Bulwark riproverà quando il server risponde.",
-    "save_pending": "Non ancora salvato. Bulwark riproverà quando il server risponde."
+    "save_failed": "Impossibile salvare le etichette condivise. StarMail riproverà quando il server risponde.",
+    "save_pending": "Non ancora salvato. StarMail riproverà quando il server risponde."
   },
   "email_viewer": {
     "copy_link_address": "Copia indirizzo link",
@@ -1378,7 +1378,7 @@
     "smime_unlock_button": "Sblocca",
     "smime_passphrase_placeholder": "Passphrase S/MIME",
     "send_timeout": "Il server ha smesso di rispondere. Controlli la cartella Posta inviata prima di inviare di nuovo: il messaggio potrebbe essere già partito.",
-    "submission_quota": "Il server conserva troppi record di messaggi inviati per questo account. Bulwark ha rimosso quelli che poteva; se il problema si ripete, chieda all'amministratore di aumentare il limite di invii di posta.",
+    "submission_quota": "Il server conserva troppi record di messaggi inviati per questo account. StarMail ha rimosso quelli che poteva; se il problema si ripete, chieda all'amministratore di aumentare il limite di invii di posta.",
     "submission_limit": "Il server ha rifiutato di inviare il messaggio perché è stato raggiunto un limite: {reason}",
     "recipients_refused": "Non inviato: il server ha rifiutato {recipients}.",
     "recipients_partly_refused": "Il server ha rifiutato {recipients}. Gli altri destinatari ricevono il messaggio.",
@@ -3198,7 +3198,7 @@
         "button": "Importa"
       },
       "about": {
-        "title": "Bulwark Webmail",
+        "title": "StarMail Webmail",
         "source_code": "Codice sorgente"
       },
       "spam_siege": {
@@ -4100,7 +4100,7 @@
     "mountain_view_description": "Ricerca in alto, i messaggi si aprono a tutta larghezza"
   },
   "setup": {
-    "title": "Configurazione di Bulwark Webmail",
+    "title": "Configurazione di StarMail Webmail",
     "loading": "Caricamento…",
     "back": "Indietro",
     "next": "Avanti",
@@ -4119,7 +4119,7 @@
       "title": "Altre impostazioni",
       "secret_own": "Segreto di sessione personale",
       "logs": "log in {format} a livello {level}",
-      "branding_default": "branding Bulwark",
+      "branding_default": "branding StarMail",
       "branding_custom": "il tuo branding",
       "sync_off": "sincronizzazione impostazioni disattivata",
       "telemetry_on": "statistiche d'uso attive",
@@ -6013,7 +6013,7 @@
     "start_tour": "Inizia il tour"
   },
   "demo_welcome": {
-    "title": "Benvenuto su Bulwark Mail",
+    "title": "Benvenuto su StarMail",
     "description": "Esplora un client webmail completo - direttamente nel tuo browser. Tutti i dati restano sul tuo dispositivo, quindi prova tutto.",
     "feature_email": "Leggere e scrivere email",
     "feature_organize": "Tag, stelle e cartelle",
@@ -6460,9 +6460,9 @@
     "cancelled_hint": "Per riprendere più tardi, importa di nuovo gli stessi file nella stessa cartella.",
     "close": "Chiudi",
     "pst_note": "Dai file di Outlook viene importata solo la posta. Contatti, elementi del calendario e attività vengono contati e lasciati fuori.",
-    "pst_error_encrypted": "Questo file di Outlook usa la crittografia elevata, che Bulwark non sa leggere. In Outlook, esporta la posta in un nuovo file .pst senza crittografia.",
-    "pst_error_not_pst": "Questo file non è un file di dati di Outlook che Bulwark sa leggere.",
-    "pst_error_unreadable": "Bulwark non è riuscito a leggere questo file di Outlook.",
+    "pst_error_encrypted": "Questo file di Outlook usa la crittografia elevata, che StarMail non sa leggere. In Outlook, esporta la posta in un nuovo file .pst senza crittografia.",
+    "pst_error_not_pst": "Questo file non è un file di dati di Outlook che StarMail sa leggere.",
+    "pst_error_unreadable": "StarMail non è riuscito a leggere questo file di Outlook.",
     "pst_error_worker": "Il lettore dei file di Outlook non si è caricato. Ricarica la pagina e riprova.",
     "error_over_quota": "La casella è piena, quindi l'importazione si è fermata. Libera spazio e importa di nuovo gli stessi file nella stessa cartella per continuare.",
     "error_forbidden": "Non puoi aggiungere posta a questa cartella, quindi l'importazione si è fermata.",
@@ -6579,13 +6579,13 @@
     "restore": "Ripristina",
     "restored": "{count, plural, one {# messaggio torna} other {# messaggi tornano}} nella tua Posta in arrivo.",
     "restore_partial": "{count, plural, one {Impossibile ripristinare # messaggio. Resta selezionato, così puoi riprovare.} other {Impossibile ripristinare # messaggi. Restano selezionati, così puoi riprovare.}}",
-    "restore_hint": "La posta ripristinata torna nella Posta in arrivo come non letta, ordinata per data originale, quindi può trovarsi molto in basso nell'elenco. Il server la ripristina in background. Se lì non riesce, il messaggio va perso e Bulwark non può saperlo.",
+    "restore_hint": "La posta ripristinata torna nella Posta in arrivo come non letta, ordinata per data originale, quindi può trovarsi molto in basso nell'elenco. Il server la ripristina in background. Se lì non riesce, il messaggio va perso e StarMail non può saperlo.",
     "unknown_sender": "Mittente sconosciuto",
     "no_subject": "(nessun oggetto)",
     "deleted_on": "Eliminato il {date}",
     "trash_hint": "Eliminato definitivamente per errore?",
     "trash_link": "Recupera elementi eliminati",
-    "empty_hint": "La posta eliminata compare qui solo se l'amministratore ha attivato in Stalwart l'archiviazione degli elementi eliminati.",
+    "empty_hint": "La posta eliminata compare qui solo se l'amministratore ha attivato in StarMail l'archiviazione degli elementi eliminati.",
     "restore_gone": "{count, plural, one {# messaggio non era più nell'archivio: è stato ripristinato altrove o il server non lo conserva più.} other {# messaggi non erano più nell'archivio: sono stati ripristinati altrove o il server non li conserva più.}}",
     "show_older": "Mostra i più vecchi"
   },
@@ -6614,7 +6614,7 @@
     "label": "Blocca il mio calendario",
     "description": "Aggiunge un evento occupato per il periodo di assenza, così nessuno ti fissa riunioni in quei giorni.",
     "no_access_managed": "Non è possibile bloccare il calendario di questo account: non hai accesso in scrittura.",
-    "no_calendar": "Impossibile bloccare il calendario: Bulwark non ha trovato un calendario a cui aggiungere l’evento.",
+    "no_calendar": "Impossibile bloccare il calendario: StarMail non ha trovato un calendario a cui aggiungere l’evento.",
     "filter_warning": "Attivandolo, il tuo script di filtri viene disattivato finché la risposta è attiva."
   },
   "calendar_delegate": {
@@ -6754,13 +6754,13 @@
     "slot": "{day}, dalle {start} alle {end}",
     "none": "Nessun orario libero nei prossimi 10 giorni lavorativi.",
     "rate_limited": "Troppe richieste nell’ultimo minuto. Riprova tra un minuto.",
-    "unavailable": "La disponibilità non è accessibile su questo server, quindi Bulwark non può suggerire orari.",
+    "unavailable": "La disponibilità non è accessibile su questo server, quindi StarMail non può suggerire orari.",
     "reason_external": "esterno alla tua organizzazione",
     "reason_unknown": "orari occupati sconosciuti",
     "reason_not_found": "non trovato su questo server",
     "reason_error": "impossibile controllare",
-    "unknown_note": "Bulwark vede gli orari occupati solo nei calendari condivisi con te. Per queste persone non può distinguere libero da non condiviso.",
-    "directory_off": "Bulwark non può cercare persone su questo server. L’amministratore può attivare le query della rubrica in Stalwart.",
+    "unknown_note": "StarMail vede gli orari occupati solo nei calendari condivisi con te. Per queste persone non può distinguere libero da non condiviso.",
+    "directory_off": "StarMail non può cercare persone su questo server. L’amministratore può attivare le query della rubrica in StarMail.",
     "not_looked_up": "Impossibile cercare questo indirizzo"
   },
   "team_availability": {
@@ -6815,7 +6815,7 @@
     "loading_principals": "Caricamento utenti…",
     "no_principals": "Nessun altro utente o gruppo trovato.",
     "no_match": "Nessun risultato.",
-    "directory_restricted": "Il tuo server non consente di sfogliare la directory degli utenti, quindi vengono elencati solo i tuoi gruppi e le persone che hanno condiviso qualcosa con te. Un amministratore può attivare le query sulla directory nelle impostazioni di condivisione di Stalwart.",
+    "directory_restricted": "Il tuo server non consente di sfogliare la directory degli utenti, quindi vengono elencati solo i tuoi gruppi e le persone che hanno condiviso qualcosa con te. Un amministratore può attivare le query sulla directory nelle impostazioni di condivisione di StarMail.",
     "directory_not_browsable": "Il tuo server non ti consente di sfogliare la directory degli utenti.",
     "directory_failed": "Impossibile caricare l'elenco di utenti e gruppi.",
     "remove": "Rimuovi accesso",
@@ -6880,7 +6880,7 @@
     "lookup_failed": "Impossibile cercare questo indirizzo.",
     "is_you": "Sei tu.",
     "known_only": "Sono elencati solo i tuoi gruppi e le persone che hanno condiviso qualcosa con te.",
-    "directory_off_note": "L'amministratore deve attivare le ricerche nella directory in Stalwart prima che tu possa aggiungere una persona nuova.",
+    "directory_off_note": "L'amministratore deve attivare le ricerche nella directory in StarMail prima che tu possa aggiungere una persona nuova.",
     "directory_failed": "Impossibile caricare l'elenco di persone e gruppi.",
     "what": "Cosa",
     "mail": "Posta",
@@ -6905,7 +6905,7 @@
     "rights_write_hint": "Anche archiviare, contrassegnare ed eliminare posta, e modificare eventi e contatti.",
     "rights_keep": "Lascia com'è",
     "rights_keep_hint": "Ciò che ha già mantiene i suoi permessi; ciò che viene aggiunto riceve i permessi del resto di quel tipo, oppure la lettura.",
-    "send_note": "I delegati possono leggere e organizzare la tua posta e il tuo calendario. Stalwart non permette loro di inviare come te o per tuo conto. Per condividere un indirizzo tra più persone, chiedi all'amministratore una casella condivisa.",
+    "send_note": "I delegati possono leggere e organizzare la tua posta e il tuo calendario. StarMail non permette loro di inviare come te o per tuo conto. Per condividere un indirizzo tra più persone, chiedi all'amministratore una casella condivisa.",
     "apply_add": "Dai accesso",
     "apply_change": "Salva",
     "partial_title": "Non è stato possibile modificare questi elementi. Il resto è fatto.",
@@ -7103,14 +7103,14 @@
     "clear_confirm": "Svuota",
     "persist_refused": "Questo browser può eliminare la posta conservata quando lo spazio scarseggia. Installare l'app di solito lo evita.",
     "persist_retry": "Chiedi al browser di conservarla",
-    "safari_hint": "Safari elimina i dati di un sito dopo 7 giorni senza visite. Aggiungi Bulwark alla schermata Home o al Dock per conservare la tua posta su questo dispositivo.",
+    "safari_hint": "Safari elimina i dati di un sito dopo 7 giorni senza visite. Aggiungi StarMail alla schermata Home o al Dock per conservare la tua posta su questo dispositivo.",
     "evicted": "Il browser ha eliminato la posta conservata su questo dispositivo. Viene scaricata di nuovo.",
     "evicted_lost": "{count, plural, one {# messaggio o modifica non inviati sono andati persi.} other {# messaggi o modifiche non inviati sono andati persi.}}",
     "evicted_dismiss": "OK",
     "storage_full_title": "Lo spazio del dispositivo è esaurito.",
-    "storage_full_text": "Bulwark ha smesso di salvare la posta qui. Conserva meno posta o svuota questo account per fare spazio.",
+    "storage_full_text": "StarMail ha smesso di salvare la posta qui. Conserva meno posta o svuota questo account per fare spazio.",
     "open_settings": "Apri impostazioni",
-    "default_on": "Bulwark conserva la tua posta su questo dispositivo, così funziona anche senza connessione. Puoi cambiarlo nelle impostazioni.",
+    "default_on": "StarMail conserva la tua posta su questo dispositivo, così funziona anche senza connessione. Puoi cambiarlo nelle impostazioni.",
     "conflict_calendar": "Evento del calendario",
     "conflict_contacts": "Contatto",
     "kept_files_title": "File conservati offline",
@@ -7588,7 +7588,7 @@
       },
       "ui_tasks": {
         "title": "Aggiungere elementi alla vista attività",
-        "body": "Mostrare le proprie sezioni nei dettagli di un'attività, pulsanti nell'elenco delle attività e un proprio elenco delle attività al posto di quello di Bulwark."
+        "body": "Mostrare le proprie sezioni nei dettagli di un'attività, pulsanti nell'elenco delle attività e un proprio elenco delle attività al posto di quello di StarMail."
       },
       "ui_files": {
         "title": "Aggiungere elementi alla vista file",
@@ -8447,7 +8447,7 @@
     "other_ways": "Altri modi per accedere",
     "trouble": "Problemi?",
     "trouble_cors": "Il tuo server di posta deve consentire l'accesso da questo sito. Se l'accesso non riesce, chiedi a chi gestisce il server di posta di consentirlo.",
-    "provider_unsupported": "{provider} non offre JMAP, il modo in cui Bulwark parla con i server di posta, quindi Bulwark non può ancora collegarsi direttamente."
+    "provider_unsupported": "{provider} non offre JMAP, il modo in cui StarMail parla con i server di posta, quindi StarMail non può ancora collegarsi direttamente."
   },
   "login_a11y": {
     "caps_lock_on": "Bloc Maiusc è attivo",

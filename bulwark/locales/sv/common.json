@@ -1,7 +1,7 @@
 {
   "policy_impact": {
     "title": "Uppskatta antalet berörda konton",
-    "description": "Ange ett konto per rad följt av adresserna till kontots grupper. Skilj adresserna åt med mellanslag eller kommatecken. Du kan ange högst 5 000 rader och 512 KiB text. Bulwark kontrollerar bara det här urvalet i din webbläsare. Urvalet rensas när du stänger avsnittet.",
+    "description": "Ange ett konto per rad följt av adresserna till kontots grupper. Skilj adresserna åt med mellanslag eller kommatecken. Du kan ange högst 5 000 rader och 512 KiB text. StarMail kontrollerar bara det här urvalet i din webbläsare. Urvalet rensas när du stänger avsnittet.",
     "sample": "Konto- och gruppadresser",
     "estimate": "Uppskatta påverkan",
     "clear": "Rensa urvalet",
@@ -637,11 +637,11 @@
     "too_long": "Namnet är för långt.",
     "loading": "Läser in…",
     "unsupported": "Den här e-postservern kan inte spara delade etiketter, så brevlådan visar dina egna etiketter.",
-    "unavailable": "Det gick inte att läsa in brevlådans delade etiketter, så den visar dina egna etiketter. Bulwark försöker igen senare.",
+    "unavailable": "Det gick inte att läsa in brevlådans delade etiketter, så den visar dina egna etiketter. StarMail försöker igen senare.",
     "no_rights": "Du kan använda de här etiketterna, men du kan inte ändra dem i den här brevlådan.",
     "too_many": "Det finns för många delade etiketter. Ta bort några innan du lägger till fler.",
-    "save_failed": "Det gick inte att spara de delade etiketterna. Bulwark försöker igen när servern svarar.",
-    "save_pending": "Inte sparat ännu. Bulwark försöker igen när servern svarar."
+    "save_failed": "Det gick inte att spara de delade etiketterna. StarMail försöker igen när servern svarar.",
+    "save_pending": "Inte sparat ännu. StarMail försöker igen när servern svarar."
   },
   "email_viewer": {
     "copy_link_address": "Kopiera länkadress",
@@ -1377,7 +1377,7 @@
     "send_offline": "Du verkar vara offline. Meddelandet finns kvar här; skicka det igen när du är online.",
     "archive_after_reply_queued": "Ditt meddelande skickas när du är online igen. Originalet finns kvar i inkorgen.",
     "send_timeout": "Servern slutade svara. Kontrollera Skickat innan du skickar igen – meddelandet kan ha gått iväg.",
-    "submission_quota": "Servern har för många skickade meddelanden för det här kontot. Bulwark tog bort dem den kunde; om problemet kvarstår ber du administratören höja gränsen för e-postutskick.",
+    "submission_quota": "Servern har för många skickade meddelanden för det här kontot. StarMail tog bort dem den kunde; om problemet kvarstår ber du administratören höja gränsen för e-postutskick.",
     "submission_limit": "Servern vägrade skicka meddelandet eftersom en gräns nåddes: {reason}",
     "recipients_refused": "Inte skickat: servern nekade {recipients}.",
     "recipients_partly_refused": "Servern nekade {recipients}. Övriga mottagare får meddelandet.",
@@ -3208,7 +3208,7 @@
         "button": "Importera"
       },
       "about": {
-        "title": "Bulwark Webmail",
+        "title": "StarMail Webmail",
         "source_code": "Källkod"
       },
       "spam_siege": {
@@ -4103,7 +4103,7 @@
     "mountain_view_description": "Sökning överst, meddelanden öppnas i full bredd"
   },
   "setup": {
-    "title": "Installation av Bulwark Webmail",
+    "title": "Installation av StarMail Webmail",
     "loading": "Läser in…",
     "back": "Tillbaka",
     "next": "Nästa",
@@ -4122,7 +4122,7 @@
       "title": "Fler inställningar",
       "secret_own": "Egen sessionshemlighet",
       "logs": "loggar som {format} från {level}",
-      "branding_default": "Bulwark-profil",
+      "branding_default": "StarMail-profil",
       "branding_custom": "egen profil",
       "sync_off": "synkning av inställningar av",
       "telemetry_on": "användningsstatistik på",
@@ -5958,7 +5958,7 @@
     "label": "Blockera min kalender",
     "description": "Lägger till en upptagen händelse för tiden du är borta, så att ingen bokar möten med dig då.",
     "no_access_managed": "Kalendern för det här kontot kan inte blockeras: du har inte skrivbehörighet till den.",
-    "no_calendar": "Din kalender kan inte blockeras: Bulwark hittade ingen kalender att lägga till händelsen i.",
+    "no_calendar": "Din kalender kan inte blockeras: StarMail hittade ingen kalender att lägga till händelsen i.",
     "filter_warning": "Om du slår på det här stängs ditt eget filterskript av medan svaret är aktivt."
   },
   "calendar_delegate": {
@@ -6098,13 +6098,13 @@
     "slot": "{day}, {start} till {end}",
     "none": "Ingen ledig tid de närmaste 10 arbetsdagarna.",
     "rate_limited": "För många sökningar den senaste minuten. Försök igen om en minut.",
-    "unavailable": "Ledig/upptagen är inte tillgängligt på den här servern, så Bulwark kan inte föreslå tider.",
+    "unavailable": "Ledig/upptagen är inte tillgängligt på den här servern, så StarMail kan inte föreslå tider.",
     "reason_external": "utanför din organisation",
     "reason_unknown": "upptagna tider okända",
     "reason_not_found": "hittades inte på den här servern",
     "reason_error": "kunde inte kontrolleras",
-    "unknown_note": "Bulwark ser bara upptagna tider i kalendrar som delats med dig. För de här personerna kan det inte avgöra om de är lediga eller inte delar.",
-    "directory_off": "Bulwark kan inte slå upp personer på den här servern. Din administratör kan aktivera katalogsökningar i Stalwart.",
+    "unknown_note": "StarMail ser bara upptagna tider i kalendrar som delats med dig. För de här personerna kan det inte avgöra om de är lediga eller inte delar.",
+    "directory_off": "StarMail kan inte slå upp personer på den här servern. Din administratör kan aktivera katalogsökningar i StarMail.",
     "not_looked_up": "Det gick inte att slå upp den här adressen"
   },
   "team_availability": {
@@ -6159,7 +6159,7 @@
     "loading_principals": "Läser in användare…",
     "no_principals": "Inga andra användare eller grupper hittades.",
     "no_match": "Inga träffar.",
-    "directory_restricted": "Din server tillåter inte att man bläddrar i användarkatalogen, så endast dina grupper och personer som har delat med dig visas. En administratör kan slå på katalogfrågor i Stalwarts delningsinställningar.",
+    "directory_restricted": "Din server tillåter inte att man bläddrar i användarkatalogen, så endast dina grupper och personer som har delat med dig visas. En administratör kan slå på katalogfrågor i StarMails delningsinställningar.",
     "directory_not_browsable": "Din server låter dig inte bläddra i användarkatalogen.",
     "directory_failed": "Det gick inte att läsa in listan över användare och grupper.",
     "remove": "Ta bort åtkomst",
@@ -6224,7 +6224,7 @@
     "lookup_failed": "Det gick inte att slå upp adressen.",
     "is_you": "Det är du.",
     "known_only": "Endast dina grupper och personer som har delat något med dig visas.",
-    "directory_off_note": "Din administratör måste slå på katalogsökningar i Stalwart innan du kan lägga till någon ny.",
+    "directory_off_note": "Din administratör måste slå på katalogsökningar i StarMail innan du kan lägga till någon ny.",
     "directory_failed": "Det gick inte att läsa in listan över personer och grupper.",
     "what": "Vad",
     "mail": "E-post",
@@ -6249,7 +6249,7 @@
     "rights_write_hint": "Även arkivera, stjärnmärka och ta bort e-post samt ändra händelser och kontakter.",
     "rights_keep": "Behåll som det är",
     "rights_keep_hint": "Det de har behåller sina rättigheter; allt som läggs till får de rättigheter som resten av den typen har, eller läs.",
-    "send_note": "Ombud kan läsa och organisera din e-post och kalender. Stalwart låter dem inte skicka som du eller å dina vägnar. Om du vill dela en adress mellan flera personer kan du be din administratör om en delad brevlåda.",
+    "send_note": "Ombud kan läsa och organisera din e-post och kalender. StarMail låter dem inte skicka som du eller å dina vägnar. Om du vill dela en adress mellan flera personer kan du be din administratör om en delad brevlåda.",
     "apply_add": "Ge åtkomst",
     "apply_change": "Spara",
     "partial_title": "De här kunde inte ändras. Resten är klart.",
@@ -6351,7 +6351,7 @@
     "start_tour": "Starta rundturen"
   },
   "demo_welcome": {
-    "title": "Välkommen till Bulwark Mail",
+    "title": "Välkommen till StarMail",
     "description": "Utforska en fullfjädrad webbpostklient – direkt i din webbläsare. All data stannar på din enhet, så prova allt du vill.",
     "feature_email": "Läs och skriv e-post",
     "feature_organize": "Etiketter, stjärnor och mappar",
@@ -6798,9 +6798,9 @@
     "cancelled_hint": "För att fortsätta senare, importera samma filer till samma mapp igen.",
     "close": "Stäng",
     "pst_note": "Bara e-post importeras från Outlook-filer. Kontakter, kalenderposter och uppgifter räknas men lämnas utanför.",
-    "pst_error_encrypted": "Den här Outlook-filen använder stark kryptering som Bulwark inte kan läsa. Exportera e-posten till en ny .pst-fil utan kryptering i Outlook.",
-    "pst_error_not_pst": "Den här filen är inte en Outlook-datafil som Bulwark kan läsa.",
-    "pst_error_unreadable": "Bulwark kunde inte läsa den här Outlook-filen.",
+    "pst_error_encrypted": "Den här Outlook-filen använder stark kryptering som StarMail inte kan läsa. Exportera e-posten till en ny .pst-fil utan kryptering i Outlook.",
+    "pst_error_not_pst": "Den här filen är inte en Outlook-datafil som StarMail kan läsa.",
+    "pst_error_unreadable": "StarMail kunde inte läsa den här Outlook-filen.",
     "pst_error_worker": "Läsaren för Outlook-filer lästes inte in. Läs om sidan och försök igen.",
     "error_over_quota": "Brevlådan är full, så importen stoppades. Frigör plats och importera samma filer till samma mapp igen för att fortsätta.",
     "error_forbidden": "Du får inte lägga till e-post i den här mappen, så importen stoppades.",
@@ -6917,13 +6917,13 @@
     "restore": "Återställ",
     "restored": "{count, plural, one {# meddelande är} other {# meddelanden är}} på väg tillbaka till din inkorg.",
     "restore_partial": "{count, plural, one {# meddelande kunde inte återställas. Det förblir markerat så att du kan försöka igen.} other {# meddelanden kunde inte återställas. De förblir markerade så att du kan försöka igen.}}",
-    "restore_hint": "Återställd e-post hamnar i din inkorg som oläst, sorterad efter sitt ursprungliga datum, så den kan ligga långt ner i listan. Servern återställer den i bakgrunden. Om det misslyckas där går meddelandet förlorat och Bulwark kan inte säga det.",
+    "restore_hint": "Återställd e-post hamnar i din inkorg som oläst, sorterad efter sitt ursprungliga datum, så den kan ligga långt ner i listan. Servern återställer den i bakgrunden. Om det misslyckas där går meddelandet förlorat och StarMail kan inte säga det.",
     "unknown_sender": "Okänd avsändare",
     "no_subject": "(inget ämne)",
     "deleted_on": "Borttaget {date}",
     "trash_hint": "Borttaget permanent av misstag?",
     "trash_link": "Återställ borttagna objekt",
-    "empty_hint": "Borttagen e-post visas bara här om din administratör har aktiverat arkivering av borttagna objekt i Stalwart.",
+    "empty_hint": "Borttagen e-post visas bara här om din administratör har aktiverat arkivering av borttagna objekt i StarMail.",
     "restore_gone": "{count, plural, one {# meddelande fanns inte längre i arkivet: det återställdes någon annanstans eller servern slutade spara det.} other {# meddelanden fanns inte längre i arkivet: de återställdes någon annanstans eller servern slutade spara dem.}}",
     "show_older": "Visa äldre"
   },
@@ -7106,14 +7106,14 @@
     "clear_confirm": "Rensa",
     "persist_refused": "Den här webbläsaren kan ta bort den sparade e-posten när utrymmet börjar ta slut. Att installera appen brukar förhindra det.",
     "persist_retry": "Be webbläsaren behålla den",
-    "safari_hint": "Safari tar bort en webbplats data efter 7 dagar utan besök. Lägg till Bulwark på hemskärmen eller i Dock för att behålla din e-post på den här enheten.",
+    "safari_hint": "Safari tar bort en webbplats data efter 7 dagar utan besök. Lägg till StarMail på hemskärmen eller i Dock för att behålla din e-post på den här enheten.",
     "evicted": "Webbläsaren tog bort e-posten som sparats på den här enheten. Den laddas ner igen.",
     "evicted_lost": "{count, plural, one {# oskickat meddelande eller ändring gick förlorat.} other {# oskickade meddelanden eller ändringar gick förlorade.}}",
     "evicted_dismiss": "OK",
     "storage_full_title": "Enhetens lagringsutrymme är fullt.",
-    "storage_full_text": "Bulwark har slutat spara e-post här. Behåll mindre e-post eller rensa det här kontot för att frigöra plats.",
+    "storage_full_text": "StarMail har slutat spara e-post här. Behåll mindre e-post eller rensa det här kontot för att frigöra plats.",
     "open_settings": "Öppna inställningarna",
-    "default_on": "Bulwark behåller din e-post på den här enheten så att den fungerar utan anslutning. Du kan ändra det i Inställningar.",
+    "default_on": "StarMail behåller din e-post på den här enheten så att den fungerar utan anslutning. Du kan ändra det i Inställningar.",
     "conflict_calendar": "Kalenderhändelse",
     "conflict_contacts": "Kontakt",
     "kept_files_title": "Filer som behålls offline",
@@ -7563,7 +7563,7 @@
       },
       "ui_tasks": {
         "title": "Lägg till i uppgifter",
-        "body": "Visa egna avsnitt i en uppgifts detaljer, knappar i uppgiftslistan och en egen uppgiftslista i stället för Bulwarks."
+        "body": "Visa egna avsnitt i en uppgifts detaljer, knappar i uppgiftslistan och en egen uppgiftslista i stället för StarMails."
       },
       "ui_files": {
         "title": "Lägg till i filer",
@@ -8450,7 +8450,7 @@
     "other_ways": "Andra sätt att logga in",
     "trouble": "Har du problem?",
     "trouble_cors": "Din e-postserver måste tillåta inloggningar från den här webbplatsen. Om inloggningen misslyckas ber du den som driver din e-postserver att tillåta det.",
-    "provider_unsupported": "{provider} erbjuder inte JMAP, sättet som Bulwark kommunicerar med e-postservrar på, så Bulwark kan inte ansluta direkt till det än."
+    "provider_unsupported": "{provider} erbjuder inte JMAP, sättet som StarMail kommunicerar med e-postservrar på, så StarMail kan inte ansluta direkt till det än."
   },
   "login_a11y": {
     "caps_lock_on": "Caps Lock är på",

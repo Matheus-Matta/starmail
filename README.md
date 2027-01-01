@@ -114,6 +114,14 @@ lists the control plane's dependencies. Anyone who offers a modified StarMail
 over a network must offer its source to its users (AGPL section 13; see
 `STARMAIL_SOURCE_URL` in [LICENSE_BOUNDARY.md](LICENSE_BOUNDARY.md)).
 
+The screens say StarMail: the webmail is "StarMail Webmail", with StarMail
+logos (`bulwark/public/branding/StarMail_*`). `scripts/rebrand-webmail.py`
+rewrites the translations, and is run again after every upstream sync of
+`bulwark/` (CI runs it with `--check`). Strings that name a real Bulwark or
+Stalwart product (Bulwark's licence, mobile and desktop apps, push relay,
+telemetry, version requirements, administration screens) keep their names.
+Bulwark's credit stays in Settings > About and in `bulwark/NOTICE`.
+
 ## Documents
 
 - [Implementation plan](IMPLEMENTATION_PLAN.md)

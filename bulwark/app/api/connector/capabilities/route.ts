@@ -36,7 +36,7 @@ export async function GET() {
     {
       product: 'bulwark-webmail',
       appName:
-        configManager.get<string>('appName', '') || process.env.NEXT_PUBLIC_APP_NAME || 'Bulwark',
+        configManager.get<string>('appName', '') || process.env.NEXT_PUBLIC_APP_NAME || 'StarMail',
       connectorPath: '/connector',
       targets: TARGET_NAMES,
     },

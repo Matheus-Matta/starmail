@@ -63,3 +63,18 @@ Third-party data:
   mwgg/Airports (https://github.com/mwgg/Airports), Copyright (c) 2014 mwgg,
   licensed under the MIT License, whose text is the same as the one quoted
   above.
+
+StarMail modifications:
+
+This copy of Bulwark Webmail is modified by the StarMail project
+(https://github.com/Matheus-Matta/starmail) and is distributed as part of
+it under the same licence, AGPL-3.0-only. The changes include:
+
+- the StarMail administration console (app/(main)/starmail, lib/starmail);
+- the StarMail name and logos in the screens and their defaults
+  (locales, public/branding/StarMail_*, scripts/rebrand-webmail.py in the
+  StarMail repository), with Bulwark's credit kept in Settings > About;
+- the changes recorded in the StarMail repository's history, which is
+  the list of every modified file and when it changed.
+
+"Bulwark" is its authors' name. StarMail does not present itself as Bulwark.

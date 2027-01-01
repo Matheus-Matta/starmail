@@ -1,7 +1,7 @@
 {
   "policy_impact": {
     "title": "Estimate affected accounts",
-    "description": "Use one line per account, followed by its group addresses. Separate addresses with spaces or commas. Up to 5,000 lines and 512 KiB of text. Bulwark checks only this sample in your browser. Closing this section clears it.",
+    "description": "Use one line per account, followed by its group addresses. Separate addresses with spaces or commas. Up to 5,000 lines and 512 KiB of text. StarMail checks only this sample in your browser. Closing this section clears it.",
     "sample": "Account and group addresses",
     "estimate": "Estimate impact",
     "clear": "Clear sample",
@@ -637,11 +637,11 @@
     "too_long": "This name is too long.",
     "loading": "Loading…",
     "unsupported": "This mail server can't keep shared tags, so this mailbox shows your own tags.",
-    "unavailable": "Couldn't load the shared tags of this mailbox, so it shows your own tags. Bulwark tries again later.",
+    "unavailable": "Couldn't load the shared tags of this mailbox, so it shows your own tags. StarMail tries again later.",
     "no_rights": "You can use these tags, but you can't change them in this mailbox.",
     "too_many": "There are too many shared tags. Delete some before adding more.",
-    "save_failed": "Couldn't save the shared tags. Bulwark tries again when the server answers.",
-    "save_pending": "Not saved yet. Bulwark tries again when the server answers."
+    "save_failed": "Couldn't save the shared tags. StarMail tries again when the server answers.",
+    "save_pending": "Not saved yet. StarMail tries again when the server answers."
   },
   "email_viewer": {
     "copy_link_address": "Copy link address",
@@ -1377,7 +1377,7 @@
     "send_offline": "You seem to be offline. The message is still here, send it again once you are back online.",
     "archive_after_reply_queued": "Your message will be sent when you are back online. The original stays in your Inbox.",
     "send_timeout": "The server stopped responding. Check your Sent folder before sending again — the message may have gone out.",
-    "submission_quota": "The server has too many sent-message records for this account. Bulwark removed the ones it could; if this keeps happening, ask your administrator to raise the email submission limit.",
+    "submission_quota": "The server has too many sent-message records for this account. StarMail removed the ones it could; if this keeps happening, ask your administrator to raise the email submission limit.",
     "submission_limit": "The server refused to send the message because a limit was reached: {reason}",
     "recipients_refused": "Not sent: the server refused {recipients}.",
     "recipients_partly_refused": "The server refused {recipients}. The other recipients get the message.",
@@ -3205,8 +3205,9 @@
         "button": "Import"
       },
       "about": {
-        "title": "Bulwark Webmail",
-        "source_code": "Source code"
+        "title": "StarMail Webmail",
+        "source_code": "Source code",
+        "based_on": "Based on Bulwark Webmail, free software under the AGPL-3.0"
       },
       "spam_siege": {
         "title": "Spam Siege",
@@ -4100,7 +4101,7 @@
     "mountain_view_description": "Search across the top, messages open full width"
   },
   "setup": {
-    "title": "Bulwark Webmail setup",
+    "title": "StarMail Webmail setup",
     "loading": "Loading…",
     "back": "Back",
     "next": "Next",
@@ -4119,7 +4120,7 @@
       "title": "More settings",
       "secret_own": "Own session secret",
       "logs": "logs as {format} at {level}",
-      "branding_default": "Bulwark branding",
+      "branding_default": "StarMail branding",
       "branding_custom": "your own branding",
       "sync_off": "settings sync off",
       "telemetry_on": "usage stats on",
@@ -5955,7 +5956,7 @@
     "label": "Block my calendar",
     "description": "Adds a busy event for the time you’re away, so nobody books meetings with you then.",
     "no_access_managed": "The calendar of this account can’t be blocked: you don’t have write access to it.",
-    "no_calendar": "Your calendar can’t be blocked: Bulwark found no calendar to add the event to.",
+    "no_calendar": "Your calendar can’t be blocked: StarMail found no calendar to add the event to.",
     "filter_warning": "Turning this on switches off your own filter script while the reply is active."
   },
   "calendar_delegate": {
@@ -6095,13 +6096,13 @@
     "slot": "{day}, {start} to {end}",
     "none": "No free time in the next 10 working days.",
     "rate_limited": "Too many lookups in the last minute. Try again in a minute.",
-    "unavailable": "Free/busy isn’t available on this server, so Bulwark can’t suggest times.",
+    "unavailable": "Free/busy isn’t available on this server, so StarMail can’t suggest times.",
     "reason_external": "outside your organisation",
     "reason_unknown": "busy times unknown",
     "reason_not_found": "not found on this server",
     "reason_error": "couldn’t be checked",
-    "unknown_note": "Bulwark only sees busy times in calendars shared with you. For these people it can’t tell free from not shared.",
-    "directory_off": "Bulwark can’t look up people on this server. Your administrator can turn on directory queries in Stalwart.",
+    "unknown_note": "StarMail only sees busy times in calendars shared with you. For these people it can’t tell free from not shared.",
+    "directory_off": "StarMail can’t look up people on this server. Your administrator can turn on directory queries in StarMail.",
     "not_looked_up": "Couldn’t look up this address"
   },
   "team_availability": {
@@ -6156,7 +6157,7 @@
     "loading_principals": "Loading users…",
     "no_principals": "No other users or groups found.",
     "no_match": "No matches.",
-    "directory_restricted": "Your server doesn't allow browsing its user directory, so only your groups and people who have shared with you are listed. An administrator can turn on directory queries in Stalwart's sharing settings.",
+    "directory_restricted": "Your server doesn't allow browsing its user directory, so only your groups and people who have shared with you are listed. An administrator can turn on directory queries in StarMail's sharing settings.",
     "directory_not_browsable": "Your server doesn't let you browse its user directory.",
     "directory_failed": "Couldn't load the list of users and groups.",
     "remove": "Remove access",
@@ -6221,7 +6222,7 @@
     "lookup_failed": "Couldn't look up this address.",
     "is_you": "That's you.",
     "known_only": "Only your groups and people who have shared something with you are listed.",
-    "directory_off_note": "Your administrator has to turn on directory lookups in Stalwart before you can add someone new.",
+    "directory_off_note": "Your administrator has to turn on directory lookups in StarMail before you can add someone new.",
     "directory_failed": "Couldn't load the list of people and groups.",
     "what": "What",
     "mail": "Mail",
@@ -6246,7 +6247,7 @@
     "rights_write_hint": "Also file, flag and delete mail, and change events and contacts.",
     "rights_keep": "Keep as it is",
     "rights_keep_hint": "What they have keeps its rights; anything added gets the rights the rest of that type has, or read.",
-    "send_note": "Delegates can read and organise your mail and calendar. Stalwart doesn't let them send as you or on your behalf. To share one address between several people, ask your administrator for a shared mailbox.",
+    "send_note": "Delegates can read and organise your mail and calendar. StarMail doesn't let them send as you or on your behalf. To share one address between several people, ask your administrator for a shared mailbox.",
     "apply_add": "Give access",
     "apply_change": "Save",
     "partial_title": "These couldn't be changed. The rest is done.",
@@ -6348,7 +6349,7 @@
     "start_tour": "Start Tour"
   },
   "demo_welcome": {
-    "title": "Welcome to Bulwark Mail",
+    "title": "Welcome to StarMail",
     "description": "Explore a fully-featured webmail client - right in your browser. All data stays on your device, so feel free to test everything.",
     "feature_email": "Read & compose email",
     "feature_organize": "Tags, stars & folders",
@@ -6795,9 +6796,9 @@
     "cancelled_hint": "To go on later, import the same files into the same folder again.",
     "close": "Close",
     "pst_note": "Only mail comes in from Outlook files. Contacts, calendar items and tasks are counted and left out.",
-    "pst_error_encrypted": "This Outlook file uses high encryption, which Bulwark can't read. In Outlook, export the mail to a new .pst file without encryption.",
-    "pst_error_not_pst": "This file isn't an Outlook data file Bulwark can read.",
-    "pst_error_unreadable": "Bulwark couldn't read this Outlook file.",
+    "pst_error_encrypted": "This Outlook file uses high encryption, which StarMail can't read. In Outlook, export the mail to a new .pst file without encryption.",
+    "pst_error_not_pst": "This file isn't an Outlook data file StarMail can read.",
+    "pst_error_unreadable": "StarMail couldn't read this Outlook file.",
     "pst_error_worker": "The Outlook file reader didn't load. Reload the page and try again.",
     "error_over_quota": "The mailbox is full, so the import stopped. Make room and import the same files into the same folder again to go on.",
     "error_forbidden": "You may not add mail to this folder, so the import stopped.",
@@ -6914,13 +6915,13 @@
     "restore": "Restore",
     "restored": "{count, plural, one {# message is} other {# messages are}} on the way back to your Inbox.",
     "restore_partial": "{count, plural, one {# message couldn't be restored. It stays selected, so you can try again.} other {# messages couldn't be restored. They stay selected, so you can try again.}}",
-    "restore_hint": "Restored mail goes back to your Inbox as unread, sorted by its original date, so it may be far down the list. The server restores it in the background. If that fails there, the message is lost and Bulwark can't tell.",
+    "restore_hint": "Restored mail goes back to your Inbox as unread, sorted by its original date, so it may be far down the list. The server restores it in the background. If that fails there, the message is lost and StarMail can't tell.",
     "unknown_sender": "Unknown sender",
     "no_subject": "(no subject)",
     "deleted_on": "Deleted {date}",
     "trash_hint": "Deleted for good by mistake?",
     "trash_link": "Recover deleted items",
-    "empty_hint": "Deleted mail only shows up here if your administrator turned on archiving of deleted items in Stalwart.",
+    "empty_hint": "Deleted mail only shows up here if your administrator turned on archiving of deleted items in StarMail.",
     "restore_gone": "{count, plural, one {# message was no longer in the archive: it was restored elsewhere or the server stopped keeping it.} other {# messages were no longer in the archive: they were restored elsewhere or the server stopped keeping them.}}",
     "show_older": "Show older"
   },
@@ -7103,14 +7104,14 @@
     "clear_confirm": "Clear",
     "persist_refused": "This browser may delete the kept mail when space runs low. Installing the app usually stops that.",
     "persist_retry": "Ask the browser to keep it",
-    "safari_hint": "Safari deletes a site's data after 7 days without a visit. Add Bulwark to your Home Screen or Dock to keep your mail on this device.",
+    "safari_hint": "Safari deletes a site's data after 7 days without a visit. Add StarMail to your Home Screen or Dock to keep your mail on this device.",
     "evicted": "The browser deleted the mail kept on this device. It's downloading again.",
     "evicted_lost": "{count, plural, one {# unsent message or change was lost.} other {# unsent messages or changes were lost.}}",
     "evicted_dismiss": "OK",
     "storage_full_title": "Device storage is full.",
-    "storage_full_text": "Bulwark has stopped saving mail here. Keep less mail or clear this account to make room.",
+    "storage_full_text": "StarMail has stopped saving mail here. Keep less mail or clear this account to make room.",
     "open_settings": "Open settings",
-    "default_on": "Bulwark keeps your mail on this device, so it works without a connection. You can change this in Settings.",
+    "default_on": "StarMail keeps your mail on this device, so it works without a connection. You can change this in Settings.",
     "conflict_calendar": "Calendar event",
     "conflict_contacts": "Contact",
     "kept_files_title": "Files kept offline",
@@ -7560,7 +7561,7 @@
       },
       "ui_tasks": {
         "title": "Add to tasks",
-        "body": "Show its own sections in a task's details, buttons in the task list, and its own task list in place of Bulwark's."
+        "body": "Show its own sections in a task's details, buttons in the task list, and its own task list in place of StarMail's."
       },
       "ui_files": {
         "title": "Add to files",
@@ -8447,7 +8448,7 @@
     "other_ways": "Other ways to sign in",
     "trouble": "Having trouble?",
     "trouble_cors": "Your mail server has to allow sign-ins from this website. If signing in fails, ask whoever runs your mail server to allow it.",
-    "provider_unsupported": "{provider} doesn't offer JMAP, the way Bulwark talks to mail servers, so Bulwark can't connect to it directly yet."
+    "provider_unsupported": "{provider} doesn't offer JMAP, the way StarMail talks to mail servers, so StarMail can't connect to it directly yet."
   },
   "login_a11y": {
     "caps_lock_on": "Caps Lock is on",

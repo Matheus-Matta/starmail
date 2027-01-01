@@ -124,7 +124,7 @@ export function eventToICS(event: CalendarEvent, options: EventICSOptions = {}):
   const now = formatNow();
   const lines: string[] = [
     "BEGIN:VCALENDAR",
-    "PRODID:-//Bulwark Mail//Bulwark Webmail//EN",
+    "PRODID:-//StarMail//StarMail Webmail//EN",
     "VERSION:2.0",
     "CALSCALE:GREGORIAN",
     `METHOD:${options.method ?? "PUBLISH"}`,

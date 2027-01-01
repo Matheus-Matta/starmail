@@ -20,7 +20,7 @@ export function imipCalendar(method: 'REQUEST' | 'CANCEL' | 'REPLY', uid: string
   const now = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
   const lines = [
     'BEGIN:VCALENDAR',
-    'PRODID:-//Bulwark Mail//Bulwark Webmail//EN',
+    'PRODID:-//StarMail//StarMail Webmail//EN',
     'VERSION:2.0',
     'CALSCALE:GREGORIAN',
     `METHOD:${method}`,

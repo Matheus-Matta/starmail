@@ -7,7 +7,7 @@ import { anniversaryDateToVcardString } from "./dates";
 
 // PRODID names the product that wrote the file, not the one that first made
 // the card, so the card's own prodId is not written back.
-const VCARD_PRODID = "-//Bulwark Mail//Bulwark Webmail//EN";
+const VCARD_PRODID = "-//StarMail//StarMail Webmail//EN";
 
 // JSContact timestamps are RFC 3339 (2025-07-28T12:17:00Z); vCard 4.0 wants
 // the ISO 8601 basic format (RFC 6350 §4.3.5): 20250728T121700Z.

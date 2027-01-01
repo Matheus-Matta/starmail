@@ -567,7 +567,7 @@ describe("vCard 4.0 export (issue #1407)", () => {
     expect(vcf).toBe([
       "BEGIN:VCARD",
       "VERSION:4.0",
-      "PRODID:-//Bulwark Mail//Bulwark Webmail//EN",
+      "PRODID:-//StarMail//StarMail Webmail//EN",
       "UID;VALUE=text:sabre-vobject-5e64d0ac-69da-4393-bfe4-87844b9a7db6",
       "REV:20250728T121700Z",
       "N:Doe;Jane;;;",
@@ -1313,7 +1313,7 @@ describe('vCard export', () => {
       [
         "BEGIN:VCARD",
         "VERSION:4.0",
-        "PRODID:-//Bulwark Mail//Bulwark Webmail//EN",
+        "PRODID:-//StarMail//StarMail Webmail//EN",
         "UID:urn:uuid:9f2a",
         "KIND:group",
         "N:;;;;",
@@ -1333,7 +1333,7 @@ describe('vCard export', () => {
       [
         "BEGIN:VCARD",
         "VERSION:4.0",
-        "PRODID:-//Bulwark Mail//Bulwark Webmail//EN",
+        "PRODID:-//StarMail//StarMail Webmail//EN",
         "UID:urn:uuid:0b6d",
         "KIND:individual",
         "REV:20250728T121700Z",

@@ -1,7 +1,7 @@
 {
   "policy_impact": {
     "title": "Novērtēt ietekmēto kontu skaitu",
-    "description": "Katrā rindā ievadiet vienu kontu un aiz tā norādiet konta grupu adreses. Atdaliet adreses ar atstarpēm vai komatiem. Var ievadīt līdz 5000 rindām un 512 KiB teksta. Bulwark jūsu pārlūkā pārbauda tikai šo izlasi. Aizverot sadaļu, izlase tiek dzēsta.",
+    "description": "Katrā rindā ievadiet vienu kontu un aiz tā norādiet konta grupu adreses. Atdaliet adreses ar atstarpēm vai komatiem. Var ievadīt līdz 5000 rindām un 512 KiB teksta. StarMail jūsu pārlūkā pārbauda tikai šo izlasi. Aizverot sadaļu, izlase tiek dzēsta.",
     "sample": "Kontu un grupu adreses",
     "estimate": "Novērtēt ietekmi",
     "clear": "Notīrīt izlasi",
@@ -637,11 +637,11 @@
     "too_long": "Šis nosaukums ir pārāk garš.",
     "loading": "Ielādē…",
     "unsupported": "Šis pasta serveris nevar glabāt kopīgotus tagus, tāpēc šī pastkaste rāda jūsu pašu tagus.",
-    "unavailable": "Neizdevās ielādēt šīs pastkastes kopīgotos tagus, tāpēc tā rāda jūsu pašu tagus. Bulwark mēģinās vēlreiz vēlāk.",
+    "unavailable": "Neizdevās ielādēt šīs pastkastes kopīgotos tagus, tāpēc tā rāda jūsu pašu tagus. StarMail mēģinās vēlreiz vēlāk.",
     "no_rights": "Jūs varat izmantot šos tagus, bet šajā pastkastē tos mainīt nevarat.",
     "too_many": "Kopīgoto tagu ir par daudz. Pirms pievienojat jaunus, izdzēsiet dažus.",
-    "save_failed": "Neizdevās saglabāt kopīgotos tagus. Bulwark mēģinās vēlreiz, kad serveris atbildēs.",
-    "save_pending": "Vēl nav saglabāts. Bulwark mēģinās vēlreiz, kad serveris atbildēs."
+    "save_failed": "Neizdevās saglabāt kopīgotos tagus. StarMail mēģinās vēlreiz, kad serveris atbildēs.",
+    "save_pending": "Vēl nav saglabāts. StarMail mēģinās vēlreiz, kad serveris atbildēs."
   },
   "email_viewer": {
     "copy_link_address": "Kopēt saites adresi",
@@ -1371,7 +1371,7 @@
     "send_failed": "Neizdevās nosūtīt vēstuli",
     "send_changed_while_sending": "Ziņojums mainījās sūtīšanas laikā. Pārbaudiet to un nosūtiet vēlreiz.",
     "send_timeout": "Serveris pārstāja atbildēt. Pirms sūtīt vēlreiz, pārbaudiet mapi Nosūtītie — ziņojums, iespējams, jau ir aizsūtīts.",
-    "submission_quota": "Serverī šim kontam ir pārāk daudz nosūtīto ziņojumu ierakstu. Bulwark noņēma tos, ko varēja; ja tas atkārtojas, lūdziet administratoram palielināt e-pasta sūtījumu ierobežojumu.",
+    "submission_quota": "Serverī šim kontam ir pārāk daudz nosūtīto ziņojumu ierakstu. StarMail noņēma tos, ko varēja; ja tas atkārtojas, lūdziet administratoram palielināt e-pasta sūtījumu ierobežojumu.",
     "submission_limit": "Serveris atteicās nosūtīt ziņojumu, jo ir sasniegts ierobežojums: {reason}",
     "recipients_refused": "Nav nosūtīts: serveris noraidīja {recipients}.",
     "recipients_partly_refused": "Serveris noraidīja {recipients}. Pārējie adresāti saņem ziņojumu.",
@@ -3195,7 +3195,7 @@
         "contacts_description": "Kontaktu sinhronizācija, adrešu grāmatu darbības un uzticamie sūtītāji"
       },
       "about": {
-        "title": "Bulwark Webmail",
+        "title": "StarMail Webmail",
         "source_code": "Pirmkods"
       },
       "spam_siege": {
@@ -4097,7 +4097,7 @@
     "mountain_view_description": "Meklēšana augšā visā platumā, ziņojumi atveras pilnā platumā"
   },
   "setup": {
-    "title": "Bulwark Webmail iestatīšana",
+    "title": "StarMail Webmail iestatīšana",
     "loading": "Ielādē…",
     "back": "Atpakaļ",
     "next": "Tālāk",
@@ -4116,7 +4116,7 @@
       "title": "Vairāk iestatījumu",
       "secret_own": "Savs sesijas noslēpums",
       "logs": "žurnāli kā {format} no līmeņa {level}",
-      "branding_default": "Bulwark zīmols",
+      "branding_default": "StarMail zīmols",
       "branding_custom": "savs zīmols",
       "sync_off": "iestatījumu sinhronizācija izslēgta",
       "telemetry_on": "lietojuma statistika ieslēgta",
@@ -6010,7 +6010,7 @@
     "start_tour": "Sākt ekskursiju"
   },
   "demo_welcome": {
-    "title": "Laipni lūdzam Bulwark Mail",
+    "title": "Laipni lūdzam StarMail",
     "description": "Atklājiet pilnvērtīgu tīmekļa e-pasta klientu tieši pārlūkā. Visi dati tiek glabāti jūsu ierīcē.",
     "feature_email": "Vēstuļu lasīšana un rakstīšana",
     "feature_organize": "Etiķetes, zvaigznītes un mapes",
@@ -6457,9 +6457,9 @@
     "cancelled_hint": "Lai turpinātu vēlāk, vēlreiz importējiet tos pašus failus tajā pašā mapē.",
     "close": "Aizvērt",
     "pst_note": "No Outlook failiem tiek pārnests tikai pasts. Kontakti, kalendāra vienumi un uzdevumi tiek saskaitīti un izlaisti.",
-    "pst_error_encrypted": "Šis Outlook fails izmanto augstu šifrēšanu, ko Bulwark nevar nolasīt. Programmā Outlook eksportējiet pastu jaunā .pst failā bez šifrēšanas.",
-    "pst_error_not_pst": "Šis fails nav Outlook datu fails, ko Bulwark var nolasīt.",
-    "pst_error_unreadable": "Bulwark nevarēja nolasīt šo Outlook failu.",
+    "pst_error_encrypted": "Šis Outlook fails izmanto augstu šifrēšanu, ko StarMail nevar nolasīt. Programmā Outlook eksportējiet pastu jaunā .pst failā bez šifrēšanas.",
+    "pst_error_not_pst": "Šis fails nav Outlook datu fails, ko StarMail var nolasīt.",
+    "pst_error_unreadable": "StarMail nevarēja nolasīt šo Outlook failu.",
     "pst_error_worker": "Outlook failu lasītājs netika ielādēts. Pārlādējiet lapu un mēģiniet vēlreiz.",
     "error_over_quota": "Pastkaste ir pilna, tāpēc importēšana apstājās. Atbrīvojiet vietu un vēlreiz importējiet tos pašus failus tajā pašā mapē, lai turpinātu.",
     "error_forbidden": "Šajā mapē nedrīkstat pievienot pastu, tāpēc importēšana apstājās.",
@@ -6576,13 +6576,13 @@
     "restore": "Atjaunot",
     "restored": "{count, plural, zero {# vēstules atgriežas} one {# vēstule atgriežas} other {# vēstules atgriežas}} jūsu Iesūtnē.",
     "restore_partial": "{count, plural, zero {# vēstules neizdevās atjaunot. Tās paliek atlasītas, lai varat mēģināt vēlreiz.} one {# vēstuli neizdevās atjaunot. Tā paliek atlasīta, lai varat mēģināt vēlreiz.} other {# vēstules neizdevās atjaunot. Tās paliek atlasītas, lai varat mēģināt vēlreiz.}}",
-    "restore_hint": "Atjaunotās vēstules atgriežas Iesūtnē kā nelasītas un sakārtotas pēc sākotnējā datuma, tāpēc tās var būt tālu lejā sarakstā. Serveris tās atjauno fonā. Ja tur tas neizdodas, vēstule tiek zaudēta, un Bulwark to nevar uzzināt.",
+    "restore_hint": "Atjaunotās vēstules atgriežas Iesūtnē kā nelasītas un sakārtotas pēc sākotnējā datuma, tāpēc tās var būt tālu lejā sarakstā. Serveris tās atjauno fonā. Ja tur tas neizdodas, vēstule tiek zaudēta, un StarMail to nevar uzzināt.",
     "unknown_sender": "Nezināms sūtītājs",
     "no_subject": "(bez temata)",
     "deleted_on": "Dzēsts {date}",
     "trash_hint": "Kļūdas pēc neatgriezeniski izdzēsts?",
     "trash_link": "Atjaunot dzēstos vienumus",
-    "empty_hint": "Dzēstās vēstules šeit parādās tikai tad, ja administrators Stalwart ir ieslēdzis dzēsto vienumu arhivēšanu.",
+    "empty_hint": "Dzēstās vēstules šeit parādās tikai tad, ja administrators StarMail ir ieslēdzis dzēsto vienumu arhivēšanu.",
     "restore_gone": "{count, plural, zero {# vēstules vairs nebija arhīvā: tās atjaunotas citur vai serveris tās vairs neglabā.} one {# vēstule vairs nebija arhīvā: tā atjaunota citur vai serveris to vairs neglabā.} other {# vēstules vairs nebija arhīvā: tās atjaunotas citur vai serveris tās vairs neglabā.}}",
     "show_older": "Rādīt vecākas"
   },
@@ -6611,7 +6611,7 @@
     "label": "Bloķēt manu kalendāru",
     "description": "Pievieno aizņemtu notikumu prombūtnes laikam, lai tad neviens neplānotu ar jums sapulces.",
     "no_access_managed": "Šī konta kalendāru nevar bloķēt: jums nav rakstīšanas piekļuves.",
-    "no_calendar": "Kalendāru nevar bloķēt: Bulwark neatrada kalendāru, kur pievienot notikumu.",
+    "no_calendar": "Kalendāru nevar bloķēt: StarMail neatrada kalendāru, kur pievienot notikumu.",
     "filter_warning": "To ieslēdzot, jūsu filtru skripts ir izslēgts, kamēr atbilde ir aktīva."
   },
   "calendar_delegate": {
@@ -6751,13 +6751,13 @@
     "slot": "{day}, {start} līdz {end}",
     "none": "Nākamajās 10 darba dienās nav brīva laika.",
     "rate_limited": "Pēdējā minūtē bija pārāk daudz vaicājumu. Mēģiniet vēlreiz pēc minūtes.",
-    "unavailable": "Šajā serverī nav pieejama brīvs/aizņemts informācija, tāpēc Bulwark nevar ieteikt laikus.",
+    "unavailable": "Šajā serverī nav pieejama brīvs/aizņemts informācija, tāpēc StarMail nevar ieteikt laikus.",
     "reason_external": "ārpus jūsu organizācijas",
     "reason_unknown": "aizņemtie laiki nav zināmi",
     "reason_not_found": "šajā serverī nav atrasts",
     "reason_error": "neizdevās pārbaudīt",
-    "unknown_note": "Bulwark redz aizņemtos laikus tikai kalendāros, kas kopīgoti ar jums. Šiem cilvēkiem tas nevar atšķirt brīvu laiku no nekopīgota kalendāra.",
-    "directory_off": "Bulwark šajā serverī nevar meklēt cilvēkus. Administrators var ieslēgt direktorija vaicājumus Stalwart.",
+    "unknown_note": "StarMail redz aizņemtos laikus tikai kalendāros, kas kopīgoti ar jums. Šiem cilvēkiem tas nevar atšķirt brīvu laiku no nekopīgota kalendāra.",
+    "directory_off": "StarMail šajā serverī nevar meklēt cilvēkus. Administrators var ieslēgt direktorija vaicājumus StarMail.",
     "not_looked_up": "Šo adresi neizdevās atrast"
   },
   "team_availability": {
@@ -6812,7 +6812,7 @@
     "loading_principals": "Ielādē lietotājus…",
     "no_principals": "Citi lietotāji vai grupas nav atrastas.",
     "no_match": "Nav atbilstību.",
-    "directory_restricted": "Jūsu serveris neļauj pārlūkot tā lietotāju direktoriju, tāpēc tiek parādītas tikai jūsu grupas un personas, kas ar jums kaut ko kopīgojušas. Administrators var ieslēgt direktorija vaicājumus Stalwart kopīgošanas iestatījumos.",
+    "directory_restricted": "Jūsu serveris neļauj pārlūkot tā lietotāju direktoriju, tāpēc tiek parādītas tikai jūsu grupas un personas, kas ar jums kaut ko kopīgojušas. Administrators var ieslēgt direktorija vaicājumus StarMail kopīgošanas iestatījumos.",
     "directory_not_browsable": "Jūsu serveris neļauj jums pārlūkot tā lietotāju direktoriju.",
     "directory_failed": "Neizdevās ielādēt lietotāju un grupu sarakstu.",
     "remove": "Noņemt piekļuvi",
@@ -6877,7 +6877,7 @@
     "lookup_failed": "Šo adresi neizdevās atrast.",
     "is_you": "Tas esat jūs.",
     "known_only": "Tiek rādītas tikai jūsu grupas un personas, kas ar jums kaut ko kopīgojušas.",
-    "directory_off_note": "Lai jūs varētu pievienot kādu jaunu, administratoram Stalwart jāieslēdz direktorija vaicājumi.",
+    "directory_off_note": "Lai jūs varētu pievienot kādu jaunu, administratoram StarMail jāieslēdz direktorija vaicājumi.",
     "directory_failed": "Neizdevās ielādēt personu un grupu sarakstu.",
     "what": "Ko",
     "mail": "Pasts",
@@ -6902,7 +6902,7 @@
     "rights_write_hint": "Arī kārtot mapēs, atzīmēt un dzēst vēstules, kā arī mainīt notikumus un kontaktus.",
     "rights_keep": "Atstāt, kā ir",
     "rights_keep_hint": "Tam, kas jau ir, saglabājas tiesības; jaunais saņem tādas tiesības kā pārējie šāda veida vienumi, citādi lasīšanu.",
-    "send_note": "Pilnvarotie var lasīt un kārtot jūsu pastu un kalendāru. Stalwart neļauj viņiem sūtīt jūsu vārdā vai jūsu uzdevumā. Lai vienu adresi koplietotu vairākas personas, palūdziet administratoram koplietotu pastkasti.",
+    "send_note": "Pilnvarotie var lasīt un kārtot jūsu pastu un kalendāru. StarMail neļauj viņiem sūtīt jūsu vārdā vai jūsu uzdevumā. Lai vienu adresi koplietotu vairākas personas, palūdziet administratoram koplietotu pastkasti.",
     "apply_add": "Piešķirt piekļuvi",
     "apply_change": "Saglabāt",
     "partial_title": "Šos vienumus neizdevās mainīt. Pārējais ir izdarīts.",
@@ -7100,14 +7100,14 @@
     "clear_confirm": "Notīrīt",
     "persist_refused": "Šis pārlūks var izdzēst glabāto e-pastu, kad pietrūkst vietas. Lietotnes instalēšana to parasti novērš.",
     "persist_retry": "Lūgt pārlūku to saglabāt",
-    "safari_hint": "Safari izdzēš vietnes datus pēc 7 dienām bez apmeklējuma. Pievienojiet Bulwark sākuma ekrānam vai Dock, lai e-pasts paliktu šajā ierīcē.",
+    "safari_hint": "Safari izdzēš vietnes datus pēc 7 dienām bez apmeklējuma. Pievienojiet StarMail sākuma ekrānam vai Dock, lai e-pasts paliktu šajā ierīcē.",
     "evicted": "Pārlūks izdzēsa šajā ierīcē glabāto e-pastu. Tas tiek lejupielādēts no jauna.",
     "evicted_lost": "{count, plural, zero {Tika zaudētas # neizsūtītu vēstuļu vai izmaiņu.} one {Tika zaudēta # neizsūtīta vēstule vai izmaiņa.} other {Tika zaudētas # neizsūtītas vēstules vai izmaiņas.}}",
     "evicted_dismiss": "Labi",
     "storage_full_title": "Ierīces krātuve ir pilna.",
-    "storage_full_text": "Bulwark vairs šeit nesaglabā e-pastu. Glabājiet mazāk e-pasta vai notīriet šo kontu, lai atbrīvotu vietu.",
+    "storage_full_text": "StarMail vairs šeit nesaglabā e-pastu. Glabājiet mazāk e-pasta vai notīriet šo kontu, lai atbrīvotu vietu.",
     "open_settings": "Atvērt iestatījumus",
-    "default_on": "Bulwark glabā jūsu e-pastu šajā ierīcē, lai tas darbotos bez savienojuma. To varat mainīt iestatījumos.",
+    "default_on": "StarMail glabā jūsu e-pastu šajā ierīcē, lai tas darbotos bez savienojuma. To varat mainīt iestatījumos.",
     "conflict_calendar": "Kalendāra notikums",
     "conflict_contacts": "Kontaktpersona",
     "kept_files_title": "Bezsaistē glabātie faili",
@@ -7585,7 +7585,7 @@
       },
       "ui_tasks": {
         "title": "Papildināt uzdevumu skatu",
-        "body": "Rādīt savas sadaļas uzdevuma informācijā, pogas uzdevumu sarakstā un savu uzdevumu sarakstu Bulwark saraksta vietā."
+        "body": "Rādīt savas sadaļas uzdevuma informācijā, pogas uzdevumu sarakstā un savu uzdevumu sarakstu StarMail saraksta vietā."
       },
       "ui_files": {
         "title": "Papildināt failu skatu",
@@ -8444,7 +8444,7 @@
     "other_ways": "Citi pierakstīšanās veidi",
     "trouble": "Neizdodas?",
     "trouble_cors": "Jūsu pasta serverim jāatļauj pieteikšanās no šīs vietnes. Ja pieteikties neizdodas, palūdziet pasta servera uzturētājam to atļaut.",
-    "provider_unsupported": "{provider} nepiedāvā JMAP, veidu, kā Bulwark sazinās ar pasta serveriem, tāpēc Bulwark tam vēl nevar pieslēgties tieši."
+    "provider_unsupported": "{provider} nepiedāvā JMAP, veidu, kā StarMail sazinās ar pasta serveriem, tāpēc StarMail tam vēl nevar pieslēgties tieši."
   },
   "login_a11y": {
     "caps_lock_on": "Caps Lock ir ieslēgts",

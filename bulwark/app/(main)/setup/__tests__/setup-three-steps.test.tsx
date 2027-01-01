@@ -62,7 +62,7 @@ describe('setup wizard in three steps', () => {
   it('folds the rest away with its defaults spelled out', async () => {
     await toPasswordStep();
     expect(moreButton()).toHaveAttribute('aria-expanded', 'false');
-    expect(moreButton().textContent).toContain('Session secret generated, logs as text at info, Bulwark branding');
+    expect(moreButton().textContent).toContain('Session secret generated, logs as text at info, StarMail branding');
     expect(screen.queryByLabelText(en.setup.logging.format)).toBeNull();
     fireEvent.click(moreButton());
     expect(moreButton()).toHaveAttribute('aria-expanded', 'true');
@@ -74,7 +74,7 @@ describe('setup wizard in three steps', () => {
     }
     fireEvent.change(screen.getByLabelText(en.setup.logging.format), { target: { value: 'json' } });
     fireEvent.click(screen.getByLabelText(en.setup.security.telemetry, { exact: false }));
-    expect(moreButton().textContent).toContain('logs as json at info, Bulwark branding, usage stats on');
+    expect(moreButton().textContent).toContain('logs as json at info, StarMail branding, usage stats on');
   });
 
   it('saves the folded settings, then finishes', async () => {

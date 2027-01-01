@@ -82,7 +82,7 @@ export interface Target {
 export const TARGETS: readonly Target[] = [
   {
     name: 'app',
-    label: 'Bulwark',
+    label: 'StarMail',
     resolve: () => ({ path: '/mail' }),
   },
   {

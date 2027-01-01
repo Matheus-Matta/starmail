@@ -73,10 +73,10 @@ export function AboutFooter({ showVersion = true }: { showVersion?: boolean }) {
   const t = useTranslations('settings.advanced');
   const { sourceCodeUrl, appName, appLogoLightUrl, appLogoDarkUrl } = useConfig();
   // A branded deployment (APP_NAME / APP_LOGO_*) shows its own name and logo
-  // here; without them the card keeps the Bulwark mark and title. (#1160)
+  // here; without them the card shows StarMail's mark and title. (#1160)
   const branded = appName && appName !== 'Webmail';
-  const logoLight = withBasePath(appLogoLightUrl || appLogoDarkUrl) || `${getPathPrefix()}/branding/Bulwark_Logo_Color.svg`;
-  const logoDark = withBasePath(appLogoDarkUrl || appLogoLightUrl) || `${getPathPrefix()}/branding/Bulwark_Logo_White.svg`;
+  const logoLight = withBasePath(appLogoLightUrl || appLogoDarkUrl) || `${getPathPrefix()}/branding/StarMail_Logo_Color.svg`;
+  const logoDark = withBasePath(appLogoDarkUrl || appLogoLightUrl) || `${getPathPrefix()}/branding/StarMail_Logo_White.svg`;
   const [showGame, setShowGame] = useState(false);
   const logoClickCount = useRef(0);
   const logoClickTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -105,12 +105,12 @@ export function AboutFooter({ showVersion = true }: { showVersion?: boolean }) {
         >
           <img
             src={logoLight}
-            alt={branded ? appName : 'Bulwark'}
+            alt={branded ? appName : 'StarMail'}
             className="w-7 h-7 shrink-0 object-contain dark:hidden group-active/about:scale-95 transition-transform"
           />
           <img
             src={logoDark}
-            alt={branded ? appName : 'Bulwark'}
+            alt={branded ? appName : 'StarMail'}
             className="w-7 h-7 shrink-0 object-contain hidden dark:block group-active/about:scale-95 transition-transform"
           />
           <div className="min-w-0">
@@ -134,6 +134,17 @@ export function AboutFooter({ showVersion = true }: { showVersion?: boolean }) {
           {sourceCodeUrl ? t('about.source_code') : 'GitHub'} <ExternalLink className="w-3 h-3" />
         </a>
       </div>
+      {/* StarMail's webmail is a modified Bulwark: its credit and licence
+          stay in front of the user, whatever the branding (AGPL-3.0). */}
+      <a
+        data-based-on
+        href={UPSTREAM_SOURCE_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="mt-1 block text-[0.6875rem] text-muted-foreground hover:text-foreground transition-colors"
+      >
+        {t('about.based_on')}
+      </a>
     </div>
   );
 }

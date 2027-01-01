@@ -1,7 +1,7 @@
 {
   "policy_impact": {
     "title": "估算受影響的帳號數量",
-    "description": "每行輸入一個帳號，後面列出該帳號所屬群組的地址。請用空格或逗號分隔各個地址。文字最多 5,000 行，大小上限為 512 KiB。Bulwark 只會在您的瀏覽器中檢查這份樣本。關閉此區段時會清除樣本。",
+    "description": "每行輸入一個帳號，後面列出該帳號所屬群組的地址。請用空格或逗號分隔各個地址。文字最多 5,000 行，大小上限為 512 KiB。StarMail 只會在您的瀏覽器中檢查這份樣本。關閉此區段時會清除樣本。",
     "sample": "帳號與群組地址",
     "estimate": "估算影響",
     "clear": "清除樣本",
@@ -637,11 +637,11 @@
     "too_long": "名稱太長。",
     "loading": "載入中…",
     "unsupported": "此郵件伺服器無法保存共用標籤，因此此信箱顯示的是您自己的標籤。",
-    "unavailable": "無法載入此信箱的共用標籤，因此顯示的是您自己的標籤。Bulwark 稍後會再試一次。",
+    "unavailable": "無法載入此信箱的共用標籤，因此顯示的是您自己的標籤。StarMail 稍後會再試一次。",
     "no_rights": "您可以使用這些標籤，但無法在此信箱中變更。",
     "too_many": "共用標籤太多。請先刪除一些再新增。",
-    "save_failed": "無法儲存共用標籤。伺服器回應後 Bulwark 會再試一次。",
-    "save_pending": "尚未儲存。伺服器回應後 Bulwark 會再試一次。"
+    "save_failed": "無法儲存共用標籤。伺服器回應後 StarMail 會再試一次。",
+    "save_pending": "尚未儲存。伺服器回應後 StarMail 會再試一次。"
   },
   "email_viewer": {
     "copy_link_address": "複製連結網址",
@@ -1374,7 +1374,7 @@
     "send_failed": "傳送郵件失敗",
     "send_changed_while_sending": "郵件在傳送過程中有所變更。請檢查後重新傳送。",
     "send_timeout": "伺服器停止回應。再次傳送前，請先檢查「寄件備份」信件匣，因為郵件可能已經寄出。",
-    "submission_quota": "伺服器上此帳戶的已寄出郵件記錄過多。Bulwark 已移除可以移除的記錄；如果問題持續發生，請要求管理員提高郵件提交數量上限。",
+    "submission_quota": "伺服器上此帳戶的已寄出郵件記錄過多。StarMail 已移除可以移除的記錄；如果問題持續發生，請要求管理員提高郵件提交數量上限。",
     "submission_limit": "由於達到上限，伺服器拒絕傳送此郵件：{reason}",
     "recipients_refused": "未傳送：伺服器拒絕了 {recipients}。",
     "recipients_partly_refused": "伺服器拒絕了 {recipients}。其他收件者會收到此郵件。",
@@ -3202,7 +3202,7 @@
         "button": "匯入"
       },
       "about": {
-        "title": "Bulwark 網頁郵件",
+        "title": "StarMail 網頁郵件",
         "source_code": "原始碼"
       },
       "spam_siege": {
@@ -4097,7 +4097,7 @@
     "mountain_view_description": "搜尋列橫跨頂端，郵件以全寬開啟"
   },
   "setup": {
-    "title": "Bulwark Webmail 設定",
+    "title": "StarMail Webmail 設定",
     "loading": "載入中…",
     "back": "返回",
     "next": "下一步",
@@ -4116,7 +4116,7 @@
       "title": "更多設定",
       "secret_own": "自訂工作階段密鑰",
       "logs": "日誌為 {format} 格式，等級 {level}",
-      "branding_default": "Bulwark 品牌",
+      "branding_default": "StarMail 品牌",
       "branding_custom": "自訂品牌",
       "sync_off": "設定同步已關閉",
       "telemetry_on": "使用統計已開啟",
@@ -5952,7 +5952,7 @@
     "label": "佔用我的行事曆",
     "description": "在你外出期間新增一個忙碌活動，這樣別人不會在這段時間約你開會。",
     "no_access_managed": "無法佔用此帳號的行事曆：你沒有寫入權限。",
-    "no_calendar": "無法佔用你的行事曆：Bulwark 找不到可以新增活動的行事曆。",
+    "no_calendar": "無法佔用你的行事曆：StarMail 找不到可以新增活動的行事曆。",
     "filter_warning": "開啟後，在自動回覆生效期間你自己的過濾指令碼會被關閉。"
   },
   "calendar_delegate": {
@@ -6092,13 +6092,13 @@
     "slot": "{day} {start} 至 {end}",
     "none": "未來 10 個工作天內沒有空閒時間。",
     "rate_limited": "過去一分鐘內查詢過多，請一分鐘後再試。",
-    "unavailable": "此伺服器不提供忙碌/空閒資訊，Bulwark 無法建議時間。",
+    "unavailable": "此伺服器不提供忙碌/空閒資訊，StarMail 無法建議時間。",
     "reason_external": "組織外部",
     "reason_unknown": "忙碌時間未知",
     "reason_not_found": "在此伺服器上找不到",
     "reason_error": "無法檢查",
-    "unknown_note": "Bulwark 只能看到與你共用的行事曆中的忙碌時間。對這些人，它無法區分有空和未共用。",
-    "directory_off": "Bulwark 無法在此伺服器上查詢使用者。管理員可以在 Stalwart 中開啟目錄查詢。",
+    "unknown_note": "StarMail 只能看到與你共用的行事曆中的忙碌時間。對這些人，它無法區分有空和未共用。",
+    "directory_off": "StarMail 無法在此伺服器上查詢使用者。管理員可以在 StarMail 中開啟目錄查詢。",
     "not_looked_up": "無法查詢此地址"
   },
   "team_availability": {
@@ -6153,7 +6153,7 @@
     "loading_principals": "正在載入使用者…",
     "no_principals": "找不到其他使用者或群組。",
     "no_match": "找不到相符項目。",
-    "directory_restricted": "您的伺服器不允許瀏覽使用者目錄，因此只會列出您所屬的群組，以及曾與您分享內容的使用者。管理員可以在 Stalwart 的分享設定中啟用目錄查詢。",
+    "directory_restricted": "您的伺服器不允許瀏覽使用者目錄，因此只會列出您所屬的群組，以及曾與您分享內容的使用者。管理員可以在 StarMail 的分享設定中啟用目錄查詢。",
     "directory_not_browsable": "您的伺服器不允許您瀏覽使用者目錄。",
     "directory_failed": "無法載入使用者和群組清單。",
     "remove": "移除存取權",
@@ -6218,7 +6218,7 @@
     "lookup_failed": "無法查詢此地址。",
     "is_you": "這是您自己。",
     "known_only": "只會列出您所屬的群組，以及曾與您共用內容的人員。",
-    "directory_off_note": "您的管理員必須先在 Stalwart 中啟用目錄查詢，您才能新增其他人員。",
+    "directory_off_note": "您的管理員必須先在 StarMail 中啟用目錄查詢，您才能新增其他人員。",
     "directory_failed": "無法載入人員和群組清單。",
     "what": "內容",
     "mail": "郵件",
@@ -6243,7 +6243,7 @@
     "rights_write_hint": "還可以歸檔、標記和刪除郵件，以及變更活動和聯絡人。",
     "rights_keep": "保持不變",
     "rights_keep_hint": "既有的內容保留其權限；新增的內容取得同類其他內容的權限，若沒有則為讀取。",
-    "send_note": "代理人可以閱讀並整理您的郵件和行事曆。Stalwart 不允許他們以您的身分或代表您傳送郵件。如需多人共用一個地址，請向管理員申請共用信箱。",
+    "send_note": "代理人可以閱讀並整理您的郵件和行事曆。StarMail 不允許他們以您的身分或代表您傳送郵件。如需多人共用一個地址，請向管理員申請共用信箱。",
     "apply_add": "授予存取權",
     "apply_change": "儲存",
     "partial_title": "以下項目無法變更。其餘已完成。",
@@ -6345,7 +6345,7 @@
     "start_tour": "開始功能導覽"
   },
   "demo_welcome": {
-    "title": "歡迎使用 Bulwark Mail",
+    "title": "歡迎使用 StarMail",
     "description": "直接在瀏覽器中探索功能完整的網頁郵件用戶端。所有資料都保留在您的裝置上，請自由測試各項功能。",
     "feature_email": "閱讀與撰寫郵件",
     "feature_organize": "標籤、星號與信件匣",
@@ -6792,9 +6792,9 @@
     "cancelled_hint": "如需稍後繼續，請再次把相同的檔案匯入到同一個資料夾。",
     "close": "關閉",
     "pst_note": "Outlook 檔案中只匯入郵件。聯絡人、行事曆項目和工作會被計數並略過。",
-    "pst_error_encrypted": "此 Outlook 檔案使用了 Bulwark 無法讀取的高強度加密。請在 Outlook 中把郵件匯出到一個不加密的新 .pst 檔案。",
-    "pst_error_not_pst": "此檔案不是 Bulwark 能讀取的 Outlook 資料檔。",
-    "pst_error_unreadable": "Bulwark 無法讀取此 Outlook 檔案。",
+    "pst_error_encrypted": "此 Outlook 檔案使用了 StarMail 無法讀取的高強度加密。請在 Outlook 中把郵件匯出到一個不加密的新 .pst 檔案。",
+    "pst_error_not_pst": "此檔案不是 StarMail 能讀取的 Outlook 資料檔。",
+    "pst_error_unreadable": "StarMail 無法讀取此 Outlook 檔案。",
     "pst_error_worker": "Outlook 檔案讀取元件未能載入。請重新載入頁面後再試。",
     "error_over_quota": "信箱已滿，匯入已停止。請騰出空間，然後把相同的檔案再次匯入同一個資料夾即可繼續。",
     "error_forbidden": "您無權在此資料夾新增郵件，匯入已停止。",
@@ -6911,13 +6911,13 @@
     "restore": "還原",
     "restored": "{count, plural, other {# 封郵件}}正在回到您的收件匣。",
     "restore_partial": "{count, plural, other {# 封郵件無法還原。它們仍保持選取，您可以再試一次。}}",
-    "restore_hint": "還原的郵件會以未讀狀態回到收件匣，並依原始日期排序，因此可能位於清單很下方。伺服器會在背景中進行還原。如果伺服器端還原失敗，郵件將會遺失，而 Bulwark 無法得知。",
+    "restore_hint": "還原的郵件會以未讀狀態回到收件匣，並依原始日期排序，因此可能位於清單很下方。伺服器會在背景中進行還原。如果伺服器端還原失敗，郵件將會遺失，而 StarMail 無法得知。",
     "unknown_sender": "未知寄件者",
     "no_subject": "（無主旨）",
     "deleted_on": "刪除於 {date}",
     "trash_hint": "不小心永久刪除了嗎？",
     "trash_link": "復原已刪除的項目",
-    "empty_hint": "只有當您的管理員在 Stalwart 中啟用已刪除項目的封存後，已刪除的郵件才會顯示在這裡。",
+    "empty_hint": "只有當您的管理員在 StarMail 中啟用已刪除項目的封存後，已刪除的郵件才會顯示在這裡。",
     "restore_gone": "{count, plural, other {# 封郵件已不在封存中：它們已在其他地方還原，或伺服器已不再保留。}}",
     "show_older": "顯示較舊的郵件"
   },
@@ -7100,14 +7100,14 @@
     "clear_confirm": "清除",
     "persist_refused": "儲存空間不足時，此瀏覽器可能會刪除保留的郵件。安裝應用程式通常可以避免這種情況。",
     "persist_retry": "請瀏覽器保留",
-    "safari_hint": "Safari 會在網站 7 天未造訪後刪除其資料。把 Bulwark 加入主畫面或 Dock，郵件就能保留在此裝置上。",
+    "safari_hint": "Safari 會在網站 7 天未造訪後刪除其資料。把 StarMail 加入主畫面或 Dock，郵件就能保留在此裝置上。",
     "evicted": "瀏覽器刪除了此裝置上保留的郵件。正在重新下載。",
     "evicted_lost": "{count, plural, other {# 封未寄出的郵件或變更已遺失。}}",
     "evicted_dismiss": "好",
     "storage_full_title": "裝置儲存空間已滿。",
-    "storage_full_text": "Bulwark 已停止在此儲存郵件。請少保留一些郵件，或清除此帳號來騰出空間。",
+    "storage_full_text": "StarMail 已停止在此儲存郵件。請少保留一些郵件，或清除此帳號來騰出空間。",
     "open_settings": "開啟設定",
-    "default_on": "Bulwark 會把你的郵件保留在此裝置上，這樣沒有網路也能使用。你可以在設定中變更。",
+    "default_on": "StarMail 會把你的郵件保留在此裝置上，這樣沒有網路也能使用。你可以在設定中變更。",
     "conflict_calendar": "行事曆活動",
     "conflict_contacts": "聯絡人",
     "kept_files_title": "離線保留的檔案",
@@ -7585,7 +7585,7 @@
       },
       "ui_tasks": {
         "title": "新增到工作畫面",
-        "body": "在工作詳細資料中顯示它自己的區塊，在工作清單中顯示按鈕，並可用它自己的工作清單取代 Bulwark 的工作清單。"
+        "body": "在工作詳細資料中顯示它自己的區塊，在工作清單中顯示按鈕，並可用它自己的工作清單取代 StarMail 的工作清單。"
       },
       "ui_files": {
         "title": "新增到檔案畫面",
@@ -8444,7 +8444,7 @@
     "other_ways": "其他登入方式",
     "trouble": "遇到問題？",
     "trouble_cors": "你的郵件伺服器必須允許從這個網站登入。如果無法登入，請負責郵件伺服器的人允許。",
-    "provider_unsupported": "{provider} 不支援 JMAP（Bulwark 與郵件伺服器溝通的方式），所以 Bulwark 目前還無法直接連線。"
+    "provider_unsupported": "{provider} 不支援 JMAP（StarMail 與郵件伺服器溝通的方式），所以 StarMail 目前還無法直接連線。"
   },
   "login_a11y": {
     "caps_lock_on": "大寫鎖定已開啟",

@@ -1,7 +1,7 @@
 {
   "policy_impact": {
     "title": "Etkilenecek hesap sayısını tahmin et",
-    "description": "Her satıra bir hesap ve ardından hesabın üye olduğu grupların adreslerini girin. Adresleri boşluk veya virgülle ayırın. En fazla 5.000 satır ve 512 KiB metin girebilirsiniz. Bulwark tarayıcınızda yalnızca bu örneği denetler. Bu bölümü kapattığınızda örnek silinir.",
+    "description": "Her satıra bir hesap ve ardından hesabın üye olduğu grupların adreslerini girin. Adresleri boşluk veya virgülle ayırın. En fazla 5.000 satır ve 512 KiB metin girebilirsiniz. StarMail tarayıcınızda yalnızca bu örneği denetler. Bu bölümü kapattığınızda örnek silinir.",
     "sample": "Hesap ve grup adresleri",
     "estimate": "Etkiyi tahmin et",
     "clear": "Örneği temizle",
@@ -637,11 +637,11 @@
     "too_long": "Bu ad çok uzun.",
     "loading": "Yükleniyor…",
     "unsupported": "Bu posta sunucusu paylaşılan etiketleri saklayamıyor, bu yüzden bu posta kutusu kendi etiketlerinizi gösteriyor.",
-    "unavailable": "Bu posta kutusunun paylaşılan etiketleri yüklenemedi, bu yüzden kendi etiketlerinizi gösteriyor. Bulwark daha sonra yeniden deneyecek.",
+    "unavailable": "Bu posta kutusunun paylaşılan etiketleri yüklenemedi, bu yüzden kendi etiketlerinizi gösteriyor. StarMail daha sonra yeniden deneyecek.",
     "no_rights": "Bu etiketleri kullanabilirsiniz, ancak bu posta kutusunda değiştiremezsiniz.",
     "too_many": "Çok fazla paylaşılan etiket var. Yenilerini eklemeden önce bazılarını silin.",
-    "save_failed": "Paylaşılan etiketler kaydedilemedi. Bulwark, sunucu yanıt verdiğinde yeniden deneyecek.",
-    "save_pending": "Henüz kaydedilmedi. Bulwark, sunucu yanıt verdiğinde yeniden deneyecek."
+    "save_failed": "Paylaşılan etiketler kaydedilemedi. StarMail, sunucu yanıt verdiğinde yeniden deneyecek.",
+    "save_pending": "Henüz kaydedilmedi. StarMail, sunucu yanıt verdiğinde yeniden deneyecek."
   },
   "email_viewer": {
     "copy_link_address": "Bağlantı adresini kopyala",
@@ -1374,7 +1374,7 @@
     "send_failed": "E-posta gönderilemedi",
     "send_changed_while_sending": "İleti gönderilirken değişti. Kontrol edip yeniden gönderin.",
     "send_timeout": "Sunucu yanıt vermeyi bıraktı. Yeniden göndermeden önce Gönderilenler klasörünü kontrol edin — ileti gönderilmiş olabilir.",
-    "submission_quota": "Sunucuda bu hesap için çok fazla gönderilmiş ileti kaydı var. Bulwark kaldırabildiklerini kaldırdı; bu durum sürerse yöneticinizden e-posta gönderim sınırını yükseltmesini isteyin.",
+    "submission_quota": "Sunucuda bu hesap için çok fazla gönderilmiş ileti kaydı var. StarMail kaldırabildiklerini kaldırdı; bu durum sürerse yöneticinizden e-posta gönderim sınırını yükseltmesini isteyin.",
     "submission_limit": "Bir sınıra ulaşıldığı için sunucu iletiyi göndermeyi reddetti: {reason}",
     "recipients_refused": "Gönderilmedi: sunucu şu alıcıları reddetti: {recipients}.",
     "recipients_partly_refused": "Sunucu şu alıcıları reddetti: {recipients}. Diğer alıcılar iletiyi alır.",
@@ -3197,7 +3197,7 @@
         "button": "İçe Aktar"
       },
       "about": {
-        "title": "Bulwark Webmail",
+        "title": "StarMail Webmail",
         "source_code": "Kaynak kodu"
       },
       "spam_siege": {
@@ -4099,7 +4099,7 @@
     "mountain_view_description": "Arama en üstte, iletiler tam genişlikte açılır"
   },
   "setup": {
-    "title": "Bulwark Webmail kurulumu",
+    "title": "StarMail Webmail kurulumu",
     "loading": "Yükleniyor…",
     "back": "Geri",
     "next": "İleri",
@@ -4118,7 +4118,7 @@
       "title": "Diğer ayarlar",
       "secret_own": "Kendi oturum anahtarınız",
       "logs": "günlükler {format} biçiminde, {level} düzeyinden",
-      "branding_default": "Bulwark markası",
+      "branding_default": "StarMail markası",
       "branding_custom": "kendi markanız",
       "sync_off": "ayar eşitleme kapalı",
       "telemetry_on": "kullanım istatistikleri açık",
@@ -5954,7 +5954,7 @@
     "label": "Takvimimi kapat",
     "description": "Uzakta olduğunuz süre için meşgul bir etkinlik ekler, böylece o sırada kimse sizinle toplantı ayarlamaz.",
     "no_access_managed": "Bu hesabın takvimi kapatılamaz: yazma erişiminiz yok.",
-    "no_calendar": "Takviminiz kapatılamıyor: Bulwark etkinliği ekleyecek bir takvim bulamadı.",
+    "no_calendar": "Takviminiz kapatılamıyor: StarMail etkinliği ekleyecek bir takvim bulamadı.",
     "filter_warning": "Bunu açmak, yanıt etkin olduğu sürece kendi filtre betiğinizi kapatır."
   },
   "calendar_delegate": {
@@ -6094,13 +6094,13 @@
     "slot": "{day}, {start} - {end}",
     "none": "Önümüzdeki 10 iş gününde boş zaman yok.",
     "rate_limited": "Son bir dakikada çok fazla sorgu yapıldı. Bir dakika sonra yeniden deneyin.",
-    "unavailable": "Bu sunucuda müsaitlik bilgisi yok, bu yüzden Bulwark saat öneremiyor.",
+    "unavailable": "Bu sunucuda müsaitlik bilgisi yok, bu yüzden StarMail saat öneremiyor.",
     "reason_external": "kuruluşunuzun dışında",
     "reason_unknown": "meşgul saatler bilinmiyor",
     "reason_not_found": "bu sunucuda bulunamadı",
     "reason_error": "kontrol edilemedi",
-    "unknown_note": "Bulwark meşgul saatleri yalnızca sizinle paylaşılan takvimlerde görür. Bu kişiler için boş olmayı paylaşılmamaktan ayıramaz.",
-    "directory_off": "Bulwark bu sunucuda kişi arayamıyor. Yöneticiniz Stalwart’ta dizin sorgularını açabilir.",
+    "unknown_note": "StarMail meşgul saatleri yalnızca sizinle paylaşılan takvimlerde görür. Bu kişiler için boş olmayı paylaşılmamaktan ayıramaz.",
+    "directory_off": "StarMail bu sunucuda kişi arayamıyor. Yöneticiniz StarMail’ta dizin sorgularını açabilir.",
     "not_looked_up": "Bu adres aranamadı"
   },
   "team_availability": {
@@ -6155,7 +6155,7 @@
     "loading_principals": "Kullanıcılar yükleniyor…",
     "no_principals": "Başka kullanıcı veya grup bulunamadı.",
     "no_match": "Eşleşme yok.",
-    "directory_restricted": "Sunucunuz kullanıcı dizinine göz atılmasına izin vermiyor, bu nedenle yalnızca gruplarınız ve sizinle bir şey paylaşmış kişiler listeleniyor. Bir yönetici, Stalwart'ın paylaşım ayarlarından dizin sorgularını açabilir.",
+    "directory_restricted": "Sunucunuz kullanıcı dizinine göz atılmasına izin vermiyor, bu nedenle yalnızca gruplarınız ve sizinle bir şey paylaşmış kişiler listeleniyor. Bir yönetici, StarMail'ın paylaşım ayarlarından dizin sorgularını açabilir.",
     "directory_not_browsable": "Sunucunuz kullanıcı dizinine göz atmanıza izin vermiyor.",
     "directory_failed": "Kullanıcı ve grup listesi yüklenemedi.",
     "remove": "Erişimi kaldır",
@@ -6220,7 +6220,7 @@
     "lookup_failed": "Bu adres aranamadı.",
     "is_you": "Bu sizsiniz.",
     "known_only": "Yalnızca gruplarınız ve sizinle bir şey paylaşmış kişiler listelenir.",
-    "directory_off_note": "Yeni birini ekleyebilmeniz için yöneticinizin Stalwart'ta dizin sorgularını açması gerekir.",
+    "directory_off_note": "Yeni birini ekleyebilmeniz için yöneticinizin StarMail'ta dizin sorgularını açması gerekir.",
     "directory_failed": "Kişi ve grup listesi yüklenemedi.",
     "what": "Ne",
     "mail": "Posta",
@@ -6245,7 +6245,7 @@
     "rights_write_hint": "Ayrıca postaları klasörlere taşıma, bayraklama ve silme, etkinlikleri ve kişileri değiştirme.",
     "rights_keep": "Olduğu gibi bırak",
     "rights_keep_hint": "Mevcut öğeler haklarını korur; eklenenler aynı türdeki diğer öğelerin haklarını, yoksa okuma hakkını alır.",
-    "send_note": "Vekiller postalarınızı ve takviminizi okuyabilir ve düzenleyebilir. Stalwart, onların sizin olarak veya sizin adınıza göndermesine izin vermez. Bir adresi birkaç kişi arasında paylaşmak için yöneticinizden paylaşılan bir posta kutusu isteyin.",
+    "send_note": "Vekiller postalarınızı ve takviminizi okuyabilir ve düzenleyebilir. StarMail, onların sizin olarak veya sizin adınıza göndermesine izin vermez. Bir adresi birkaç kişi arasında paylaşmak için yöneticinizden paylaşılan bir posta kutusu isteyin.",
     "apply_add": "Erişim ver",
     "apply_change": "Kaydet",
     "partial_title": "Bunlar değiştirilemedi. Geri kalanı tamamlandı.",
@@ -6347,7 +6347,7 @@
     "start_tour": "Turu Başlat"
   },
   "demo_welcome": {
-    "title": "Bulwark Mail'e Hoş Geldiniz",
+    "title": "StarMail'e Hoş Geldiniz",
     "description": "Tam özellikli bir web posta istemcisini doğrudan tarayıcınızda keşfedin. Tüm veriler cihazınızda kalır, her şeyi özgürce test edin.",
     "feature_email": "E-posta oku ve oluştur",
     "feature_organize": "Etiketler, yıldızlar ve klasörler",
@@ -6794,9 +6794,9 @@
     "cancelled_hint": "Daha sonra devam etmek için aynı dosyaları aynı klasöre yeniden içe aktarın.",
     "close": "Kapat",
     "pst_note": "Outlook dosyalarından yalnızca e-postalar alınır. Kişiler, takvim öğeleri ve görevler sayılır ve atlanır.",
-    "pst_error_encrypted": "Bu Outlook dosyası Bulwark'ın okuyamadığı yüksek şifreleme kullanıyor. Outlook'ta e-postaları şifrelemesiz yeni bir .pst dosyasına aktarın.",
-    "pst_error_not_pst": "Bu dosya Bulwark'ın okuyabildiği bir Outlook veri dosyası değil.",
-    "pst_error_unreadable": "Bulwark bu Outlook dosyasını okuyamadı.",
+    "pst_error_encrypted": "Bu Outlook dosyası StarMail'ın okuyamadığı yüksek şifreleme kullanıyor. Outlook'ta e-postaları şifrelemesiz yeni bir .pst dosyasına aktarın.",
+    "pst_error_not_pst": "Bu dosya StarMail'ın okuyabildiği bir Outlook veri dosyası değil.",
+    "pst_error_unreadable": "StarMail bu Outlook dosyasını okuyamadı.",
     "pst_error_worker": "Outlook dosya okuyucusu yüklenmedi. Sayfayı yeniden yükleyip tekrar deneyin.",
     "error_over_quota": "Posta kutusu dolu olduğundan içe aktarım durdu. Yer açın ve devam etmek için aynı dosyaları aynı klasöre yeniden içe aktarın.",
     "error_forbidden": "Bu klasöre e-posta ekleyemezsiniz, bu yüzden içe aktarım durdu.",
@@ -6913,13 +6913,13 @@
     "restore": "Geri yükle",
     "restored": "{count, plural, one {# ileti} other {# ileti}} Gelen Kutunuza geri dönüyor.",
     "restore_partial": "{count, plural, one {# ileti geri yüklenemedi. Yeniden deneyebilmeniz için seçili kalıyor.} other {# ileti geri yüklenemedi. Yeniden deneyebilmeniz için seçili kalıyorlar.}}",
-    "restore_hint": "Geri yüklenen postalar Gelen Kutunuza okunmamış olarak döner ve özgün tarihlerine göre sıralanır, bu yüzden listenin çok altında olabilir. Sunucu bunları arka planda geri yükler. Orada başarısız olursa ileti kaybolur ve Bulwark bunu anlayamaz.",
+    "restore_hint": "Geri yüklenen postalar Gelen Kutunuza okunmamış olarak döner ve özgün tarihlerine göre sıralanır, bu yüzden listenin çok altında olabilir. Sunucu bunları arka planda geri yükler. Orada başarısız olursa ileti kaybolur ve StarMail bunu anlayamaz.",
     "unknown_sender": "Bilinmeyen gönderici",
     "no_subject": "(konu yok)",
     "deleted_on": "{date} tarihinde silindi",
     "trash_hint": "Yanlışlıkla kalıcı olarak mı sildiniz?",
     "trash_link": "Silinen öğeleri kurtar",
-    "empty_hint": "Silinen postalar burada yalnızca yöneticiniz Stalwart'ta silinen öğelerin arşivlenmesini açtıysa görünür.",
+    "empty_hint": "Silinen postalar burada yalnızca yöneticiniz StarMail'ta silinen öğelerin arşivlenmesini açtıysa görünür.",
     "restore_gone": "{count, plural, one {# ileti artık arşivde değildi: başka bir yerde geri yüklendi veya sunucu artık saklamıyor.} other {# ileti artık arşivde değildi: başka bir yerde geri yüklendiler veya sunucu artık saklamıyor.}}",
     "show_older": "Daha eskileri göster"
   },
@@ -7102,14 +7102,14 @@
     "clear_confirm": "Temizle",
     "persist_refused": "Alan azaldığında bu tarayıcı tutulan e-postaları silebilir. Uygulamayı yüklemek genellikle bunu önler.",
     "persist_retry": "Tarayıcıdan saklamasını iste",
-    "safari_hint": "Safari, 7 gün ziyaret edilmeyen bir sitenin verilerini siler. E-postalarınızı bu cihazda tutmak için Bulwark'ı Ana Ekran'a veya Dock'a ekleyin.",
+    "safari_hint": "Safari, 7 gün ziyaret edilmeyen bir sitenin verilerini siler. E-postalarınızı bu cihazda tutmak için StarMail'ı Ana Ekran'a veya Dock'a ekleyin.",
     "evicted": "Tarayıcı, bu cihazda tutulan e-postaları sildi. Yeniden indiriliyor.",
     "evicted_lost": "{count, plural, one {# gönderilmemiş ileti veya değişiklik kayboldu.} other {# gönderilmemiş ileti veya değişiklik kayboldu.}}",
     "evicted_dismiss": "Tamam",
     "storage_full_title": "Cihaz depolama alanı dolu.",
-    "storage_full_text": "Bulwark artık buraya e-posta kaydetmiyor. Daha az e-posta tutun veya yer açmak için bu hesabı temizleyin.",
+    "storage_full_text": "StarMail artık buraya e-posta kaydetmiyor. Daha az e-posta tutun veya yer açmak için bu hesabı temizleyin.",
     "open_settings": "Ayarları aç",
-    "default_on": "Bulwark, bağlantı olmadan da çalışması için e-postalarınızı bu cihazda tutar. Bunu Ayarlar'dan değiştirebilirsiniz.",
+    "default_on": "StarMail, bağlantı olmadan da çalışması için e-postalarınızı bu cihazda tutar. Bunu Ayarlar'dan değiştirebilirsiniz.",
     "conflict_calendar": "Takvim etkinliği",
     "conflict_contacts": "Kişi",
     "kept_files_title": "Çevrimdışı tutulan dosyalar",
@@ -7587,7 +7587,7 @@
       },
       "ui_tasks": {
         "title": "Görevler görünümüne öğe ekleme",
-        "body": "Bir görevin ayrıntılarında kendi bölümlerini, görev listesinde düğmeleri ve Bulwark'ın listesi yerine kendi görev listesini gösterme."
+        "body": "Bir görevin ayrıntılarında kendi bölümlerini, görev listesinde düğmeleri ve StarMail'ın listesi yerine kendi görev listesini gösterme."
       },
       "ui_files": {
         "title": "Dosyalar görünümüne öğe ekleme",
@@ -8446,7 +8446,7 @@
     "other_ways": "Diğer oturum açma yolları",
     "trouble": "Sorun mu var?",
     "trouble_cors": "Posta sunucunuzun bu web sitesinden oturum açmaya izin vermesi gerekir. Oturum açılamazsa posta sunucunuzu yöneten kişiden buna izin vermesini isteyin.",
-    "provider_unsupported": "{provider}, Bulwark'ın posta sunucularıyla konuştuğu yol olan JMAP'i sunmuyor, bu yüzden Bulwark henüz ona doğrudan bağlanamıyor."
+    "provider_unsupported": "{provider}, StarMail'ın posta sunucularıyla konuştuğu yol olan JMAP'i sunmuyor, bu yüzden StarMail henüz ona doğrudan bağlanamıyor."
   },
   "login_a11y": {
     "caps_lock_on": "Caps Lock açık",

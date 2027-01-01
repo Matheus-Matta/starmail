@@ -1,7 +1,7 @@
 {
   "policy_impact": {
     "title": "영향을 받는 계정 수 추정",
-    "description": "한 줄에 계정 하나를 입력하고 그 뒤에 소속 그룹의 주소를 나열하세요. 주소는 공백이나 쉼표로 구분하세요. 텍스트는 최대 5,000줄, 512 KiB까지 입력할 수 있습니다. Bulwark는 브라우저에서 이 표본만 검사합니다. 이 섹션을 닫으면 표본이 지워집니다.",
+    "description": "한 줄에 계정 하나를 입력하고 그 뒤에 소속 그룹의 주소를 나열하세요. 주소는 공백이나 쉼표로 구분하세요. 텍스트는 최대 5,000줄, 512 KiB까지 입력할 수 있습니다. StarMail는 브라우저에서 이 표본만 검사합니다. 이 섹션을 닫으면 표본이 지워집니다.",
     "sample": "계정 및 그룹 주소",
     "estimate": "영향 추정",
     "clear": "표본 지우기",
@@ -637,11 +637,11 @@
     "too_long": "이름이 너무 길어요.",
     "loading": "불러오는 중…",
     "unsupported": "이 메일 서버는 공유 태그를 저장할 수 없어서, 이 사서함에는 내 태그가 표시돼요.",
-    "unavailable": "이 사서함의 공유 태그를 불러오지 못해 내 태그를 표시하고 있어요. Bulwark가 나중에 다시 시도해요.",
+    "unavailable": "이 사서함의 공유 태그를 불러오지 못해 내 태그를 표시하고 있어요. StarMail가 나중에 다시 시도해요.",
     "no_rights": "이 태그를 사용할 수는 있지만 이 사서함에서 변경할 수는 없어요.",
     "too_many": "공유 태그가 너무 많아요. 더 추가하기 전에 몇 개를 삭제하세요.",
-    "save_failed": "공유 태그를 저장하지 못했어요. 서버가 응답하면 Bulwark가 다시 시도해요.",
-    "save_pending": "아직 저장되지 않았어요. 서버가 응답하면 Bulwark가 다시 시도해요."
+    "save_failed": "공유 태그를 저장하지 못했어요. 서버가 응답하면 StarMail가 다시 시도해요.",
+    "save_pending": "아직 저장되지 않았어요. 서버가 응답하면 StarMail가 다시 시도해요."
   },
   "email_viewer": {
     "copy_link_address": "링크 주소 복사",
@@ -1371,7 +1371,7 @@
     "send_failed": "메일 전송에 실패했어요",
     "send_changed_while_sending": "보내는 동안 메시지가 변경되었습니다. 확인한 후 다시 보내세요.",
     "send_timeout": "서버가 응답을 멈췄습니다. 다시 보내기 전에 보낸 편지함을 확인하세요. 메시지가 이미 발송되었을 수 있습니다.",
-    "submission_quota": "서버에 이 계정의 보낸 메시지 기록이 너무 많습니다. Bulwark가 삭제할 수 있는 기록은 삭제했습니다. 이 문제가 계속되면 관리자에게 메일 발송 한도를 늘려 달라고 요청하세요.",
+    "submission_quota": "서버에 이 계정의 보낸 메시지 기록이 너무 많습니다. StarMail가 삭제할 수 있는 기록은 삭제했습니다. 이 문제가 계속되면 관리자에게 메일 발송 한도를 늘려 달라고 요청하세요.",
     "submission_limit": "한도에 도달하여 서버가 메시지 전송을 거부했습니다: {reason}",
     "recipients_refused": "보내지 못했습니다: 서버가 {recipients}을(를) 거부했습니다.",
     "recipients_partly_refused": "서버가 {recipients}을(를) 거부했습니다. 다른 받는 사람에게는 메시지가 전달됩니다.",
@@ -3194,7 +3194,7 @@
         "button": "가져오기"
       },
       "about": {
-        "title": "Bulwark Webmail 정보",
+        "title": "StarMail Webmail 정보",
         "source_code": "소스 코드"
       },
       "spam_siege": {
@@ -4096,7 +4096,7 @@
     "mountain_view_description": "검색은 맨 위에, 메시지는 전체 너비로 열림"
   },
   "setup": {
-    "title": "Bulwark Webmail 설정",
+    "title": "StarMail Webmail 설정",
     "loading": "불러오는 중…",
     "back": "뒤로",
     "next": "다음",
@@ -4115,7 +4115,7 @@
       "title": "추가 설정",
       "secret_own": "직접 지정한 세션 비밀 값",
       "logs": "로그는 {format} 형식, {level} 이상",
-      "branding_default": "Bulwark 브랜딩",
+      "branding_default": "StarMail 브랜딩",
       "branding_custom": "자체 브랜딩",
       "sync_off": "설정 동기화 끔",
       "telemetry_on": "사용 통계 켬",
@@ -6009,7 +6009,7 @@
     "start_tour": "둘러보기 시작"
   },
   "demo_welcome": {
-    "title": "Bulwark Mail에 오신 것을 환영해요",
+    "title": "StarMail에 오신 것을 환영해요",
     "description": "브라우저에서 바로 완전한 기능을 갖춘 웹메일 클라이언트를 경험해 보세요. 모든 데이터는 내 기기에만 저장되니 안심하고 테스트해 보셔도 좋아요.",
     "feature_email": "메일 읽기 및 쓰기",
     "feature_organize": "태그, 별표, 폴더 관리",
@@ -6456,9 +6456,9 @@
     "cancelled_hint": "나중에 계속하려면 같은 파일을 같은 폴더로 다시 가져오세요.",
     "close": "닫기",
     "pst_note": "Outlook 파일에서는 메일만 가져옵니다. 연락처, 캘린더 항목, 작업은 개수만 세고 건너뜁니다.",
-    "pst_error_encrypted": "이 Outlook 파일은 Bulwark가 읽을 수 없는 강력한 암호화를 사용합니다. Outlook에서 메일을 암호화하지 않은 새 .pst 파일로 내보내세요.",
-    "pst_error_not_pst": "이 파일은 Bulwark가 읽을 수 있는 Outlook 데이터 파일이 아닙니다.",
-    "pst_error_unreadable": "Bulwark가 이 Outlook 파일을 읽지 못했습니다.",
+    "pst_error_encrypted": "이 Outlook 파일은 StarMail가 읽을 수 없는 강력한 암호화를 사용합니다. Outlook에서 메일을 암호화하지 않은 새 .pst 파일로 내보내세요.",
+    "pst_error_not_pst": "이 파일은 StarMail가 읽을 수 있는 Outlook 데이터 파일이 아닙니다.",
+    "pst_error_unreadable": "StarMail가 이 Outlook 파일을 읽지 못했습니다.",
     "pst_error_worker": "Outlook 파일 읽기 도구를 불러오지 못했습니다. 페이지를 새로 고친 뒤 다시 시도하세요.",
     "error_over_quota": "사서함이 가득 차서 가져오기를 멈췄습니다. 공간을 확보한 뒤 같은 파일을 같은 폴더로 다시 가져오면 이어서 진행합니다.",
     "error_forbidden": "이 폴더에는 메일을 추가할 수 없어서 가져오기를 멈췄습니다.",
@@ -6575,13 +6575,13 @@
     "restore": "복원",
     "restored": "{count, plural, other {메시지 #개}}를 받은편지함으로 되돌리는 중이에요.",
     "restore_partial": "{count, plural, other {메시지 #개를 복원하지 못했어요. 다시 시도할 수 있도록 선택된 상태로 남겨 둘게요.}}",
-    "restore_hint": "복원된 메일은 읽지 않은 상태로 받은편지함에 돌아가며 원래 날짜순으로 정렬되므로 목록의 한참 아래에 있을 수 있어요. 복원은 서버가 백그라운드에서 해요. 서버에서 실패하면 메시지가 사라지며 Bulwark는 이를 알 수 없어요.",
+    "restore_hint": "복원된 메일은 읽지 않은 상태로 받은편지함에 돌아가며 원래 날짜순으로 정렬되므로 목록의 한참 아래에 있을 수 있어요. 복원은 서버가 백그라운드에서 해요. 서버에서 실패하면 메시지가 사라지며 StarMail는 이를 알 수 없어요.",
     "unknown_sender": "알 수 없는 보낸 사람",
     "no_subject": "(제목 없음)",
     "deleted_on": "{date}에 삭제됨",
     "trash_hint": "실수로 영구 삭제하셨나요?",
     "trash_link": "삭제된 항목 복구",
-    "empty_hint": "관리자가 Stalwart에서 삭제된 항목 보관을 켠 경우에만 삭제된 메일이 여기에 표시돼요.",
+    "empty_hint": "관리자가 StarMail에서 삭제된 항목 보관을 켠 경우에만 삭제된 메일이 여기에 표시돼요.",
     "restore_gone": "{count, plural, other {메시지 #개가 더 이상 보관함에 없었어요. 다른 곳에서 복원되었거나 서버가 더 이상 보관하지 않아요.}}",
     "show_older": "이전 항목 보기"
   },
@@ -6750,13 +6750,13 @@
     "slot": "{day} {start}~{end}",
     "none": "다음 10 영업일 동안 빈 시간이 없습니다.",
     "rate_limited": "지난 1분 동안 조회가 너무 많았습니다. 1분 후에 다시 시도하세요.",
-    "unavailable": "이 서버에서는 일정 가능 여부를 사용할 수 없어 Bulwark가 시간을 제안할 수 없습니다.",
+    "unavailable": "이 서버에서는 일정 가능 여부를 사용할 수 없어 StarMail가 시간을 제안할 수 없습니다.",
     "reason_external": "조직 외부",
     "reason_unknown": "바쁜 시간 알 수 없음",
     "reason_not_found": "이 서버에서 찾을 수 없음",
     "reason_error": "확인할 수 없음",
-    "unknown_note": "Bulwark는 나와 공유된 캘린더의 바쁜 시간만 볼 수 있습니다. 이 사람들은 비어 있는지 공유하지 않은 것인지 구분할 수 없습니다.",
-    "directory_off": "Bulwark가 이 서버에서 사람을 찾을 수 없습니다. 관리자가 Stalwart에서 디렉터리 조회를 켤 수 있습니다.",
+    "unknown_note": "StarMail는 나와 공유된 캘린더의 바쁜 시간만 볼 수 있습니다. 이 사람들은 비어 있는지 공유하지 않은 것인지 구분할 수 없습니다.",
+    "directory_off": "StarMail가 이 서버에서 사람을 찾을 수 없습니다. 관리자가 StarMail에서 디렉터리 조회를 켤 수 있습니다.",
     "not_looked_up": "이 주소를 찾을 수 없음"
   },
   "team_availability": {
@@ -6811,7 +6811,7 @@
     "loading_principals": "사용자 불러오는 중…",
     "no_principals": "다른 사용자나 그룹을 찾을 수 없습니다.",
     "no_match": "일치하는 항목이 없습니다.",
-    "directory_restricted": "서버에서 사용자 디렉터리 탐색을 허용하지 않아 내 그룹과 나와 공유한 사람만 표시됩니다. 관리자는 Stalwart의 공유 설정에서 디렉터리 쿼리를 켤 수 있습니다.",
+    "directory_restricted": "서버에서 사용자 디렉터리 탐색을 허용하지 않아 내 그룹과 나와 공유한 사람만 표시됩니다. 관리자는 StarMail의 공유 설정에서 디렉터리 쿼리를 켤 수 있습니다.",
     "directory_not_browsable": "서버에서 사용자 디렉터리를 탐색할 수 없습니다.",
     "directory_failed": "사용자 및 그룹 목록을 불러오지 못했습니다.",
     "remove": "액세스 권한 제거",
@@ -6876,7 +6876,7 @@
     "lookup_failed": "이 주소를 찾지 못했어요.",
     "is_you": "본인이에요.",
     "known_only": "내 그룹과 나에게 무언가를 공유한 사람만 표시돼요.",
-    "directory_off_note": "새 사람을 추가하려면 관리자가 Stalwart에서 디렉터리 조회를 켜야 해요.",
+    "directory_off_note": "새 사람을 추가하려면 관리자가 StarMail에서 디렉터리 조회를 켜야 해요.",
     "directory_failed": "사람 및 그룹 목록을 불러오지 못했어요.",
     "what": "대상",
     "mail": "메일",
@@ -6901,7 +6901,7 @@
     "rights_write_hint": "메일 정리, 플래그 지정, 삭제와 일정 및 연락처 변경도 할 수 있어요.",
     "rights_keep": "그대로 두기",
     "rights_keep_hint": "이미 있는 항목은 권한을 유지하고, 새로 추가된 항목은 같은 종류의 다른 항목과 같은 권한을 받아요. 없으면 읽기 권한을 받아요.",
-    "send_note": "대리인은 내 메일과 캘린더를 읽고 정리할 수 있어요. Stalwart에서는 대리인이 나로서 또는 나를 대신해 보낼 수 없어요. 한 주소를 여러 사람이 함께 쓰려면 관리자에게 공유 사서함을 요청하세요.",
+    "send_note": "대리인은 내 메일과 캘린더를 읽고 정리할 수 있어요. StarMail에서는 대리인이 나로서 또는 나를 대신해 보낼 수 없어요. 한 주소를 여러 사람이 함께 쓰려면 관리자에게 공유 사서함을 요청하세요.",
     "apply_add": "액세스 권한 주기",
     "apply_change": "저장",
     "partial_title": "다음 항목은 변경하지 못했어요. 나머지는 완료되었어요.",
@@ -7099,14 +7099,14 @@
     "clear_confirm": "비우기",
     "persist_refused": "저장 공간이 부족해지면 이 브라우저가 보관한 메일을 삭제할 수 있습니다. 앱을 설치하면 대개 막을 수 있습니다.",
     "persist_retry": "브라우저에 보관을 요청",
-    "safari_hint": "Safari는 7일 동안 방문하지 않은 사이트의 데이터를 삭제합니다. 이 기기에 메일을 계속 보관하려면 Bulwark를 홈 화면이나 Dock에 추가하세요.",
+    "safari_hint": "Safari는 7일 동안 방문하지 않은 사이트의 데이터를 삭제합니다. 이 기기에 메일을 계속 보관하려면 StarMail를 홈 화면이나 Dock에 추가하세요.",
     "evicted": "브라우저가 이 기기에 보관한 메일을 삭제했습니다. 다시 다운로드하는 중입니다.",
     "evicted_lost": "{count, plural, other {보내지 않은 메시지 또는 변경 사항 #개가 사라졌습니다.}}",
     "evicted_dismiss": "확인",
     "storage_full_title": "기기 저장 공간이 가득 찼습니다.",
-    "storage_full_text": "Bulwark가 이곳에 메일 저장을 중단했습니다. 보관하는 메일을 줄이거나 이 계정을 비워 공간을 확보하세요.",
+    "storage_full_text": "StarMail가 이곳에 메일 저장을 중단했습니다. 보관하는 메일을 줄이거나 이 계정을 비워 공간을 확보하세요.",
     "open_settings": "설정 열기",
-    "default_on": "Bulwark는 연결이 없어도 쓸 수 있도록 메일을 이 기기에 보관합니다. 설정에서 변경할 수 있습니다.",
+    "default_on": "StarMail는 연결이 없어도 쓸 수 있도록 메일을 이 기기에 보관합니다. 설정에서 변경할 수 있습니다.",
     "conflict_calendar": "캘린더 일정",
     "conflict_contacts": "연락처",
     "kept_files_title": "오프라인용으로 보관한 파일",
@@ -7584,7 +7584,7 @@
       },
       "ui_tasks": {
         "title": "할 일 화면에 추가",
-        "body": "할 일 세부 정보에 자체 섹션을, 할 일 목록에 버튼을 표시하고, Bulwark의 할 일 목록 대신 자체 목록을 표시해요."
+        "body": "할 일 세부 정보에 자체 섹션을, 할 일 목록에 버튼을 표시하고, StarMail의 할 일 목록 대신 자체 목록을 표시해요."
       },
       "ui_files": {
         "title": "파일 화면에 추가",
@@ -8443,7 +8443,7 @@
     "other_ways": "다른 로그인 방법",
     "trouble": "문제가 있나요?",
     "trouble_cors": "메일 서버가 이 웹사이트에서의 로그인을 허용해야 해요. 로그인이 안 되면 메일 서버 관리자에게 허용해 달라고 요청하세요.",
-    "provider_unsupported": "{provider}은(는) Bulwark가 메일 서버와 통신하는 방식인 JMAP을 제공하지 않아서, Bulwark가 아직 직접 연결할 수 없어요."
+    "provider_unsupported": "{provider}은(는) StarMail가 메일 서버와 통신하는 방식인 JMAP을 제공하지 않아서, StarMail가 아직 직접 연결할 수 없어요."
   },
   "login_a11y": {
     "caps_lock_on": "Caps Lock이 켜져 있습니다",

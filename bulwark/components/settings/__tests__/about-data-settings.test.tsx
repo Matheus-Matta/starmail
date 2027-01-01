@@ -71,6 +71,19 @@ describe('About card', () => {
     expect(button.textContent).toContain('about.title');
   });
 
+  it('shows StarMail by default and always credits Bulwark, linking its source (AGPL-3.0)', async () => {
+    const { AboutFooter } = await import('../about-data-settings');
+    const { container } = render(<AboutFooter />);
+    const logos = Array.from(container.querySelectorAll('img')).map((img) => img.getAttribute('src'));
+    expect(logos.some((src) => src?.endsWith('/branding/StarMail_Logo_Color.svg'))).toBe(true);
+    expect(logos.some((src) => src?.includes('Bulwark_'))).toBe(false);
+    const credit = container.querySelector('a[data-based-on]') as HTMLAnchorElement;
+    expect(credit).not.toBeNull();
+    expect(credit.textContent).toContain('about.based_on');
+    expect(credit.getAttribute('href')).toBe('https://github.com/bulwarkmail/webmail');
+    expect(credit.getAttribute('rel')).toContain('noopener');
+  });
+
   it('shows the version, and leaves it out where the visitor may not be signed in', async () => {
     vi.stubEnv('NEXT_PUBLIC_APP_VERSION', '9.8.7');
     vi.resetModules();

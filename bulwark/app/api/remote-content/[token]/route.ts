@@ -41,7 +41,7 @@ const MAX_REDIRECTS = 5;
 const MAX_IN_FLIGHT = 128;
 let inFlight = 0;
 
-const USER_AGENT = 'Mozilla/5.0 (compatible; Bulwark Webmail image proxy)';
+const USER_AGENT = 'Mozilla/5.0 (compatible; StarMail Webmail image proxy)';
 const ACCEPT = 'image/avif,image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8';
 
 /** The sanitizer's placeholder pixel (TRANSPARENT_BLOCKED_PIXEL). */

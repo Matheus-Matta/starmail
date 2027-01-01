@@ -1,7 +1,7 @@
 {
   "policy_impact": {
     "title": "Estima quants comptes es veurien afectats",
-    "description": "Escriviu un compte per línia, seguit de les adreces dels seus grups. Separeu les adreces amb espais o comes. S’admeten fins a 5.000 línies i 512 KiB de text. Bulwark només analitza aquesta mostra al navegador. En tancar aquesta secció, s’esborra la mostra.",
+    "description": "Escriviu un compte per línia, seguit de les adreces dels seus grups. Separeu les adreces amb espais o comes. S’admeten fins a 5.000 línies i 512 KiB de text. StarMail només analitza aquesta mostra al navegador. En tancar aquesta secció, s’esborra la mostra.",
     "sample": "Adreces de comptes i grups",
     "estimate": "Estima l’impacte",
     "clear": "Esborra la mostra",
@@ -637,11 +637,11 @@
     "too_long": "Aquest nom és massa llarg.",
     "loading": "Carregant…",
     "unsupported": "Aquest servidor de correu no pot desar etiquetes compartides, així que aquesta bústia mostra les vostres pròpies etiquetes.",
-    "unavailable": "No s'han pogut carregar les etiquetes compartides d'aquesta bústia, així que mostra les vostres pròpies etiquetes. Bulwark ho tornarà a provar més tard.",
+    "unavailable": "No s'han pogut carregar les etiquetes compartides d'aquesta bústia, així que mostra les vostres pròpies etiquetes. StarMail ho tornarà a provar més tard.",
     "no_rights": "Podeu fer servir aquestes etiquetes, però no les podeu canviar en aquesta bústia.",
     "too_many": "Hi ha massa etiquetes compartides. Suprimiu-ne algunes abans d'afegir-ne més.",
-    "save_failed": "No s'han pogut desar les etiquetes compartides. Bulwark ho tornarà a provar quan el servidor respongui.",
-    "save_pending": "Encara no s'ha desat. Bulwark ho tornarà a provar quan el servidor respongui."
+    "save_failed": "No s'han pogut desar les etiquetes compartides. StarMail ho tornarà a provar quan el servidor respongui.",
+    "save_pending": "Encara no s'ha desat. StarMail ho tornarà a provar quan el servidor respongui."
   },
   "email_viewer": {
     "copy_link_address": "Copia l'adreça de l'enllaç",
@@ -1374,7 +1374,7 @@
     "send_failed": "No s'ha pogut enviar el correu",
     "send_changed_while_sending": "El missatge ha canviat mentre s'enviava. Revisa'l i torna'l a enviar.",
     "send_timeout": "El servidor ha deixat de respondre. Comproveu la carpeta Enviats abans de tornar a enviar: el missatge pot haver sortit.",
-    "submission_quota": "El servidor té massa registres de missatges enviats per a aquest compte. Bulwark ha eliminat els que ha pogut; si torna a passar, demaneu a l'administrador que augmenti el límit d'enviaments de correu.",
+    "submission_quota": "El servidor té massa registres de missatges enviats per a aquest compte. StarMail ha eliminat els que ha pogut; si torna a passar, demaneu a l'administrador que augmenti el límit d'enviaments de correu.",
     "submission_limit": "El servidor s'ha negat a enviar el missatge perquè s'ha arribat a un límit: {reason}",
     "recipients_refused": "No s'ha enviat: el servidor ha rebutjat {recipients}.",
     "recipients_partly_refused": "El servidor ha rebutjat {recipients}. Els altres destinataris reben el missatge.",
@@ -3203,7 +3203,7 @@
         "button": "Importa"
       },
       "about": {
-        "title": "Bulwark Webmail",
+        "title": "StarMail Webmail",
         "source_code": "Codi font"
       },
       "spam_siege": {
@@ -4098,7 +4098,7 @@
     "mountain_view_description": "Cerca a dalt de tot, els missatges s'obren a tota l'amplada"
   },
   "setup": {
-    "title": "Configuració de Bulwark Webmail",
+    "title": "Configuració de StarMail Webmail",
     "loading": "S’està carregant…",
     "back": "Enrere",
     "next": "Següent",
@@ -4117,7 +4117,7 @@
       "title": "Més opcions",
       "secret_own": "Secret de sessió propi",
       "logs": "registres en {format} amb nivell {level}",
-      "branding_default": "marca de Bulwark",
+      "branding_default": "marca de StarMail",
       "branding_custom": "la vostra pròpia marca",
       "sync_off": "sincronització de configuració desactivada",
       "telemetry_on": "estadístiques d'ús activades",
@@ -5953,7 +5953,7 @@
     "label": "Bloca el meu calendari",
     "description": "Afegeix un esdeveniment ocupat mentre sou fora, perquè ningú us convoqui a reunions aleshores.",
     "no_access_managed": "No es pot blocar el calendari d’aquest compte: no hi teniu accés d’escriptura.",
-    "no_calendar": "No es pot blocar el calendari: Bulwark no ha trobat cap calendari on afegir l’esdeveniment.",
+    "no_calendar": "No es pot blocar el calendari: StarMail no ha trobat cap calendari on afegir l’esdeveniment.",
     "filter_warning": "Si ho activeu, el vostre propi script de filtres s’aturarà mentre la resposta estigui activa."
   },
   "calendar_delegate": {
@@ -6093,13 +6093,13 @@
     "slot": "{day}, de {start} a {end}",
     "none": "No hi ha temps lliure en els propers 10 dies laborables.",
     "rate_limited": "Massa consultes en l’últim minut. Torneu-ho a provar d’aquí a un minut.",
-    "unavailable": "La disponibilitat no està disponible en aquest servidor, així que Bulwark no pot suggerir horaris.",
+    "unavailable": "La disponibilitat no està disponible en aquest servidor, així que StarMail no pot suggerir horaris.",
     "reason_external": "fora de la vostra organització",
     "reason_unknown": "hores ocupades desconegudes",
     "reason_not_found": "no trobat en aquest servidor",
     "reason_error": "no s’ha pogut comprovar",
-    "unknown_note": "Bulwark només veu les hores ocupades dels calendaris compartits amb vós. Per a aquestes persones no pot distingir lliure de no compartit.",
-    "directory_off": "Bulwark no pot cercar persones en aquest servidor. L’administrador pot activar les consultes de directori a Stalwart.",
+    "unknown_note": "StarMail només veu les hores ocupades dels calendaris compartits amb vós. Per a aquestes persones no pot distingir lliure de no compartit.",
+    "directory_off": "StarMail no pot cercar persones en aquest servidor. L’administrador pot activar les consultes de directori a StarMail.",
     "not_looked_up": "No s’ha pogut cercar aquesta adreça"
   },
   "team_availability": {
@@ -6154,7 +6154,7 @@
     "loading_principals": "Carregant els usuaris…",
     "no_principals": "No s'ha trobat cap altre usuari o grup.",
     "no_match": "Cap coincidència.",
-    "directory_restricted": "El vostre servidor no permet explorar el directori d'usuaris, així que només es mostren els vostres grups i les persones que han compartit alguna cosa amb vós. Un administrador pot activar les consultes al directori a la configuració de compartició de Stalwart.",
+    "directory_restricted": "El vostre servidor no permet explorar el directori d'usuaris, així que només es mostren els vostres grups i les persones que han compartit alguna cosa amb vós. Un administrador pot activar les consultes al directori a la configuració de compartició de StarMail.",
     "directory_not_browsable": "El vostre servidor no us permet explorar el directori d'usuaris.",
     "directory_failed": "No s'ha pogut carregar la llista d'usuaris i grups.",
     "remove": "Elimina l'accés",
@@ -6219,7 +6219,7 @@
     "lookup_failed": "No s'ha pogut cercar aquesta adreça.",
     "is_you": "Sou vós.",
     "known_only": "Només es mostren els vostres grups i les persones que han compartit alguna cosa amb vós.",
-    "directory_off_note": "L'administrador ha d'activar les consultes al directori a Stalwart abans que pugueu afegir algú nou.",
+    "directory_off_note": "L'administrador ha d'activar les consultes al directori a StarMail abans que pugueu afegir algú nou.",
     "directory_failed": "No s'ha pogut carregar la llista de persones i grups.",
     "what": "Què",
     "mail": "Correu",
@@ -6244,7 +6244,7 @@
     "rights_write_hint": "A més, arxivar, marcar i suprimir correu, i canviar esdeveniments i contactes.",
     "rights_keep": "Deixa-ho com està",
     "rights_keep_hint": "El que ja té manté els seus permisos; el que s'afegeixi rep els permisos que té la resta d'aquest tipus, o lectura.",
-    "send_note": "Els delegats poden llegir i organitzar el vostre correu i el vostre calendari. Stalwart no els permet enviar com a vós ni en nom vostre. Per compartir una adreça entre diverses persones, demaneu una bústia compartida a l'administrador.",
+    "send_note": "Els delegats poden llegir i organitzar el vostre correu i el vostre calendari. StarMail no els permet enviar com a vós ni en nom vostre. Per compartir una adreça entre diverses persones, demaneu una bústia compartida a l'administrador.",
     "apply_add": "Dona accés",
     "apply_change": "Desa",
     "partial_title": "Aquests elements no s'han pogut canviar. La resta està fet.",
@@ -6346,7 +6346,7 @@
     "start_tour": "Comença la visita guiada"
   },
   "demo_welcome": {
-    "title": "Us donem la benvinguda al Bulwark Mail",
+    "title": "Us donem la benvinguda al StarMail",
     "description": "Exploreu un client de correu web complet, directament al navegador. Totes les dades es queden al vostre dispositiu, així que proveu-ho tot sense cap problema.",
     "feature_email": "Llegiu i redacteu correus",
     "feature_organize": "Etiquetes, estrelles i carpetes",
@@ -6793,9 +6793,9 @@
     "cancelled_hint": "Per continuar més tard, torneu a importar els mateixos fitxers a la mateixa carpeta.",
     "close": "Tanca",
     "pst_note": "Dels fitxers d'Outlook només s'importa el correu. Els contactes, elements del calendari i tasques es compten i es deixen fora.",
-    "pst_error_encrypted": "Aquest fitxer d'Outlook fa servir xifratge alt, que Bulwark no pot llegir. A Outlook, exporteu el correu a un fitxer .pst nou sense xifratge.",
-    "pst_error_not_pst": "Aquest fitxer no és un fitxer de dades d'Outlook que Bulwark pugui llegir.",
-    "pst_error_unreadable": "Bulwark no ha pogut llegir aquest fitxer d'Outlook.",
+    "pst_error_encrypted": "Aquest fitxer d'Outlook fa servir xifratge alt, que StarMail no pot llegir. A Outlook, exporteu el correu a un fitxer .pst nou sense xifratge.",
+    "pst_error_not_pst": "Aquest fitxer no és un fitxer de dades d'Outlook que StarMail pugui llegir.",
+    "pst_error_unreadable": "StarMail no ha pogut llegir aquest fitxer d'Outlook.",
     "pst_error_worker": "El lector de fitxers d'Outlook no s'ha carregat. Torneu a carregar la pàgina i proveu-ho de nou.",
     "error_over_quota": "La bústia és plena, així que la importació s'ha aturat. Feu espai i torneu a importar els mateixos fitxers a la mateixa carpeta per continuar.",
     "error_forbidden": "No podeu afegir correu a aquesta carpeta, així que la importació s'ha aturat.",
@@ -6912,13 +6912,13 @@
     "restore": "Restaura",
     "restored": "{count, plural, one {# missatge torna} other {# missatges tornen}} a la vostra safata d'entrada.",
     "restore_partial": "{count, plural, one {No s'ha pogut restaurar # missatge. Continua seleccionat perquè ho pugueu tornar a provar.} other {No s'han pogut restaurar # missatges. Continuen seleccionats perquè ho pugueu tornar a provar.}}",
-    "restore_hint": "El correu restaurat torna a la safata d'entrada com a no llegit, ordenat per la data original, així que pot quedar molt avall a la llista. El servidor el restaura en segon pla. Si allà falla, el missatge es perd i Bulwark no ho pot saber.",
+    "restore_hint": "El correu restaurat torna a la safata d'entrada com a no llegit, ordenat per la data original, així que pot quedar molt avall a la llista. El servidor el restaura en segon pla. Si allà falla, el missatge es perd i StarMail no ho pot saber.",
     "unknown_sender": "Remitent desconegut",
     "no_subject": "(sense assumpte)",
     "deleted_on": "Suprimit el {date}",
     "trash_hint": "L'heu suprimit definitivament per error?",
     "trash_link": "Recupera elements suprimits",
-    "empty_hint": "El correu suprimit només apareix aquí si l'administrador ha activat l'arxivament d'elements suprimits a Stalwart.",
+    "empty_hint": "El correu suprimit només apareix aquí si l'administrador ha activat l'arxivament d'elements suprimits a StarMail.",
     "restore_gone": "{count, plural, one {# missatge ja no era a l'arxiu: s'ha restaurat en un altre lloc o el servidor ja no el conserva.} other {# missatges ja no eren a l'arxiu: s'han restaurat en un altre lloc o el servidor ja no els conserva.}}",
     "show_older": "Mostra'n de més antics"
   },
@@ -7101,14 +7101,14 @@
     "clear_confirm": "Buida",
     "persist_refused": "Aquest navegador pot esborrar el correu desat quan falti espai. Instal·lar l'aplicació sol evitar-ho.",
     "persist_retry": "Demana al navegador que el conservi",
-    "safari_hint": "El Safari esborra les dades d'un lloc després de 7 dies sense visitar-lo. Afegiu Bulwark a la pantalla d'inici o al Dock per mantenir el vostre correu en aquest dispositiu.",
+    "safari_hint": "El Safari esborra les dades d'un lloc després de 7 dies sense visitar-lo. Afegiu StarMail a la pantalla d'inici o al Dock per mantenir el vostre correu en aquest dispositiu.",
     "evicted": "El navegador ha esborrat el correu desat en aquest dispositiu. Es torna a baixar.",
     "evicted_lost": "{count, plural, one {S'ha perdut # missatge o canvi sense enviar.} other {S'han perdut # missatges o canvis sense enviar.}}",
     "evicted_dismiss": "D'acord",
     "storage_full_title": "L'emmagatzematge del dispositiu és ple.",
-    "storage_full_text": "Bulwark ha deixat de desar correu aquí. Deseu menys correu o buideu aquest compte per fer espai.",
+    "storage_full_text": "StarMail ha deixat de desar correu aquí. Deseu menys correu o buideu aquest compte per fer espai.",
     "open_settings": "Obre la configuració",
-    "default_on": "Bulwark desa el vostre correu en aquest dispositiu perquè funcioni sense connexió. Podeu canviar-ho a la configuració.",
+    "default_on": "StarMail desa el vostre correu en aquest dispositiu perquè funcioni sense connexió. Podeu canviar-ho a la configuració.",
     "conflict_calendar": "Esdeveniment del calendari",
     "conflict_contacts": "Contacte",
     "kept_files_title": "Fitxers desats sense connexió",
@@ -7586,7 +7586,7 @@
       },
       "ui_tasks": {
         "title": "Afegir elements a la vista de tasques",
-        "body": "Mostrar seccions pròpies als detalls d'una tasca, botons a la llista de tasques i una llista de tasques pròpia en lloc de la de Bulwark."
+        "body": "Mostrar seccions pròpies als detalls d'una tasca, botons a la llista de tasques i una llista de tasques pròpia en lloc de la de StarMail."
       },
       "ui_files": {
         "title": "Afegir elements a la vista de fitxers",
@@ -8445,7 +8445,7 @@
     "other_ways": "Altres maneres d'iniciar la sessió",
     "trouble": "Tens problemes?",
     "trouble_cors": "El teu servidor de correu ha de permetre iniciar sessió des d'aquest lloc web. Si no funciona, demana a qui gestiona el servidor que ho permeti.",
-    "provider_unsupported": "{provider} no ofereix JMAP, la manera com Bulwark parla amb els servidors de correu, així que Bulwark encara no s'hi pot connectar directament."
+    "provider_unsupported": "{provider} no ofereix JMAP, la manera com StarMail parla amb els servidors de correu, així que StarMail encara no s'hi pot connectar directament."
   },
   "login_a11y": {
     "caps_lock_on": "El bloqueig de majúscules està activat",

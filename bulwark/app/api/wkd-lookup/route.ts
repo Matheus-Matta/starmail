@@ -76,7 +76,7 @@ export async function POST(request: NextRequest) {
       try {
         response = await fetchPublicUrl(current, {
           signal: controller.signal,
-          headers: { 'Accept': 'application/pgp-keys', 'User-Agent': 'Bulwark-Webmail-WKD' },
+          headers: { 'Accept': 'application/pgp-keys', 'User-Agent': 'StarMail-Webmail-WKD' },
         });
       } catch (error) {
         if (error instanceof DisallowedUrlError) return notFound();

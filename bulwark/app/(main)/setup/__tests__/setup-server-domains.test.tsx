@@ -19,7 +19,7 @@ vi.mock('@/lib/browser-navigation', () => ({
       steps.push(JSON.parse(String(init?.body)));
       return json({ ok: true });
     }
-    return json({ state: 'bootstrap', authenticated: true, readOnly: false, partialConfig: { appName: 'Bulwark Webmail' } });
+    return json({ state: 'bootstrap', authenticated: true, readOnly: false, partialConfig: { appName: 'StarMail Webmail' } });
   }),
   getPathPrefix: () => '',
   withBasePath: (p: string) => p,

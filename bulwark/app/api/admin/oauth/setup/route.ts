@@ -32,7 +32,7 @@ import { readJsonBody } from '@/lib/api/json-body';
 import { invalidJsonBody } from '@/lib/api/responses';
 
 const CLIENT_ID = 'bulwark-webmail';
-const CLIENT_DESCRIPTION = 'Bulwark Webmail (auto-configured)';
+const CLIENT_DESCRIPTION = 'StarMail Webmail (auto-configured)';
 // Bulwark Mobile's own client (#1459). The webmail's can't serve the app: it
 // has a secret, which Stalwart wants at the token endpoint and the app
 // doesn't have. The redirect is the app's App Store and Play id as a

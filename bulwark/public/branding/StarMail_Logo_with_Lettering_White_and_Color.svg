@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3400 1000" width="3400" height="1000">
+  <title>StarMail</title>
+  <rect x="40" y="40" width="920" height="920" rx="200" fill="#1e3a8a"/>
+  <rect x="180" y="330" width="560" height="400" rx="48" fill="none" stroke="#ffffff" stroke-width="56" stroke-linejoin="round"/>
+  <path d="M200 360 L460 560 L720 360" fill="none" stroke="#ffffff" stroke-width="56" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M770 95 L806 188 L905 193 L828 256 L854 352 L770 298 L686 352 L712 256 L635 193 L734 188 Z" fill="#f59e0b" stroke="#1e3a8a" stroke-width="24" stroke-linejoin="round"/>
+  <text x="1120" y="690" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="520" font-weight="700" fill="#ffffff">Star<tspan fill="#f59e0b">Mail</tspan></text>
+</svg>

@@ -1,7 +1,7 @@
 {
   "policy_impact": {
     "title": "Anslå antallet af berørte konti",
-    "description": "Skriv én konto pr. linje efterfulgt af adresserne på dens grupper. Adskil adresserne med mellemrum eller kommaer. Du kan angive op til 5.000 linjer og 512 KiB tekst. Bulwark kontrollerer kun denne stikprøve i din browser. Den slettes, når du lukker dette afsnit.",
+    "description": "Skriv én konto pr. linje efterfulgt af adresserne på dens grupper. Adskil adresserne med mellemrum eller kommaer. Du kan angive op til 5.000 linjer og 512 KiB tekst. StarMail kontrollerer kun denne stikprøve i din browser. Den slettes, når du lukker dette afsnit.",
     "sample": "Konto- og gruppeadresser",
     "estimate": "Anslå virkningen",
     "clear": "Ryd stikprøven",
@@ -637,11 +637,11 @@
     "too_long": "Navnet er for langt.",
     "loading": "Indlæser…",
     "unsupported": "Denne mailserver kan ikke gemme delte tags, så denne postkasse viser dine egne tags.",
-    "unavailable": "De delte tags i denne postkasse kunne ikke indlæses, så den viser dine egne tags. Bulwark prøver igen senere.",
+    "unavailable": "De delte tags i denne postkasse kunne ikke indlæses, så den viser dine egne tags. StarMail prøver igen senere.",
     "no_rights": "Du kan bruge disse tags, men du kan ikke ændre dem i denne postkasse.",
     "too_many": "Der er for mange delte tags. Slet nogle, før du tilføjer flere.",
-    "save_failed": "De delte tags kunne ikke gemmes. Bulwark prøver igen, når serveren svarer.",
-    "save_pending": "Ikke gemt endnu. Bulwark prøver igen, når serveren svarer."
+    "save_failed": "De delte tags kunne ikke gemmes. StarMail prøver igen, når serveren svarer.",
+    "save_pending": "Ikke gemt endnu. StarMail prøver igen, når serveren svarer."
   },
   "email_viewer": {
     "copy_link_address": "Kopiér linkadresse",
@@ -1373,7 +1373,7 @@
     "send_failed": "Kunne ikke sende e-mail",
     "send_changed_while_sending": "Beskeden blev ændret, mens den blev sendt. Tjek den, og send den igen.",
     "send_timeout": "Serveren holdt op med at svare. Tjek mappen Sendt, før du sender igen — beskeden er måske allerede afsendt.",
-    "submission_quota": "Serveren har for mange registreringer af sendte beskeder for denne konto. Bulwark har fjernet dem, den kunne; hvis det bliver ved med at ske, så bed din administrator om at hæve grænsen for afsendelse af e-mails.",
+    "submission_quota": "Serveren har for mange registreringer af sendte beskeder for denne konto. StarMail har fjernet dem, den kunne; hvis det bliver ved med at ske, så bed din administrator om at hæve grænsen for afsendelse af e-mails.",
     "submission_limit": "Serveren afviste at sende beskeden, fordi en grænse er nået: {reason}",
     "recipients_refused": "Ikke sendt: serveren afviste {recipients}.",
     "recipients_partly_refused": "Serveren afviste {recipients}. De øvrige modtagere får beskeden.",
@@ -3196,7 +3196,7 @@
         "button": "Importér"
       },
       "about": {
-        "title": "Bulwark Webmail",
+        "title": "StarMail Webmail",
         "source_code": "Kildekode"
       },
       "spam_siege": {
@@ -4095,7 +4095,7 @@
     "mountain_view_description": "Søgning hen over toppen, beskeder åbner i fuld bredde"
   },
   "setup": {
-    "title": "Opsætning af Bulwark Webmail",
+    "title": "Opsætning af StarMail Webmail",
     "loading": "Indlæser…",
     "back": "Tilbage",
     "next": "Næste",
@@ -4114,7 +4114,7 @@
       "title": "Flere indstillinger",
       "secret_own": "Egen sessionshemmelighed",
       "logs": "logs som {format} fra {level}",
-      "branding_default": "Bulwark-branding",
+      "branding_default": "StarMail-branding",
       "branding_custom": "dit eget branding",
       "sync_off": "synkronisering af indstillinger fra",
       "telemetry_on": "brugsstatistik til",
@@ -5950,7 +5950,7 @@
     "label": "Bloker min kalender",
     "description": "Tilføjer en optaget begivenhed, mens du er væk, så ingen booker møder med dig imens.",
     "no_access_managed": "Kalenderen for denne konto kan ikke blokeres: du har ikke skriveadgang til den.",
-    "no_calendar": "Din kalender kan ikke blokeres: Bulwark fandt ingen kalender at tilføje begivenheden til.",
+    "no_calendar": "Din kalender kan ikke blokeres: StarMail fandt ingen kalender at tilføje begivenheden til.",
     "filter_warning": "Slår du dette til, slås dit eget filterscript fra, mens svaret er aktivt."
   },
   "calendar_delegate": {
@@ -6090,13 +6090,13 @@
     "slot": "{day}, {start} til {end}",
     "none": "Ingen ledig tid i de næste 10 arbejdsdage.",
     "rate_limited": "For mange opslag i det sidste minut. Prøv igen om et minut.",
-    "unavailable": "Ledig/optaget er ikke tilgængelig på denne server, så Bulwark kan ikke foreslå tidspunkter.",
+    "unavailable": "Ledig/optaget er ikke tilgængelig på denne server, så StarMail kan ikke foreslå tidspunkter.",
     "reason_external": "uden for din organisation",
     "reason_unknown": "optagede tider ukendte",
     "reason_not_found": "ikke fundet på denne server",
     "reason_error": "kunne ikke tjekkes",
-    "unknown_note": "Bulwark ser kun optagede tider i kalendere, der er delt med dig. For disse personer kan den ikke skelne ledig fra ikke delt.",
-    "directory_off": "Bulwark kan ikke slå personer op på denne server. Din administrator kan slå katalogforespørgsler til i Stalwart.",
+    "unknown_note": "StarMail ser kun optagede tider i kalendere, der er delt med dig. For disse personer kan den ikke skelne ledig fra ikke delt.",
+    "directory_off": "StarMail kan ikke slå personer op på denne server. Din administrator kan slå katalogforespørgsler til i StarMail.",
     "not_looked_up": "Adressen kunne ikke slås op"
   },
   "team_availability": {
@@ -6151,7 +6151,7 @@
     "loading_principals": "Indlæser brugere…",
     "no_principals": "Ingen andre brugere eller grupper fundet.",
     "no_match": "Ingen match.",
-    "directory_restricted": "Din server tillader ikke, at brugerkataloget gennemses, så kun dine grupper og personer, der har delt noget med dig, vises. En administrator kan slå katalogforespørgsler til i Stalwarts delingsindstillinger.",
+    "directory_restricted": "Din server tillader ikke, at brugerkataloget gennemses, så kun dine grupper og personer, der har delt noget med dig, vises. En administrator kan slå katalogforespørgsler til i StarMails delingsindstillinger.",
     "directory_not_browsable": "Din server lader dig ikke gennemse brugerkataloget.",
     "directory_failed": "Kunne ikke indlæse listen over brugere og grupper.",
     "remove": "Fjern adgang",
@@ -6216,7 +6216,7 @@
     "lookup_failed": "Adressen kunne ikke slås op.",
     "is_you": "Det er dig.",
     "known_only": "Kun dine grupper og personer, der har delt noget med dig, vises.",
-    "directory_off_note": "Din administrator skal slå katalogopslag til i Stalwart, før du kan tilføje en ny person.",
+    "directory_off_note": "Din administrator skal slå katalogopslag til i StarMail, før du kan tilføje en ny person.",
     "directory_failed": "Listen over personer og grupper kunne ikke indlæses.",
     "what": "Hvad",
     "mail": "Mail",
@@ -6241,7 +6241,7 @@
     "rights_write_hint": "Også arkivere, markere og slette mail samt ændre begivenheder og kontakter.",
     "rights_keep": "Lad være som det er",
     "rights_keep_hint": "Det, personen har, beholder sine rettigheder; nyt får de rettigheder, resten af samme type har, ellers læse.",
-    "send_note": "Stedfortrædere kan læse og organisere din mail og din kalender. Stalwart lader dem ikke sende som dig eller på dine vegne. Hvis flere personer skal dele én adresse, så bed din administrator om en delt postkasse.",
+    "send_note": "Stedfortrædere kan læse og organisere din mail og din kalender. StarMail lader dem ikke sende som dig eller på dine vegne. Hvis flere personer skal dele én adresse, så bed din administrator om en delt postkasse.",
     "apply_add": "Giv adgang",
     "apply_change": "Gem",
     "partial_title": "Disse kunne ikke ændres. Resten er gjort.",
@@ -6343,7 +6343,7 @@
     "start_tour": "Start rundvisning"
   },
   "demo_welcome": {
-    "title": "Velkommen til Bulwark Mail",
+    "title": "Velkommen til StarMail",
     "description": "Udforsk en fuldt udstyret webmailklient - direkte i din browser. Alle data forbliver på din enhed, så du kan teste alt frit.",
     "feature_email": "Læs & skriv e-mail",
     "feature_organize": "Tags, stjerner & mapper",
@@ -6790,9 +6790,9 @@
     "cancelled_hint": "Importér de samme filer til samme mappe igen for at fortsætte senere.",
     "close": "Luk",
     "pst_note": "Fra Outlook-filer kommer kun mail med. Kontakter, kalenderelementer og opgaver tælles og springes over.",
-    "pst_error_encrypted": "Denne Outlook-fil bruger høj kryptering, som Bulwark ikke kan læse. Eksportér mailen i Outlook til en ny .pst-fil uden kryptering.",
-    "pst_error_not_pst": "Denne fil er ikke en Outlook-datafil, som Bulwark kan læse.",
-    "pst_error_unreadable": "Bulwark kunne ikke læse denne Outlook-fil.",
+    "pst_error_encrypted": "Denne Outlook-fil bruger høj kryptering, som StarMail ikke kan læse. Eksportér mailen i Outlook til en ny .pst-fil uden kryptering.",
+    "pst_error_not_pst": "Denne fil er ikke en Outlook-datafil, som StarMail kan læse.",
+    "pst_error_unreadable": "StarMail kunne ikke læse denne Outlook-fil.",
     "pst_error_worker": "Læseren til Outlook-filer blev ikke indlæst. Genindlæs siden, og prøv igen.",
     "error_over_quota": "Postkassen er fuld, så importen stoppede. Skaf plads, og importér de samme filer til samme mappe igen for at fortsætte.",
     "error_forbidden": "Du må ikke tilføje mail til denne mappe, så importen stoppede.",
@@ -6909,13 +6909,13 @@
     "restore": "Gendan",
     "restored": "{count, plural, one {# besked er} other {# beskeder er}} på vej tilbage til din indbakke.",
     "restore_partial": "{count, plural, one {# besked kunne ikke gendannes. Den forbliver valgt, så du kan prøve igen.} other {# beskeder kunne ikke gendannes. De forbliver valgt, så du kan prøve igen.}}",
-    "restore_hint": "Gendannet mail kommer tilbage i din indbakke som ulæst og sorteret efter den oprindelige dato, så den kan ligge langt nede på listen. Serveren gendanner den i baggrunden. Hvis det mislykkes der, er beskeden tabt, og Bulwark kan ikke se det.",
+    "restore_hint": "Gendannet mail kommer tilbage i din indbakke som ulæst og sorteret efter den oprindelige dato, så den kan ligge langt nede på listen. Serveren gendanner den i baggrunden. Hvis det mislykkes der, er beskeden tabt, og StarMail kan ikke se det.",
     "unknown_sender": "Ukendt afsender",
     "no_subject": "(intet emne)",
     "deleted_on": "Slettet {date}",
     "trash_hint": "Slettet permanent ved en fejl?",
     "trash_link": "Gendan slettede elementer",
-    "empty_hint": "Slettet mail vises kun her, hvis din administrator har slået arkivering af slettede elementer til i Stalwart.",
+    "empty_hint": "Slettet mail vises kun her, hvis din administrator har slået arkivering af slettede elementer til i StarMail.",
     "restore_gone": "{count, plural, one {# besked var ikke længere i arkivet: den er gendannet et andet sted, eller serveren gemmer den ikke længere.} other {# beskeder var ikke længere i arkivet: de er gendannet et andet sted, eller serveren gemmer dem ikke længere.}}",
     "show_older": "Vis ældre"
   },
@@ -7098,14 +7098,14 @@
     "clear_confirm": "Ryd",
     "persist_refused": "Denne browser kan slette den beholdte mail, når pladsen bliver knap. Det hjælper normalt at installere appen.",
     "persist_retry": "Bed browseren om at beholde den",
-    "safari_hint": "Safari sletter et websteds data efter 7 dage uden besøg. Føj Bulwark til din hjemmeskærm eller til Dock for at beholde din mail på denne enhed.",
+    "safari_hint": "Safari sletter et websteds data efter 7 dage uden besøg. Føj StarMail til din hjemmeskærm eller til Dock for at beholde din mail på denne enhed.",
     "evicted": "Browseren slettede den mail, der var beholdt på denne enhed. Den hentes igen.",
     "evicted_lost": "{count, plural, one {# usendt besked eller ændring gik tabt.} other {# usendte beskeder eller ændringer gik tabt.}}",
     "evicted_dismiss": "OK",
     "storage_full_title": "Enhedens lager er fuldt.",
-    "storage_full_text": "Bulwark er holdt op med at gemme mail her. Behold mindre mail, eller ryd denne konto for at frigøre plads.",
+    "storage_full_text": "StarMail er holdt op med at gemme mail her. Behold mindre mail, eller ryd denne konto for at frigøre plads.",
     "open_settings": "Åbn indstillinger",
-    "default_on": "Bulwark beholder din mail på denne enhed, så den virker uden forbindelse. Du kan ændre det i Indstillinger.",
+    "default_on": "StarMail beholder din mail på denne enhed, så den virker uden forbindelse. Du kan ændre det i Indstillinger.",
     "conflict_calendar": "Kalenderbegivenhed",
     "conflict_contacts": "Kontakt",
     "kept_files_title": "Filer beholdt offline",
@@ -7583,7 +7583,7 @@
       },
       "ui_tasks": {
         "title": "Tilføje til opgavevisningen",
-        "body": "Vise sine egne sektioner i en opgaves detaljer, knapper i opgavelisten og sin egen opgaveliste i stedet for Bulwarks."
+        "body": "Vise sine egne sektioner i en opgaves detaljer, knapper i opgavelisten og sin egen opgaveliste i stedet for StarMails."
       },
       "ui_files": {
         "title": "Tilføje til filvisningen",
@@ -8442,7 +8442,7 @@
     "other_ways": "Andre måder at logge ind på",
     "trouble": "Problemer?",
     "trouble_cors": "Din mailserver skal tillade login fra dette websted. Hvis login mislykkes, så bed den, der driver din mailserver, om at tillade det.",
-    "provider_unsupported": "{provider} tilbyder ikke JMAP, den måde Bulwark taler med mailservere på, så Bulwark kan endnu ikke forbinde direkte til det."
+    "provider_unsupported": "{provider} tilbyder ikke JMAP, den måde StarMail taler med mailservere på, så StarMail kan endnu ikke forbinde direkte til det."
   },
   "login_a11y": {
     "caps_lock_on": "Caps Lock er slået til",

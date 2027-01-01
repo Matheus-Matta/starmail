@@ -34,6 +34,8 @@ jobs:
         run: bash scripts/license-gate.sh
       - name: Deployed images are pinned and agree
         run: python scripts/check-pins.py
+      - name: Webmail screens say StarMail (credit and licences kept)
+        run: python scripts/rebrand-webmail.py --check
 
   observability:
     runs-on: ubuntu-24.04

@@ -216,7 +216,7 @@ describe('proxy', () => {
 
     await call({ headers: new Headers({ depth: '1', 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) Chrome/159.0' }) });
 
-    expect(seen[0].headers['user-agent']).toBe('Bulwark Webmail');
+    expect(seen[0].headers['user-agent']).toBe('StarMail Webmail');
   });
 
   it('sends a request body with its length, not chunked', async () => {

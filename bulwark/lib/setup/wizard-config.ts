@@ -44,7 +44,7 @@ export interface WizardConfig {
 }
 
 export const EMPTY_CONFIG: WizardConfig = {
-  appName: 'Bulwark Webmail',
+  appName: 'StarMail Webmail',
   jmapServerUrl: '',
   stalwartFeaturesEnabled: true,
   jmapServers: [],

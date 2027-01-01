@@ -3268,3 +3268,36 @@ Validation:
   - Bulwark: `tsc`, `vitest` 47/47, `eslint`.
   - No live run of this step: it changes no transport, and the
     integration test drives the same handlers against real Postgres.
+
+## Licence and rebranding (2027-01-01)
+
+- StarMail's own code is AGPL-3.0-only: the root `LICENSE` (the FSF text),
+  `license` in the control plane's `Cargo.toml`, and a Licence section in
+  the README. LICENSE_BOUNDARY updated to match.
+- The webmail's screens say StarMail:
+  - `scripts/rebrand-webmail.py` rewrites the translations (34 locales,
+    26 strings each), keeping each line's own ending. Its `--check` mode
+    runs in CI.
+  - It keeps strings that name a real Bulwark or Stalwart product or
+    service: Bulwark's licence, its mobile app, push relay, telemetry and
+    desktop app, version requirements, and the administration and setup
+    screens about the server.
+  - StarMail logos (SVG and PNG) in `bulwark/public/branding/StarMail_*`
+    are now the defaults for the favicon, login logo, About card, empty
+    reader pane and link previews.
+  - The StarMail name replaces Bulwark's in the default product name, the
+    TOTP issuer, the manifest, the OAuth client names, the passkey relying
+    party, the calendar and contact PRODID, read receipts' `Reporting-UA`,
+    and the User-Agent of outgoing requests.
+  - Internal `X-Bulwark-*` headers, the Lite build and the demo data are
+    unchanged.
+- Credit and licences kept:
+  - Settings > About always shows "Based on Bulwark Webmail, free software
+    under the AGPL-3.0", linking Bulwark's source, beside StarMail's source
+    link;
+  - `bulwark/NOTICE` carries a StarMail modification notice
+    (AGPL section 5(a));
+  - `GET /source` still names Stalwart and Bulwark.
+- Tests updated for the new names, plus a new About card test (credit and
+  default logo). Written, not run, at the user's request.
+  `tsc` and the rebrand check pass.

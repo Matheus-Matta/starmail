@@ -132,7 +132,7 @@ export const STALWART_LOOPBACK_REDIRECT_URI = 'http://127.0.0.1/bulwark-webmail/
  */
 export function stalwartClientRegistration(): Record<string, unknown> {
   return {
-    client_name: 'Bulwark Webmail',
+    client_name: 'StarMail Webmail',
     redirect_uris: [STALWART_LOOPBACK_REDIRECT_URI],
     token_endpoint_auth_method: 'none',
     grant_types: ['authorization_code', 'refresh_token'],

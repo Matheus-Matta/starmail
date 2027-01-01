@@ -49,7 +49,7 @@ const DROP_REQUEST_HEADERS = new Set([
   'user-agent',
 ]);
 /** What the proxy calls itself towards the services plugins reach. */
-export const USER_AGENT = 'Bulwark Webmail';
+export const USER_AGENT = 'StarMail Webmail';
 const DROP_REQUEST_PREFIXES = ['x-forwarded-', 'x-real-', 'sec-', 'proxy-', 'x-bulwark-', 'cf-'];
 
 /** Response headers passed back to the plugin. */

@@ -1,7 +1,7 @@
 {
   "policy_impact": {
     "title": "Odhadnout počet dotčených účtů",
-    "description": "Na každý řádek zadejte jeden účet a za něj adresy jeho skupin. Adresy oddělte mezerami nebo čárkami. Můžete zadat až 5 000 řádků a 512 KiB textu. Bulwark zkontroluje v prohlížeči pouze tento vzorek. Po zavření této části se vzorek vymaže.",
+    "description": "Na každý řádek zadejte jeden účet a za něj adresy jeho skupin. Adresy oddělte mezerami nebo čárkami. Můžete zadat až 5 000 řádků a 512 KiB textu. StarMail zkontroluje v prohlížeči pouze tento vzorek. Po zavření této části se vzorek vymaže.",
     "sample": "Adresy účtů a skupin",
     "estimate": "Odhadnout dopad",
     "clear": "Vymazat vzorek",
@@ -637,11 +637,11 @@
     "too_long": "Tento název je příliš dlouhý.",
     "loading": "Načítání…",
     "unsupported": "Tento poštovní server neumí ukládat sdílené štítky, proto tato schránka zobrazuje vaše vlastní štítky.",
-    "unavailable": "Sdílené štítky této schránky se nepodařilo načíst, proto zobrazuje vaše vlastní štítky. Bulwark to zkusí později znovu.",
+    "unavailable": "Sdílené štítky této schránky se nepodařilo načíst, proto zobrazuje vaše vlastní štítky. StarMail to zkusí později znovu.",
     "no_rights": "Tyto štítky můžete používat, ale v této schránce je nemůžete měnit.",
     "too_many": "Sdílených štítků je příliš mnoho. Než přidáte další, některé odstraňte.",
-    "save_failed": "Sdílené štítky se nepodařilo uložit. Bulwark to zkusí znovu, až server odpoví.",
-    "save_pending": "Zatím neuloženo. Bulwark to zkusí znovu, až server odpoví."
+    "save_failed": "Sdílené štítky se nepodařilo uložit. StarMail to zkusí znovu, až server odpoví.",
+    "save_pending": "Zatím neuloženo. StarMail to zkusí znovu, až server odpoví."
   },
   "email_viewer": {
     "copy_link_address": "Kopírovat adresu odkazu",
@@ -1371,7 +1371,7 @@
     "send_failed": "Odeslání zprávy selhalo",
     "send_changed_while_sending": "Zpráva se během odesílání změnila. Zkontrolujte ji a odešlete znovu.",
     "send_timeout": "Server přestal odpovídat. Než odešlete znovu, zkontrolujte složku Odeslané – zpráva už mohla odejít.",
-    "submission_quota": "Server má pro tento účet příliš mnoho záznamů o odeslaných zprávách. Bulwark odstranil ty, které mohl; pokud se to bude opakovat, požádejte správce o zvýšení limitu odesílání e-mailů.",
+    "submission_quota": "Server má pro tento účet příliš mnoho záznamů o odeslaných zprávách. StarMail odstranil ty, které mohl; pokud se to bude opakovat, požádejte správce o zvýšení limitu odesílání e-mailů.",
     "submission_limit": "Server odmítl zprávu odeslat, protože byl dosažen limit: {reason}",
     "recipients_refused": "Neodesláno: server odmítl {recipients}.",
     "recipients_partly_refused": "Server odmítl {recipients}. Ostatní příjemci zprávu dostanou.",
@@ -3196,7 +3196,7 @@
         "button": "Importovat"
       },
       "about": {
-        "title": "Bulwark Webmail",
+        "title": "StarMail Webmail",
         "source_code": "Zdrojový kód"
       },
       "spam_siege": {
@@ -4098,7 +4098,7 @@
     "mountain_view_description": "Hledání přes celou horní lištu, zprávy se otevírají na celou šířku"
   },
   "setup": {
-    "title": "Nastavení Bulwark Webmail",
+    "title": "Nastavení StarMail Webmail",
     "loading": "Načítání…",
     "back": "Zpět",
     "next": "Další",
@@ -4117,7 +4117,7 @@
       "title": "Další nastavení",
       "secret_own": "Vlastní tajemství relace",
       "logs": "protokoly jako {format} od úrovně {level}",
-      "branding_default": "značka Bulwark",
+      "branding_default": "značka StarMail",
       "branding_custom": "vlastní značka",
       "sync_off": "synchronizace nastavení vypnutá",
       "telemetry_on": "statistiky používání zapnuté",
@@ -6011,7 +6011,7 @@
     "start_tour": "Spustit průvodce"
   },
   "demo_welcome": {
-    "title": "Vítejte v Bulwark Mail",
+    "title": "Vítejte v StarMail",
     "description": "Prozkoumejte plně funkčního webového e-mailového klienta - přímo v prohlížeči. Všechna data zůstávají na vašem zařízení, takže můžete bez obav vše otestovat.",
     "feature_email": "Čtěte a pište e-maily",
     "feature_organize": "Štítky, hvězdičky a složky",
@@ -6458,9 +6458,9 @@
     "cancelled_hint": "Chcete-li pokračovat později, importujte stejné soubory znovu do stejné složky.",
     "close": "Zavřít",
     "pst_note": "Z outlookových souborů se přenáší jen pošta. Kontakty, položky kalendáře a úkoly se spočítají a vynechají.",
-    "pst_error_encrypted": "Tento soubor Outlooku používá vysoké šifrování, které Bulwark neumí přečíst. V Outlooku exportujte poštu do nového souboru .pst bez šifrování.",
-    "pst_error_not_pst": "Tento soubor není datový soubor Outlooku, který by Bulwark uměl přečíst.",
-    "pst_error_unreadable": "Bulwark tento soubor Outlooku nedokázal přečíst.",
+    "pst_error_encrypted": "Tento soubor Outlooku používá vysoké šifrování, které StarMail neumí přečíst. V Outlooku exportujte poštu do nového souboru .pst bez šifrování.",
+    "pst_error_not_pst": "Tento soubor není datový soubor Outlooku, který by StarMail uměl přečíst.",
+    "pst_error_unreadable": "StarMail tento soubor Outlooku nedokázal přečíst.",
     "pst_error_worker": "Čtečka souborů Outlooku se nenačetla. Načtěte stránku znovu a zkuste to ještě jednou.",
     "error_over_quota": "Schránka je plná, proto se import zastavil. Uvolněte místo a importujte stejné soubory znovu do stejné složky, abyste pokračovali.",
     "error_forbidden": "Do této složky nesmíte přidávat poštu, proto se import zastavil.",
@@ -6577,13 +6577,13 @@
     "restore": "Obnovit",
     "restored": "{count, plural, one {# zpráva se vrací} few {# zprávy se vracejí} many {# zprávy se vrací} other {# zpráv se vrací}} do složky Doručené.",
     "restore_partial": "{count, plural, one {# zprávu se nepodařilo obnovit. Zůstává vybraná, abyste to mohli zkusit znovu.} few {# zprávy se nepodařilo obnovit. Zůstávají vybrané, abyste to mohli zkusit znovu.} many {# zprávy se nepodařilo obnovit. Zůstávají vybrané, abyste to mohli zkusit znovu.} other {# zpráv se nepodařilo obnovit. Zůstávají vybrané, abyste to mohli zkusit znovu.}}",
-    "restore_hint": "Obnovená pošta se vrací do složky Doručené jako nepřečtená a řadí se podle původního data, takže může být daleko dole v seznamu. Server ji obnovuje na pozadí. Pokud se to tam nepodaří, zpráva je ztracena a Bulwark to nepozná.",
+    "restore_hint": "Obnovená pošta se vrací do složky Doručené jako nepřečtená a řadí se podle původního data, takže může být daleko dole v seznamu. Server ji obnovuje na pozadí. Pokud se to tam nepodaří, zpráva je ztracena a StarMail to nepozná.",
     "unknown_sender": "Neznámý odesílatel",
     "no_subject": "(bez předmětu)",
     "deleted_on": "Smazáno {date}",
     "trash_hint": "Omylem trvale smazáno?",
     "trash_link": "Obnovit smazané položky",
-    "empty_hint": "Smazaná pošta se zde zobrazí jen tehdy, pokud správce v Stalwart zapnul archivaci smazaných položek.",
+    "empty_hint": "Smazaná pošta se zde zobrazí jen tehdy, pokud správce v StarMail zapnul archivaci smazaných položek.",
     "restore_gone": "{count, plural, one {# zpráva už nebyla v archivu: byla obnovena jinde nebo ji server přestal uchovávat.} few {# zprávy už nebyly v archivu: byly obnoveny jinde nebo je server přestal uchovávat.} many {# zprávy už nebyly v archivu: byly obnoveny jinde nebo je server přestal uchovávat.} other {# zpráv už nebylo v archivu: byly obnoveny jinde nebo je server přestal uchovávat.}}",
     "show_older": "Zobrazit starší"
   },
@@ -6612,7 +6612,7 @@
     "label": "Zablokovat můj kalendář",
     "description": "Přidá obsazenou událost na dobu vaší nepřítomnosti, aby vám tehdy nikdo neplánoval schůzky.",
     "no_access_managed": "Kalendář tohoto účtu nelze zablokovat: nemáte do něj přístup pro zápis.",
-    "no_calendar": "Kalendář nelze zablokovat: Bulwark nenašel kalendář, kam událost přidat.",
+    "no_calendar": "Kalendář nelze zablokovat: StarMail nenašel kalendář, kam událost přidat.",
     "filter_warning": "Zapnutím se vypne váš vlastní skript filtrů, dokud je odpověď aktivní."
   },
   "calendar_delegate": {
@@ -6752,13 +6752,13 @@
     "slot": "{day}, {start} až {end}",
     "none": "V příštích 10 pracovních dnech není volný čas.",
     "rate_limited": "V poslední minutě bylo příliš mnoho dotazů. Zkuste to za minutu znovu.",
-    "unavailable": "Informace o volnu nejsou na tomto serveru k dispozici, takže Bulwark nemůže navrhnout časy.",
+    "unavailable": "Informace o volnu nejsou na tomto serveru k dispozici, takže StarMail nemůže navrhnout časy.",
     "reason_external": "mimo vaši organizaci",
     "reason_unknown": "obsazené časy neznámé",
     "reason_not_found": "na tomto serveru nenalezen",
     "reason_error": "nelze ověřit",
-    "unknown_note": "Bulwark vidí obsazené časy jen v kalendářích, které s vámi někdo sdílí. U těchto lidí nerozliší volno od nesdíleného kalendáře.",
-    "directory_off": "Bulwark na tomto serveru nemůže vyhledávat lidi. Správce může ve Stalwartu zapnout dotazy do adresáře.",
+    "unknown_note": "StarMail vidí obsazené časy jen v kalendářích, které s vámi někdo sdílí. U těchto lidí nerozliší volno od nesdíleného kalendáře.",
+    "directory_off": "StarMail na tomto serveru nemůže vyhledávat lidi. Správce může ve StarMailu zapnout dotazy do adresáře.",
     "not_looked_up": "Adresu nelze vyhledat"
   },
   "team_availability": {
@@ -6813,7 +6813,7 @@
     "loading_principals": "Načítání uživatelů…",
     "no_principals": "Nenalezeni žádní další uživatelé ani skupiny.",
     "no_match": "Žádné výsledky.",
-    "directory_restricted": "Váš server neumožňuje procházet adresář uživatelů, proto se zobrazují jen vaše skupiny a lidé, kteří s vámi něco sdíleli. Správce může dotazy na adresář zapnout v nastavení sdílení serveru Stalwart.",
+    "directory_restricted": "Váš server neumožňuje procházet adresář uživatelů, proto se zobrazují jen vaše skupiny a lidé, kteří s vámi něco sdíleli. Správce může dotazy na adresář zapnout v nastavení sdílení serveru StarMail.",
     "directory_not_browsable": "Váš server vám neumožňuje procházet adresář uživatelů.",
     "directory_failed": "Seznam uživatelů a skupin se nepodařilo načíst.",
     "remove": "Odebrat přístup",
@@ -6878,7 +6878,7 @@
     "lookup_failed": "Tuto adresu se nepodařilo vyhledat.",
     "is_you": "To jste vy.",
     "known_only": "Zobrazují se jen vaše skupiny a lidé, kteří s vámi něco sdíleli.",
-    "directory_off_note": "Než budete moci přidat někoho nového, musí správce v Stalwart zapnout dotazy na adresář.",
+    "directory_off_note": "Než budete moci přidat někoho nového, musí správce v StarMail zapnout dotazy na adresář.",
     "directory_failed": "Seznam osob a skupin se nepodařilo načíst.",
     "what": "Co",
     "mail": "Pošta",
@@ -6903,7 +6903,7 @@
     "rights_write_hint": "Navíc zakládá, označuje a maže poštu a mění události a kontakty.",
     "rights_keep": "Ponechat beze změny",
     "rights_keep_hint": "To, co už má, si ponechá svá oprávnění; nově přidané dostane oprávnění, jaká má zbytek téhož typu, jinak čtení.",
-    "send_note": "Zástupci mohou číst a třídit vaši poštu a kalendář. Stalwart jim nedovolí odesílat jako vy ani vaším jménem. Pokud má jednu adresu sdílet více lidí, požádejte správce o sdílenou schránku.",
+    "send_note": "Zástupci mohou číst a třídit vaši poštu a kalendář. StarMail jim nedovolí odesílat jako vy ani vaším jménem. Pokud má jednu adresu sdílet více lidí, požádejte správce o sdílenou schránku.",
     "apply_add": "Dát přístup",
     "apply_change": "Uložit",
     "partial_title": "Tyto položky se nepodařilo změnit. Zbytek je hotový.",
@@ -7101,14 +7101,14 @@
     "clear_confirm": "Vymazat",
     "persist_refused": "Tento prohlížeč může uchovanou poštu smazat, když dojde místo. Instalace aplikace tomu obvykle zabrání.",
     "persist_retry": "Požádat prohlížeč o zachování",
-    "safari_hint": "Safari smaže data webu po 7 dnech bez návštěvy. Přidejte Bulwark na plochu nebo do Docku, aby vaše pošta na tomto zařízení zůstala.",
+    "safari_hint": "Safari smaže data webu po 7 dnech bez návštěvy. Přidejte StarMail na plochu nebo do Docku, aby vaše pošta na tomto zařízení zůstala.",
     "evicted": "Prohlížeč smazal poštu uchovanou na tomto zařízení. Stahuje se znovu.",
     "evicted_lost": "{count, plural, one {# neodeslaná zpráva nebo změna se ztratila.} few {# neodeslané zprávy nebo změny se ztratily.} many {# neodeslané zprávy nebo změny se ztratily.} other {# neodeslaných zpráv nebo změn se ztratilo.}}",
     "evicted_dismiss": "OK",
     "storage_full_title": "Úložiště zařízení je plné.",
-    "storage_full_text": "Bulwark sem přestal ukládat poštu. Uchovávejte méně pošty nebo vymažte tento účet, aby se uvolnilo místo.",
+    "storage_full_text": "StarMail sem přestal ukládat poštu. Uchovávejte méně pošty nebo vymažte tento účet, aby se uvolnilo místo.",
     "open_settings": "Otevřít nastavení",
-    "default_on": "Bulwark uchovává vaši poštu na tomto zařízení, aby fungoval i bez připojení. Můžete to změnit v Nastavení.",
+    "default_on": "StarMail uchovává vaši poštu na tomto zařízení, aby fungoval i bez připojení. Můžete to změnit v Nastavení.",
     "conflict_calendar": "Událost v kalendáři",
     "conflict_contacts": "Kontakt",
     "kept_files_title": "Soubory uchované offline",
@@ -7586,7 +7586,7 @@
       },
       "ui_tasks": {
         "title": "Přidávat obsah do sekce Úkoly",
-        "body": "Zobrazuje vlastní sekce v podrobnostech úkolu, tlačítka v seznamu úkolů a vlastní seznam úkolů místo seznamu Bulwarku."
+        "body": "Zobrazuje vlastní sekce v podrobnostech úkolu, tlačítka v seznamu úkolů a vlastní seznam úkolů místo seznamu StarMailu."
       },
       "ui_files": {
         "title": "Přidávat obsah do sekce Soubory",
@@ -8445,7 +8445,7 @@
     "other_ways": "Další způsoby přihlášení",
     "trouble": "Nedaří se to?",
     "trouble_cors": "Váš poštovní server musí povolit přihlašování z tohoto webu. Pokud přihlášení selže, požádejte správce poštovního serveru, aby to povolil.",
-    "provider_unsupported": "{provider} nenabízí JMAP, způsob, jakým Bulwark komunikuje s poštovními servery, takže se k němu Bulwark zatím nemůže připojit přímo."
+    "provider_unsupported": "{provider} nenabízí JMAP, způsob, jakým StarMail komunikuje s poštovními servery, takže se k němu StarMail zatím nemůže připojit přímo."
   },
   "login_a11y": {
     "caps_lock_on": "Caps Lock je zapnutý",
