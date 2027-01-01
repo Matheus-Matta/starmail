@@ -1,10 +1,19 @@
 name: starmail-control-plane
 
 x-control-plane-environment: &control-plane-environment
-  DATABASE_URL: postgres://starmail:starmail@postgres:5432/starmail
-  STARMAIL_DATABASE_MAX_CONNECTIONS: 10
-  STARMAIL_AUTH_MODE: dev
-  STARMAIL_DEV_ADMIN_TOKEN: dev-platform-admin-token-change-me-000000000000
+  # Development defaults throughout: production sets every secret in .env
+  # (PRODUCTION.md; `python scripts/production-preflight.py .env`). Outside
+  # STARMAIL_AUTH_MODE=dev the control plane refuses to start with any
+  # development value published in this repository.
+  # STARMAIL_DB_PASSWORD goes into a URL: use `openssl rand -hex 24`.
+  DATABASE_URL: postgres://starmail:${STARMAIL_DB_PASSWORD:-starmail}@postgres:5432/starmail
+  STARMAIL_DATABASE_MAX_CONNECTIONS: ${STARMAIL_DATABASE_MAX_CONNECTIONS:-10}
+  # dev: static tokens (development only); oidc: platform operators sign in
+  # through STARMAIL_OIDC_ISSUER (production).
+  STARMAIL_AUTH_MODE: ${STARMAIL_AUTH_MODE:-dev}
+  STARMAIL_DEV_ADMIN_TOKEN: ${STARMAIL_DEV_ADMIN_TOKEN:-dev-platform-admin-token-change-me-000000000000}
+  STARMAIL_OIDC_ISSUER: ${STARMAIL_OIDC_ISSUER:-}
+  STARMAIL_OIDC_AUDIENCE: ${STARMAIL_OIDC_AUDIENCE:-}
   # Development-only master key; generate a real one with
   # `openssl rand -hex 32` and keep it in a secret manager.
   STARMAIL_MASTER_KEY: ${STARMAIL_MASTER_KEY:-6b1f0c4e9d2a7b3f5e8c1a4d7f0b2e5c8a1d4f7b0e3c6a9d2f5b8e1c4a7d0f3b}
@@ -79,8 +88,9 @@ x-control-plane-environment: &control-plane-environment
   STARMAIL_NOTICE_RETENTION_DAYS: ${STARMAIL_NOTICE_RETENTION_DAYS:-30}
   STARMAIL_AUDIT_RETENTION_DAYS: ${STARMAIL_AUDIT_RETENTION_DAYS:-}
   # Bearer token of every metrics endpoint (API /metrics, worker :9187) and
-  # of the Alertmanager receiver; the development values match
-  # observability/prometheus/prometheus.yml and alertmanager/alertmanager.yml.
+  # of the Alertmanager receiver. Prometheus and Alertmanager read the same
+  # tokens from STARMAIL_METRICS_TOKEN_FILE and STARMAIL_ALERTMANAGER_TOKEN_FILE
+  # (development values in observability/dev-secrets/).
   STARMAIL_METRICS_TOKEN: ${STARMAIL_METRICS_TOKEN:-dev-metrics-token-change-me-00000000000000000}
   STARMAIL_ALERTMANAGER_TOKEN: ${STARMAIL_ALERTMANAGER_TOKEN:-dev-alertmanager-token-change-me-0000000000000}
   # The public mail host every tenant domain's MX points at: the mail edge
@@ -132,7 +142,7 @@ x-control-plane-environment: &control-plane-environment
   STARMAIL_AUDIT_ARCHIVE_VERIFY_SECS: ${STARMAIL_AUDIT_ARCHIVE_VERIFY_SECS:-3600}
   STARMAIL_WORKER_POLL_MS: 500
   STARMAIL_JOB_MAX_ATTEMPTS: 5
-  RUST_LOG: starmail_control_plane=debug,tower_http=info
+  RUST_LOG: ${RUST_LOG:-starmail_control_plane=debug,tower_http=info}
   RUST_LOG_FORMAT: json
 
 services:
@@ -141,7 +151,7 @@ services:
     environment:
       POSTGRES_DB: starmail
       POSTGRES_USER: starmail
-      POSTGRES_PASSWORD: starmail
+      POSTGRES_PASSWORD: ${STARMAIL_DB_PASSWORD:-starmail}
     ports:
       - "127.0.0.1:54329:5432"
     volumes:
@@ -193,7 +203,9 @@ services:
       DOCKER_HOST: tcp://docker-proxy:2375
       STARMAIL_DOCKER_SELF_CONTAINER: starmail-control-plane-control-plane-worker-1
       STARMAIL_DOCKER_HOST_IP: 127.0.0.1
-      STARMAIL_DOCKER_PUBLISH_ADMIN: "true"
+      # Publishes each cell's management port on the host loopback (development
+      # discovery). Production: false; the worker reaches cells over their network.
+      STARMAIL_DOCKER_PUBLISH_ADMIN: ${STARMAIL_DOCKER_PUBLISH_ADMIN:-true}
       STARMAIL_DOCKER_PULL_MISSING: "false"
       STARMAIL_DOCKER_READY_TIMEOUT_SECS: 180
       STARMAIL_DOCKER_MEMORY_BYTES: 1073741824
@@ -436,6 +448,8 @@ services:
       - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./observability/prometheus/rules:/etc/prometheus/rules:ro
       - ./observability/prometheus/targets:/etc/prometheus/targets:ro
+      # STARMAIL_METRICS_TOKEN again, as a file (development value by default).
+      - ${STARMAIL_METRICS_TOKEN_FILE:-./observability/dev-secrets/metrics-token}:/etc/prometheus/metrics-token:ro
       - starmail-prometheus-data:/prometheus
     ports:
       - "127.0.0.1:9090:9090"
@@ -450,6 +464,8 @@ services:
       - --storage.path=/alertmanager
     volumes:
       - ./observability/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      # STARMAIL_ALERTMANAGER_TOKEN again, as a file.
+      - ${STARMAIL_ALERTMANAGER_TOKEN_FILE:-./observability/dev-secrets/alertmanager-token}:/etc/alertmanager/alertmanager-token:ro
       - starmail-alertmanager-data:/alertmanager
     ports:
       - "127.0.0.1:9093:9093"
@@ -514,13 +530,14 @@ services:
       LOGIN_PRIVACY_POLICY_URL: ${STARMAIL_PRIVACY_POLICY_URL:-}
       SOURCE_CODE_URL: ${STARMAIL_SOURCE_URL:-https://github.com/Matheus-Matta/starmail}/tree/main/bulwark
       STARMAIL_CONTROL_PLANE_URL: http://control-plane-api:8088
-      STARMAIL_CONSOLE_PUBLIC_URL: ${STARMAIL_CONSOLE_PUBLIC_URL:-http://127.0.0.1:3000}
+      STARMAIL_CONSOLE_PUBLIC_URL: ${STARMAIL_CONSOLE_PUBLIC_URL:-http://127.0.0.1:3001}
       STARMAIL_CONSOLE_OIDC_ISSUER: ${STARMAIL_CONSOLE_OIDC_ISSUER:-}
       STARMAIL_CONSOLE_OIDC_CLIENT_ID: ${STARMAIL_CONSOLE_OIDC_CLIENT_ID:-}
       STARMAIL_CONSOLE_OIDC_CLIENT_SECRET: ${STARMAIL_CONSOLE_OIDC_CLIENT_SECRET:-}
       STARMAIL_CONSOLE_OIDC_AUDIENCE: ${STARMAIL_CONSOLE_OIDC_AUDIENCE:-}
     ports:
-      - "127.0.0.1:3000:3000"
+      # 3001 on the host: Grafana has 3000.
+      - "127.0.0.1:3001:3000"
     volumes:
       - starmail-webmail-data:/app/data
     depends_on:

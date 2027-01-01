@@ -61,7 +61,7 @@ receivers:
         max_alerts: 1000
         http_config:
           authorization:
-            credentials: dev-alertmanager-token-change-me-0000000000000
+            credentials_file: /etc/alertmanager/alertmanager-token
   - name: platform-oncall
   - name: platform-team
   - name: tenant-only

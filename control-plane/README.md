@@ -171,6 +171,23 @@ database triggers. The local `mock` provisioner is accepted only with
 development authentication. It exercises job leases, retries and cell
 lifecycle without gaining access to the Docker daemon.
 
+Outside `dev`, the control plane also refuses to start with a secret this
+public repository publishes:
+- the development master key, current or previous;
+- any token containing `change-me` (metrics, Alertmanager, edge, cellcrypt);
+- a `DATABASE_URL` with the `starmail:starmail` credentials.
+
+The first platform administrator of an OIDC deployment is created once from
+the command line. It writes the binding and its audit event together:
+
+```sh
+starmail-control-plane bootstrap-platform-admin '<oidc subject>'
+```
+
+It needs only `DATABASE_URL`, and refuses when any platform administrator
+exists. Later administrators are granted with `POST /v1/role-bindings`.
+See [PRODUCTION.md](../PRODUCTION.md).
+
 `STARMAIL_DEV_ACTOR_TOKENS` (development only) maps extra static tokens to
 actor ids whose permissions come from role bindings, exactly like OIDC
 subjects, so the permission matrix can be exercised locally.

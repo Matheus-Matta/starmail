@@ -3364,3 +3364,62 @@ Validation:
   - console proxy route tests.
   `cargo clippy --all-targets`, `tsc`, `eslint`, the runbook check and
   `compose config` pass.
+
+## Production readiness (2027-01-01)
+
+- The control plane refuses to start outside `STARMAIL_AUTH_MODE=dev` with
+  a secret the public repository publishes (`ConfigError::PublishedSecret`):
+  - the development master key, current or previous;
+  - any `change-me` token (metrics, Alertmanager, edge, cellcrypt);
+  - `starmail:starmail` in `DATABASE_URL`.
+- `starmail-control-plane bootstrap-platform-admin <subject>`
+  (`src/bootstrap.rs`) creates the first platform administrator of an
+  OIDC deployment:
+  - it works once;
+  - it locks `role_bindings`, writes the binding and audits
+    `role_binding.created` in one transaction.
+  Until now the only way was SQL by hand.
+- `compose.control-plane.yml`:
+  - these are now set from the environment, with the development values
+    as defaults: the database password (`STARMAIL_DB_PASSWORD`), the auth
+    mode and OIDC settings, the development admin token, `RUST_LOG`, and
+    `STARMAIL_DOCKER_PUBLISH_ADMIN`;
+  - Prometheus and Alertmanager read their tokens from files
+    (`credentials_file`, `STARMAIL_*_TOKEN_FILE`; development values in
+    `observability/dev-secrets/`);
+  - the webmail moved to host port 3001, since Grafana has 3000.
+- `compose.production.yml` overlay:
+  - Postgres is not published;
+  - `/etc/starmail` is mounted read-only for the edge's TLS and the relay's
+    files;
+  - container logs are rotated;
+  - image pins can be overridden. `check-pins.py` covers it.
+- `.env.production.example` and `scripts/production-preflight.py`:
+  - the preflight reports missing, published or unsafe settings without
+    printing them;
+  - it covers authentication, secrets, development switches, public
+    addresses and TLS, cells, backups, notices, LGPD, the AGPL source
+    offer, the webmail, and placeholders left over from the template.
+- `scripts/backup-database.sh`:
+  - encrypted `pg_dump` (AES-256 with PBKDF2, passphrase file), SHA-256 and
+    30-day rotation;
+  - the restore steps are in its header.
+  The database holds every tenant backup's key and had no documented
+  backup.
+- [PRODUCTION.md](PRODUCTION.md): host, images, secrets, environment, OIDC
+  and the bootstrap, DNS, TLS and the proxy, start and checks, database
+  backups, logs, updates, and a go-live checklist.
+- CI checks the production overlay, the backup script's syntax, and that
+  the unfilled template fails the preflight.
+- Tests written, not run (at the user's request):
+  - `published_development_secrets_are_refused_outside_dev` (unit);
+  - `subjects_are_checked_like_role_bindings` (unit);
+  - `the_first_platform_admin_is_bootstrapped_once_and_audited`
+    (integration).
+  `cargo clippy --all-targets`, `compose config` (with every profile and
+  the overlay), `check-pins`, the runbook check and the licence gate pass.
+  The preflight was run on the template (fails, as it should) and on a
+  generated complete file (passes).
+- Still open before go-live: run the test suites, an external pentest, and
+  the legal review. `stalwart/Dockerfile` (upstream) builds from
+  `cargo-chef:latest`: pin it by digest when building release images.

@@ -1,0 +1,74 @@
+# Production overlay for compose.control-plane.yml (PRODUCTION.md):
+#
+#   python scripts/production-preflight.py .env
+#   docker compose -f compose.control-plane.yml -f compose.production.yml \
+#     --env-file .env up -d
+#
+# What it changes:
+# - Postgres is no longer published on the host (the API and workers reach
+#   it on the compose network; backups run inside the container).
+# - The host's secret directory (STARMAIL_SECRETS_DIR, default /etc/starmail)
+#   is mounted read-only at /etc/starmail in the containers that read files:
+#   the mail edge's TLS certificate, the notice relay's password and CA.
+# - Every container's log is rotated locally (50 MiB x 10). Local rotation
+#   is not retention: ship the logs to a store that keeps access records for
+#   at least 6 months (Marco Civil, art. 15; LGPD.md).
+# - Images can be pinned to a published build (STARMAIL_CONTROL_PLANE_IMAGE,
+#   STARMAIL_WEBMAIL_IMAGE) instead of the local :dev build.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "10"
+
+x-secrets: &secrets ${STARMAIL_SECRETS_DIR:-/etc/starmail}:/etc/starmail:ro
+
+services:
+  postgres:
+    ports: !reset []
+    logging: *logging
+
+  control-plane-api:
+    image: ${STARMAIL_CONTROL_PLANE_IMAGE:-starmail/control-plane:dev}
+    logging: *logging
+
+  control-plane-worker:
+    image: ${STARMAIL_CONTROL_PLANE_IMAGE:-starmail/control-plane:dev}
+    volumes:
+      - *secrets
+    logging: *logging
+
+  docker-proxy:
+    image: ${STARMAIL_CONTROL_PLANE_IMAGE:-starmail/control-plane:dev}
+    logging: *logging
+
+  cellcrypt:
+    image: ${STARMAIL_CONTROL_PLANE_IMAGE:-starmail/control-plane:dev}
+    logging: *logging
+
+  netguard:
+    image: ${STARMAIL_CONTROL_PLANE_IMAGE:-starmail/control-plane:dev}
+    logging: *logging
+
+  mail-edge:
+    image: ${STARMAIL_CONTROL_PLANE_IMAGE:-starmail/control-plane:dev}
+    volumes:
+      - *secrets
+    logging: *logging
+
+  prometheus:
+    logging: *logging
+
+  alertmanager:
+    logging: *logging
+
+  grafana:
+    logging: *logging
+
+  otel-collector:
+    logging: *logging
+
+  webmail:
+    image: ${STARMAIL_WEBMAIL_IMAGE:-starmail/webmail:dev}
+    logging: *logging

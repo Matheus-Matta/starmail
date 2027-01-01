@@ -82,9 +82,15 @@ lag while it is stalled).
 
 ```sh
 cd observability
-docker run --rm -v "$PWD/prometheus:/p" --entrypoint promtool prom/prometheus:v3.5.0 check config /p/prometheus.yml
+# check config and check-config also open the token files, mounted as Compose does.
+docker run --rm -v "$PWD/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+  -v "$PWD/prometheus/rules:/etc/prometheus/rules:ro" -v "$PWD/prometheus/targets:/etc/prometheus/targets:ro" \
+  -v "$PWD/dev-secrets/metrics-token:/etc/prometheus/metrics-token:ro" \
+  --entrypoint promtool prom/prometheus:v3.5.0 check config /etc/prometheus/prometheus.yml
 docker run --rm -v "$PWD/prometheus:/p" --entrypoint promtool prom/prometheus:v3.5.0 test rules /p/tests/starmail-rules.test.yml
-docker run --rm -v "$PWD/alertmanager:/a" --entrypoint amtool prom/alertmanager:v0.28.1 check-config /a/alertmanager.yml
+docker run --rm -v "$PWD/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro" \
+  -v "$PWD/dev-secrets/alertmanager-token:/etc/alertmanager/alertmanager-token:ro" \
+  --entrypoint amtool prom/alertmanager:v0.28.1 check-config /etc/alertmanager/alertmanager.yml
 docker run --rm -v "$PWD/alertmanager:/a" --entrypoint amtool prom/alertmanager:v0.28.1 \
   config routes test --config.file=/a/alertmanager.yml severity=critical audience=tenant
 docker run --rm -e STARMAIL_METRICS_TOKEN=x -v "$PWD/otel-collector:/c" \
@@ -100,9 +106,12 @@ run `python grafana/build_dashboard.py`.
 ## Production
 
 - Replace the development tokens (`STARMAIL_METRICS_TOKEN`,
-  `STARMAIL_ALERTMANAGER_TOKEN`) with random ones (`openssl rand -hex 32`)
-  and give them to Prometheus, Alertmanager and the collector through
-  `credentials_file` and mounted secrets instead of the literal values.
+  `STARMAIL_ALERTMANAGER_TOKEN`) with random ones (`openssl rand -hex 32`).
+  Prometheus and Alertmanager read them through `credentials_file`: write
+  each to a file outside the repository and set
+  `STARMAIL_METRICS_TOKEN_FILE` and `STARMAIL_ALERTMANAGER_TOKEN_FILE`.
+  The files in `dev-secrets/` hold the public development values. The
+  control plane refuses those values outside `STARMAIL_AUTH_MODE=dev`.
 - Keep the worker's metrics port on the internal network only.
 - Run two Alertmanager replicas: the control plane stores each alert
   occurrence once, so both may notify it.

@@ -3,6 +3,7 @@ pub mod audit_archive;
 pub mod audit_export;
 pub mod auth;
 pub mod backup;
+pub mod bootstrap;
 pub mod cell_admin;
 pub mod cell_metrics;
 pub mod cell_tls;

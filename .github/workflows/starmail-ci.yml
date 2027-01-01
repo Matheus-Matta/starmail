@@ -36,6 +36,16 @@ jobs:
         run: python scripts/check-pins.py
       - name: Webmail screens say StarMail (credit and licences kept)
         run: python scripts/rebrand-webmail.py --check
+      - name: Production files are valid
+        # The overlay merges; the template must fail the preflight until filled.
+        run: |
+          docker compose -f compose.control-plane.yml -f compose.production.yml \
+            --profile encryption --profile webmail --profile observability config -q
+          bash -n scripts/backup-database.sh
+          if python scripts/production-preflight.py .env.production.example; then
+            echo "the unfilled template passed the preflight" >&2
+            exit 1
+          fi
 
   observability:
     runs-on: ubuntu-24.04

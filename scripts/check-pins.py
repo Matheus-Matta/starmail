@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Every image StarMail deploys is pinned, and the pins agree.
 
-* Every `image:` in the Compose files (base, HA overlay, extra cell host) names a fixed tag or digest, never
+* Every `image:` in the Compose files (base, HA overlay, extra cell host, production overlay) names a fixed tag or digest, never
   `latest` or no tag at all.
 * The default cell image is the Stalwart version in the tree: the tag in
   Compose, the control plane's built-in default and `stalwart/crates/main`
@@ -26,7 +26,12 @@ def pinned(image):
 
 compose = (ROOT / "compose.control-plane.yml").read_text(encoding="utf-8")
 images = []
-for name in ("compose.control-plane.yml", "compose.ha.yml", "compose.cell-host.yml"):
+for name in (
+    "compose.control-plane.yml",
+    "compose.ha.yml",
+    "compose.cell-host.yml",
+    "compose.production.yml",
+):
     text = (ROOT / name).read_text(encoding="utf-8")
     found = re.findall(r"^\s*image:\s*(\S+)\s*$", text, re.MULTILINE)
     # Defaults of `${VAR:-image}` references count too.

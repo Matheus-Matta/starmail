@@ -191,5 +191,10 @@ O procedimento está em [INCIDENT_RESPONSE.md](INCIDENT_RESPONSE.md), seção
       `true`) e com `LOGIN_PRIVACY_POLICY_URL` definido.
 - [ ] Suboperadores listados; região dos dados escolhida; cláusulas de
       transferência, se houver.
+- [ ] `python scripts/production-preflight.py .env` sem erros (confere
+      controlador, encarregado e aviso de privacidade).
+- [ ] Backup cifrado do banco agendado (`scripts/backup-database.sh`) e
+      restauração testada; logs enviados a um armazenamento com retenção
+      definida (PRODUCTION.md).
 - [ ] Procedimento de incidente ensaiado; contatos da ANPD à mão.
 - [ ] Este documento e os modelos revisados por advogado.

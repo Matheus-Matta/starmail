@@ -11,6 +11,7 @@ use starmail_control_plane::{
     audit_export,
     auth::Authenticator,
     backup::BackupStore,
+    bootstrap,
     config::{Config, DomainVerificationMode, RuntimeMode},
     crypto::SecretBox,
     dns::DomainVerifier,
@@ -44,6 +45,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(verify_audit_archive(&args[2..]));
     }
     dotenvy::dotenv().ok();
+    if args.get(1).map(String::as_str) == Some("bootstrap-platform-admin") {
+        return bootstrap_platform_admin(&args[2..]).await;
+    }
     let config = Config::from_env()?;
     init_tracing(&config.log_format)?;
 
@@ -228,6 +232,28 @@ fn verify_audit_archive(args: &[String]) -> i32 {
 
 /// `verify-audit-export <file> <public-key>`: check a signed audit export
 /// offline. The key is the `x` of `GET /v1/audit-export/keys` (or hex).
+/// `bootstrap-platform-admin <oidc-subject>`: the first platform
+/// administrator of an OIDC deployment (PRODUCTION.md). Needs only
+/// `DATABASE_URL`; applies pending migrations first, as the API does.
+async fn bootstrap_platform_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [subject] = args else {
+        return Err("usage: starmail-control-plane bootstrap-platform-admin <oidc-subject>".into());
+    };
+    let database_url = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required")?;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(&database_url)
+        .await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    let binding = bootstrap::platform_admin(&pool, subject).await?;
+    println!(
+        "platform_admin granted to {}: role binding {binding}",
+        subject.trim()
+    );
+    Ok(())
+}
+
 fn verify_audit_export(args: &[String]) -> i32 {
     let [path, key] = args else {
         eprintln!("usage: starmail-control-plane verify-audit-export <file> <public-key>");

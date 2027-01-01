@@ -707,6 +707,22 @@ impl Config {
             crate::crypto::SecretBox::from_keys(&master_key, &master_key_previous)
                 .map_err(|_| ConfigError::Invalid("STARMAIL_MASTER_KEY_PREVIOUS"))?;
         }
+        if !dev {
+            refuse_published_secrets(
+                &database_url,
+                &master_key,
+                &master_key_previous,
+                [
+                    ("STARMAIL_METRICS_TOKEN", metrics_token.as_deref()),
+                    ("STARMAIL_ALERTMANAGER_TOKEN", alertmanager_token.as_deref()),
+                    ("STARMAIL_EDGE_TOKEN", edge_token.as_deref()),
+                    (
+                        "STARMAIL_CELLCRYPT_TOKEN",
+                        docker.cell_crypt.as_ref().map(|crypt| crypt.token.as_str()),
+                    ),
+                ],
+            )?;
+        }
 
         Ok(Self {
             bind: optional("STARMAIL_BIND", "127.0.0.1:8088")
@@ -839,6 +855,49 @@ fn parse_actor_tokens(value: &str) -> Result<Vec<(String, String)>, ConfigError>
             Ok((token.to_owned(), actor.to_owned()))
         })
         .collect()
+}
+
+/// The development master key `compose.control-plane.yml` publishes. The
+/// repository is public, so anything sealed with it is readable by anyone.
+pub const PUBLISHED_DEV_MASTER_KEY: &str =
+    "6b1f0c4e9d2a7b3f5e8c1a4d7f0b2e5c8a1d4f7b0e3c6a9d2f5b8e1c4a7d0f3b";
+
+/// The database credentials the development compose file publishes.
+const PUBLISHED_DEV_DATABASE_CREDENTIALS: &str = "starmail:starmail@";
+
+/// True for a secret published in this public repository: the development
+/// master key, or a development token (they all carry `change-me`).
+pub fn published_dev_secret(value: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    value == PUBLISHED_DEV_MASTER_KEY || value.contains("change-me")
+}
+
+/// Outside development, refuses to start with any secret the public
+/// repository publishes (PRODUCTION.md, "Secrets").
+fn refuse_published_secrets<'a>(
+    database_url: &str,
+    master_key: &str,
+    master_key_previous: &[String],
+    tokens: impl IntoIterator<Item = (&'static str, Option<&'a str>)>,
+) -> Result<(), ConfigError> {
+    if database_url.contains(PUBLISHED_DEV_DATABASE_CREDENTIALS) {
+        return Err(ConfigError::PublishedSecret("DATABASE_URL"));
+    }
+    if published_dev_secret(master_key) {
+        return Err(ConfigError::PublishedSecret("STARMAIL_MASTER_KEY"));
+    }
+    if master_key_previous
+        .iter()
+        .any(|key| published_dev_secret(key))
+    {
+        return Err(ConfigError::PublishedSecret("STARMAIL_MASTER_KEY_PREVIOUS"));
+    }
+    for (name, token) in tokens {
+        if token.is_some_and(published_dev_secret) {
+            return Err(ConfigError::PublishedSecret(name));
+        }
+    }
+    Ok(())
 }
 
 /// An optional bearer token: at least 32 visible ASCII characters.
@@ -1187,11 +1246,54 @@ pub enum ConfigError {
         "STARMAIL_HOST_SEALING_KEY replaces the master key on a cell host: unset STARMAIL_MASTER_KEY and STARMAIL_MASTER_KEY_PREVIOUS there"
     )]
     MasterKeyWithSealingKey,
+    #[error(
+        "{0} holds a development value published in the StarMail repository; outside STARMAIL_AUTH_MODE=dev generate a new one (PRODUCTION.md, \"Secrets\")"
+    )]
+    PublishedSecret(&'static str),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_development_secrets_are_refused_outside_dev() {
+        let fresh = "a".repeat(64);
+        let url = "postgres://app:s3cret@db:5432/starmail";
+        assert!(refuse_published_secrets(url, &fresh, &[], []).is_ok());
+        assert!(matches!(
+            refuse_published_secrets(url, PUBLISHED_DEV_MASTER_KEY, &[], []),
+            Err(ConfigError::PublishedSecret("STARMAIL_MASTER_KEY"))
+        ));
+        assert!(matches!(
+            refuse_published_secrets(url, &fresh, &[PUBLISHED_DEV_MASTER_KEY.to_uppercase()], []),
+            Err(ConfigError::PublishedSecret("STARMAIL_MASTER_KEY_PREVIOUS"))
+        ));
+        assert!(matches!(
+            refuse_published_secrets(
+                url,
+                &fresh,
+                &[],
+                [(
+                    "STARMAIL_EDGE_TOKEN",
+                    Some("dev-edge-token-change-me-0000000000000000000000")
+                )]
+            ),
+            Err(ConfigError::PublishedSecret("STARMAIL_EDGE_TOKEN"))
+        ));
+        assert!(matches!(
+            refuse_published_secrets(
+                "postgres://starmail:starmail@postgres:5432/starmail",
+                &fresh,
+                &[],
+                []
+            ),
+            Err(ConfigError::PublishedSecret("DATABASE_URL"))
+        ));
+        assert!(
+            refuse_published_secrets(url, &fresh, &[], [("STARMAIL_METRICS_TOKEN", None)]).is_ok()
+        );
+    }
 
     #[test]
     fn metrics_binds_accept_addresses_and_names() {

@@ -11035,3 +11035,54 @@ async fn sealed_hosts_hold_no_master_key() {
     scoped.close().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn the_first_platform_admin_is_bootstrapped_once_and_audited() {
+    use starmail_control_plane::bootstrap::{self, BOOTSTRAP_ACTOR, BootstrapError};
+
+    let _guard = serial().lock().await;
+    let h = Harness::new().await;
+
+    assert!(matches!(
+        bootstrap::platform_admin(&h.pool, " ").await,
+        Err(BootstrapError::InvalidSubject)
+    ));
+    let binding = bootstrap::platform_admin(&h.pool, " oidc|first-admin ")
+        .await
+        .unwrap();
+    let (actor, role, created_by): (String, String, String) = sqlx::query_as(
+        "SELECT actor_id, role, created_by FROM role_bindings WHERE id = $1 AND tenant_id IS NULL",
+    )
+    .bind(binding)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (actor.as_str(), role.as_str(), created_by.as_str()),
+        ("oidc|first-admin", "platform_admin", BOOTSTRAP_ACTOR)
+    );
+    let metadata: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events
+         WHERE action = 'role_binding.created' AND resource_id = $1 AND actor_id = $2",
+    )
+    .bind(binding.to_string())
+    .bind(BOOTSTRAP_ACTOR)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(metadata["actorId"], "oidc|first-admin");
+    assert_eq!(metadata["bootstrap"], true);
+
+    // Once an administrator exists, the command changes nothing.
+    assert!(matches!(
+        bootstrap::platform_admin(&h.pool, "oidc|second-admin").await,
+        Err(BootstrapError::AdminExists)
+    ));
+    let admins: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM role_bindings WHERE role = 'platform_admin'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(admins, 1);
+}
