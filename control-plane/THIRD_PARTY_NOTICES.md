@@ -72,7 +72,7 @@ package. The texts follow the list.
 - either 1.19.0: MIT OR Apache-2.0 <https://github.com/rayon-rs/either>; LICENSE-APACHE (text 9), LICENSE-MIT (text 61)
 - elliptic-curve 0.14.3: Apache-2.0 OR MIT <https://github.com/RustCrypto/traits>; LICENSE-APACHE (text 1), LICENSE-MIT (text 62)
 - encoding_rs 0.8.44: (Apache-2.0 OR MIT) AND BSD-3-Clause <https://github.com/hsivonen/encoding_rs>; COPYRIGHT (text 63), LICENSE-APACHE (text 35), LICENSE-MIT (text 64), LICENSE-WHATWG (text 65)
-- enum-as-inner 0.6.1: MIT/Apache-2.0 <https://github.com/bluejekyll/enum-as-inner>; copyright.txt (text 66), LICENSE-APACHE (text 67), LICENSE-MIT (text 68)
+- enum-as-inner 0.6.1: MIT/Apache-2.0 <https://github.com/bluejekyll/enum-as-inner>; LICENSE-APACHE (text 66), LICENSE-MIT (text 67), copyright.txt (text 68)
 - equivalent 1.0.3: Apache-2.0 OR MIT <https://github.com/indexmap-rs/equivalent>; LICENSE-APACHE (text 9), LICENSE-MIT (text 69)
 - errno 0.3.15: MIT OR Apache-2.0 <https://github.com/lambda-fairy/rust-errno>; LICENSE-APACHE (text 9), LICENSE-MIT (text 70)
 - etcetera 0.11.0: MIT OR Apache-2.0 <https://github.com/lunacookies/etcetera>; LICENSE-APACHE (text 5), LICENSE-MIT (text 6)
@@ -102,7 +102,7 @@ package. The texts follow the list.
 - hashbrown 0.17.2: MIT OR Apache-2.0 <https://github.com/rust-lang/hashbrown>; LICENSE-APACHE (text 9), LICENSE-MIT (text 90)
 - hashlink 0.11.1: MIT OR Apache-2.0 <https://github.com/djc/hashlink>; LICENSE-APACHE (text 22), LICENSE-MIT (text 91)
 - heck 0.5.0: MIT OR Apache-2.0 <https://github.com/withoutboats/heck>; LICENSE-APACHE (text 9), LICENSE-MIT (text 92)
-- hex 0.4.3: MIT OR Apache-2.0 <https://github.com/KokaKiwi/rust-hex>; LICENSE-APACHE (text 67), LICENSE-MIT (text 93)
+- hex 0.4.3: MIT OR Apache-2.0 <https://github.com/KokaKiwi/rust-hex>; LICENSE-APACHE (text 66), LICENSE-MIT (text 93)
 - hickory-proto 0.25.2: MIT OR Apache-2.0 <https://github.com/hickory-dns/hickory-dns>; LICENSE-APACHE (text 94), LICENSE-MIT (text 95)
 - hickory-resolver 0.25.2: MIT OR Apache-2.0 <https://github.com/hickory-dns/hickory-dns>; LICENSE-APACHE (text 94), LICENSE-MIT (text 95)
 - hkdf 0.13.0: MIT OR Apache-2.0 <https://github.com/RustCrypto/KDFs/>; LICENSE-APACHE (text 1), LICENSE-MIT (text 96)
@@ -136,7 +136,7 @@ package. The texts follow the list.
 - itoa 1.0.19: MIT OR Apache-2.0 <https://github.com/dtolnay/itoa>; LICENSE-APACHE (text 5), LICENSE-MIT (text 6)
 - jni 0.22.5: MIT OR Apache-2.0 <https://github.com/jni-rs/jni-rs>
 - jni-macros 0.22.5: MIT OR Apache-2.0 <https://github.com/jni-rs/jni-rs>
-- jni-sys 0.4.1: MIT OR Apache-2.0 <https://github.com/jni-rs/jni-sys>; LICENSE-APACHE (text 67), LICENSE-MIT (text 119)
+- jni-sys 0.4.1: MIT OR Apache-2.0 <https://github.com/jni-rs/jni-sys>; LICENSE-APACHE (text 66), LICENSE-MIT (text 119)
 - jni-sys-macros 0.4.1: MIT OR Apache-2.0 <https://github.com/jni-rs/jni-sys>
 - js-sys 0.3.107: MIT OR Apache-2.0 <https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys>; LICENSE-APACHE (text 9), LICENSE-MIT (text 29)
 - jsonwebtoken 12.0.0: MIT <https://github.com/Keats/jsonwebtoken>; LICENSE (text 120)
@@ -206,7 +206,7 @@ package. The texts follow the list.
 - regex-automata 0.4.19: MIT OR Apache-2.0 <https://github.com/rust-lang/regex>; LICENSE-APACHE (text 9), LICENSE-MIT (text 24)
 - regex-syntax 0.8.12: MIT OR Apache-2.0 <https://github.com/rust-lang/regex>; LICENSE-APACHE (text 9), LICENSE-MIT (text 24)
 - reqwest 0.13.5: MIT OR Apache-2.0 <https://github.com/seanmonstar/reqwest>; LICENSE-APACHE (text 165), LICENSE-MIT (text 166)
-- resolv-conf 0.7.6: MIT OR Apache-2.0 <https://github.com/hickory-dns/resolv-conf>; LICENSE-APACHE (text 67), LICENSE-MIT (text 167)
+- resolv-conf 0.7.6: MIT OR Apache-2.0 <https://github.com/hickory-dns/resolv-conf>; LICENSE-APACHE (text 66), LICENSE-MIT (text 167)
 - rfc6979 0.6.0: Apache-2.0 OR MIT <https://github.com/RustCrypto/signatures>; LICENSE-APACHE (text 58), LICENSE-MIT (text 59)
 - ring 0.17.14: Apache-2.0 AND ISC <https://github.com/briansmith/ring>; LICENSE (text 168), LICENSE-BoringSSL (text 169), LICENSE-other-bits (text 170)
 - rsa 0.10.0: MIT OR Apache-2.0 <https://github.com/RustCrypto/RSA>; LICENSE-APACHE (text 9), LICENSE-MIT (text 6)
@@ -253,7 +253,7 @@ package. The texts follow the list.
 - sqlx-postgres 0.9.1: MIT OR Apache-2.0 <https://github.com/launchbadge/sqlx>; LICENSE-APACHE (text 189), LICENSE-MIT (text 190)
 - sqlx-sqlite 0.9.1: MIT OR Apache-2.0 <https://github.com/launchbadge/sqlx>; LICENSE-APACHE (text 189), LICENSE-MIT (text 190)
 - stable_deref_trait 1.2.1: MIT OR Apache-2.0 <https://github.com/storyyeller/stable_deref_trait>; LICENSE-APACHE (text 9), LICENSE-MIT (text 191)
-- stringprep 0.1.5: MIT/Apache-2.0 <https://github.com/sfackler/rust-stringprep>; LICENSE-APACHE (text 67), LICENSE-MIT (text 192)
+- stringprep 0.1.5: MIT/Apache-2.0 <https://github.com/sfackler/rust-stringprep>; LICENSE-APACHE (text 66), LICENSE-MIT (text 192)
 - subtle 2.6.1: BSD-3-Clause <https://github.com/dalek-cryptography/subtle>; LICENSE (text 193)
 - syn 2.0.119: MIT OR Apache-2.0 <https://github.com/dtolnay/syn>; LICENSE-APACHE (text 5), LICENSE-MIT (text 6)
 - syn 3.0.10: MIT OR Apache-2.0 <https://github.com/dtolnay/syn>; LICENSE-APACHE (text 5), LICENSE-MIT (text 6)
@@ -5036,17 +5036,6 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## Text 66
 
 ```text
-// Copyright 2015-2018 Benjamin Fry <benjaminfry@me.com>
-//
-// Licensed under the Apache License, Version 2.0, <LICENSE-APACHE or
-// http://apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
-// http://opensource.org/licenses/MIT>, at your option. This file may not be
-// copied, modified, or distributed except according to those terms.
-```
-
-## Text 67
-
-```text
 Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -5250,7 +5239,7 @@ Apache License
    limitations under the License.
 ```
 
-## Text 68
+## Text 67
 
 ```text
 Copyright (c) 2015 The trust-dns Developers
@@ -5273,6 +5262,17 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+## Text 68
+
+```text
+// Copyright 2015-2018 Benjamin Fry <benjaminfry@me.com>
+//
+// Licensed under the Apache License, Version 2.0, <LICENSE-APACHE or
+// http://apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
+// http://opensource.org/licenses/MIT>, at your option. This file may not be
+// copied, modified, or distributed except according to those terms.
 ```
 
 ## Text 69

@@ -148,7 +148,12 @@ def write_notices(path, packages):
     package; identical texts are written once, at the end."""
     texts, crates = {}, []
     for package, directory in sorted(packages, key=lambda item: (item[0]["name"], item[0]["version"])):
-        files = sorted(p for p in directory.iterdir() if p.is_file() and NOTICE_FILE.match(p.name))
+        # By name, case-sensitively: Windows paths compare ignoring case, and
+        # the notices must come out the same on every system (CI runs Linux).
+        files = sorted(
+            (p for p in directory.iterdir() if p.is_file() and NOTICE_FILE.match(p.name)),
+            key=lambda p: p.name,
+        )
         refs = []
         for file in files:
             text = file.read_text(encoding="utf-8", errors="replace").strip()
